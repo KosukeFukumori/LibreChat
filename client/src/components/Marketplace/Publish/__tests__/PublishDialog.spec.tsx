@@ -1,3 +1,4 @@
+import { MemoryRouter } from 'react-router-dom';
 import userEvent from '@testing-library/user-event';
 import { render, screen, waitFor } from '@testing-library/react';
 import { dataService, Permissions } from 'librechat-data-provider';
@@ -49,9 +50,17 @@ const preview = (warnings: Array<{ path: string; rule: string }> = []) => ({
 function renderDialog() {
   const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
   return render(
-    <QueryClientProvider client={client}>
-      <PublishDialog kind="skill" sourceId="skill-1" name="Helper" open onOpenChange={jest.fn()} />
-    </QueryClientProvider>,
+    <MemoryRouter>
+      <QueryClientProvider client={client}>
+        <PublishDialog
+          kind="skill"
+          sourceId="skill-1"
+          name="Helper"
+          open
+          onOpenChange={jest.fn()}
+        />
+      </QueryClientProvider>
+    </MemoryRouter>,
   );
 }
 
@@ -92,7 +101,7 @@ describe('PublishDialog', () => {
     await userEvent.click(screen.getByRole('checkbox'));
     expect(next).toBeEnabled();
     await userEvent.click(next);
-    await userEvent.click(screen.getByRole('button', { name: 'com_ui_submit' }));
+    await userEvent.click(screen.getByRole('button', { name: 'com_marketplace_submit_listing' }));
 
     await waitFor(() => expect(publishListing).toHaveBeenCalledTimes(1));
     expect(publishListing.mock.calls[0][0].acknowledgeWarnings).toBe(true);
@@ -106,22 +115,26 @@ describe('PublishDialog', () => {
     });
     renderDialog();
     await toVisibility();
-    await userEvent.click(screen.getByRole('button', { name: 'com_ui_submit' }));
+    await userEvent.click(screen.getByRole('button', { name: 'com_marketplace_submit_listing' }));
 
     expect(await screen.findByText('com_marketplace_error_preview_changed')).toBeInTheDocument();
     await waitFor(() => expect(previewListing).toHaveBeenCalledTimes(2));
   });
 
-  it('previews again when the changelog is edited on the review step', async () => {
+  it('previews again when the changelog of a new version is edited', async () => {
+    previewListing.mockRejectedValue({
+      response: { data: { code: 'LISTING_ALREADY_LISTED', listingId: 'l9' } },
+    });
+    previewVersion.mockResolvedValue(preview());
     renderDialog();
     await userEvent.click(await screen.findByRole('button', { name: 'com_ui_continue' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'com_ui_continue' })).toBeEnabled(),
+    await userEvent.type(
+      await screen.findByLabelText('com_marketplace_changelog_optional'),
+      'Fixed',
     );
-    await userEvent.type(screen.getByLabelText('com_marketplace_changelog'), 'Fixed');
 
-    await waitFor(() => expect(previewListing).toHaveBeenCalledTimes(2), { timeout: 3000 });
-    expect(previewListing.mock.calls[1][0].changelog).toBe('Fixed');
+    await waitFor(() => expect(previewVersion).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    expect(previewVersion.mock.calls[1][1].changelog).toBe('Fixed');
   });
 
   it('previews an already listed source as a new version, leaving the prefilled card out', async () => {
@@ -177,6 +190,30 @@ describe('PublishDialog', () => {
     renderDialog();
     await toVisibility();
     expect(screen.getByRole('radio', { name: /visibility_shared$/ })).toBeInTheDocument();
+  });
+
+  it('retries a transient preview failure with the current draft', async () => {
+    previewListing.mockRejectedValueOnce({ response: { data: {} } });
+    renderDialog();
+    await userEvent.click(await screen.findByRole('button', { name: 'com_ui_continue' }));
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'com_marketplace_retry_preview' }),
+    );
+
+    expect(await screen.findByText('notes/guide.md')).toBeInTheDocument();
+    expect(previewListing).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the only allowed audience as text instead of a choice', async () => {
+    mockShareEveryone.current = false;
+    mockPeoplePicker.current = false;
+    renderDialog();
+    await toVisibility();
+
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument();
+    expect(screen.getAllByText('com_marketplace_visibility_private').length).toBeGreaterThan(0);
+    mockPeoplePicker.current = true;
   });
 
   it('starts from the details step when the dialog is reopened', async () => {
