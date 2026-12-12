@@ -23,10 +23,10 @@ import type {
   CreateChatProjectInput,
   UpdateChatProjectInput,
 } from '@librechat/data-schemas';
-import type { TFile } from 'librechat-data-provider';
+import type { TChatProjectAvailableFile, TChatProjectFileMode } from 'librechat-data-provider';
 import type { Request, Response } from 'express';
 import type { GetProjectFiles } from './resources';
-import { toRuntimeFile, listChatProjectFileViews } from './resources';
+import { toRuntimeFile, listChatProjectFileViews, getProjectFileModeOptions } from './resources';
 import { normalizeLimit, queryString } from '~/utils';
 import { isSameChatProjectTenant } from './context';
 
@@ -41,17 +41,29 @@ const PROJECT_REFUSAL_STATUS: Record<ChatProjectErrorCode, number> = {
   CHAT_PROJECT_FILES_OFF: 403,
   CHAT_PROJECT_FILE_TOO_LARGE: 400,
   CHAT_PROJECT_FILE_TYPE: 400,
+  CHAT_PROJECT_FILE_MODE: 400,
   CHAT_PROJECT_STORAGE_LIMIT: 409,
 };
 
+const PROJECT_FILE_MODES = new Set<TChatProjectFileMode>(['context', 'search']);
+/** 1 回のモード変更で受け付けるファイル数の上限。プロジェクトのファイル数の上限より十分大きい。 */
+const MAX_MODE_FILE_IDS = 1_000;
+
+const isProjectFileMode = (value: unknown): value is TChatProjectFileMode =>
+  typeof value === 'string' && PROJECT_FILE_MODES.has(value as TChatProjectFileMode);
+
 const PROJECT_SORT_FIELDS = new Set<ChatProjectSortBy>(['name', 'createdAt', 'lastConversationAt']);
 
-/** A picker candidate: the runtime file plus the timestamps the shared file card dates itself by. */
-function toAvailableFile(file: AvailableProjectFileRecord): TFile {
+/** A picker candidate: the runtime file plus the timestamps the shared file card dates itself by,
+ *  with the modes the file can be added in. */
+function toAvailableFile(file: AvailableProjectFileRecord): TChatProjectAvailableFile {
+  const { modes, contextTokens } = getProjectFileModeOptions(file);
   return {
     ...toRuntimeFile(file),
     ...(file.createdAt !== undefined ? { createdAt: file.createdAt } : {}),
     ...(file.updatedAt !== undefined ? { updatedAt: file.updatedAt } : {}),
+    projectModes: modes,
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
   };
 }
 
@@ -77,6 +89,7 @@ type ProjectHandlerDependencies = Pick<
   | 'assignConversationToProject'
   | 'addChatProjectFile'
   | 'removeChatProjectFile'
+  | 'setChatProjectFileModes'
 > & {
   isRagEnabled?: () => boolean;
   getProjectFiles: GetProjectFiles;
@@ -185,6 +198,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
   listProjectFiles: (req: ProjectRequest, res: Response) => Promise<Response>;
   listAvailableProjectFiles: (req: ProjectRequest, res: Response) => Promise<Response>;
   addProjectFile: (req: ProjectRequest, res: Response) => Promise<Response>;
+  updateProjectFileModes: (req: ProjectRequest, res: Response) => Promise<Response>;
   removeProjectFile: (req: ProjectRequest, res: Response) => Promise<Response>;
 } {
   async function listProjects(req: ProjectRequest, res: Response): Promise<Response> {
@@ -388,6 +402,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
         userId,
         tenantId: project.tenantId ?? null,
         excludedFileIds: project.file_ids ?? [],
+        includeUnindexed: true,
         limit,
         cursor: cursor ?? null,
         search: queryString(req.query.search),
@@ -414,8 +429,13 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     if (typeof fileId !== 'string' || fileId.length === 0) {
       return res.status(400).json({ error: 'file_id must be a string' });
     }
+    const mode = req.body?.mode ?? 'search';
+    if (!isProjectFileMode(mode)) {
+      return res.status(400).json({ error: 'mode must be "context" or "search"' });
+    }
 
-    if (deps.isRagEnabled?.() === false) {
+    /* 「常に渡す」はファイル検索に依存しないので、検索が使えなくても追加できる。 */
+    if (mode === 'search' && deps.isRagEnabled?.() === false) {
       return res.status(409).json({ error: 'Project file search is disabled' });
     }
 
@@ -425,6 +445,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
         projectId,
         fileId,
         req.config?.projects,
+        mode,
       );
       if (!project) {
         return res.status(404).json({ error: PROJECT_NOT_FOUND });
@@ -450,6 +471,60 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       }
       logger.error('[projects] Error adding project file', error);
       return res.status(500).json({ error: 'Error adding project file' });
+    }
+  }
+
+  async function updateProjectFileModes(req: ProjectRequest, res: Response): Promise<Response> {
+    const { projectId } = req.params;
+    if (!isValidObjectIdString(projectId)) {
+      return res.status(404).json({ error: PROJECT_NOT_FOUND });
+    }
+    const fileIds: unknown = req.body?.file_ids;
+    if (
+      !Array.isArray(fileIds) ||
+      fileIds.length === 0 ||
+      fileIds.length > MAX_MODE_FILE_IDS ||
+      !fileIds.every((fileId) => typeof fileId === 'string' && fileId.length > 0)
+    ) {
+      return res.status(400).json({ error: 'file_ids must be a non-empty array of strings' });
+    }
+    const mode: unknown = req.body?.mode;
+    if (!isProjectFileMode(mode)) {
+      return res.status(400).json({ error: 'mode must be "context" or "search"' });
+    }
+    if (mode === 'search' && deps.isRagEnabled?.() === false) {
+      return res.status(409).json({ error: 'Project file search is disabled' });
+    }
+
+    try {
+      const project = await deps.setChatProjectFileModes(
+        getUserId(req),
+        projectId,
+        fileIds as string[],
+        mode,
+      );
+      /* 追加と同じく、本人のプロジェクトとそのテナントのファイルに限る判定は data-schemas 側で行う。 */
+      if (!project) {
+        return res.status(404).json({ error: PROJECT_NOT_FOUND });
+      }
+      return res.status(200).json(project);
+    } catch (error) {
+      if (error instanceof Error && error.message === PROJECT_FILE_UNAVAILABLE) {
+        return res.status(400).json({ error: PROJECT_FILE_UNAVAILABLE });
+      }
+      if (error instanceof ChatProjectError) {
+        return res
+          .status(PROJECT_REFUSAL_STATUS[error.code])
+          .json({ error: error.message, code: error.code });
+      }
+      if (error instanceof Error && error.message === CHAT_PROJECT_CONFLICT) {
+        return res.status(409).json({
+          message: 'Project was changed by another session',
+          code: 'CHAT_PROJECT_CONFLICT',
+        });
+      }
+      logger.error('[projects] Error updating project file modes', error);
+      return res.status(500).json({ error: 'Error updating project file modes' });
     }
   }
 
@@ -502,6 +577,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     listProjectFiles,
     listAvailableProjectFiles,
     addProjectFile,
+    updateProjectFileModes,
     removeProjectFile,
   };
 }

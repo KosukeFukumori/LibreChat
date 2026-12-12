@@ -4,6 +4,8 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type {
   TChatProject,
   TConversation,
+  TChatProjectFileMode,
+  TUpdateProjectFileModesRequest,
   TCreateChatProjectRequest,
   TDeleteChatProjectResponse,
   TUpdateChatProjectRequest,
@@ -226,6 +228,11 @@ export type ProjectFileMutationVariables = {
   file_id: string;
 };
 
+export type AddProjectFileMutationVariables = ProjectFileMutationVariables & {
+  /** 省略時はサーバーの既定（`search`）。 */
+  mode?: TChatProjectFileMode;
+};
+
 const invalidateProjectFiles = (queryClient: QueryClient, projectId: string): void => {
   queryClient.invalidateQueries({
     queryKey: [QueryKeys.project, projectId],
@@ -239,13 +246,29 @@ const invalidateProjectFiles = (queryClient: QueryClient, projectId: string): vo
 export const useAddProjectFileMutation = (): UseMutationResult<
   TChatProject,
   unknown,
-  ProjectFileMutationVariables,
+  AddProjectFileMutationVariables,
   unknown
 > => {
   const queryClient = useQueryClient();
   return useMutation(
-    ({ projectId, file_id }: ProjectFileMutationVariables) =>
-      dataService.addProjectFile({ projectId, file_id }),
+    ({ projectId, file_id, mode }: AddProjectFileMutationVariables) =>
+      dataService.addProjectFile({ projectId, file_id, ...(mode != null ? { mode } : {}) }),
+    {
+      onSuccess: (_project, variables) => invalidateProjectFiles(queryClient, variables.projectId),
+    },
+  );
+};
+
+/** 追加済みファイルの「常に渡す」と「検索」をまとめて切り替える。 */
+export const useUpdateProjectFileModesMutation = (): UseMutationResult<
+  TChatProject,
+  unknown,
+  TUpdateProjectFileModesRequest,
+  unknown
+> => {
+  const queryClient = useQueryClient();
+  return useMutation(
+    (payload: TUpdateProjectFileModesRequest) => dataService.updateProjectFileModes(payload),
     {
       onSuccess: (_project, variables) => invalidateProjectFiles(queryClient, variables.projectId),
     },

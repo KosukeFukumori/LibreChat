@@ -3,7 +3,11 @@ import { RecoilRoot } from 'recoil';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { TChatProjectFile, TFile, TFileUpload } from 'librechat-data-provider';
+import type {
+  TFileUpload,
+  TChatProjectFile,
+  TChatProjectAvailableFile,
+} from 'librechat-data-provider';
 import type * as ClientModule from '@librechat/client';
 import type * as ReactModule from 'react';
 import type { ReactNode } from 'react';
@@ -15,6 +19,7 @@ let mockStartupConfig: unknown = undefined;
 const mockCanUseFileSearch = jest.fn(() => true);
 const mockAddMutateAsync = jest.fn();
 const mockRemoveMutateAsync = jest.fn();
+const mockUpdateModesMutateAsync = jest.fn();
 const mockRefetch = jest.fn();
 const mockShowToast = jest.fn();
 
@@ -26,7 +31,7 @@ let mockProjectQueryState = {
   refetch: mockRefetch,
 };
 let mockAvailableFilesState = {
-  data: { pages: [{ files: [] as TFile[], nextCursor: null }] },
+  data: { pages: [{ files: [] as TChatProjectAvailableFile[], nextCursor: null }] },
   isLoading: false,
   isFetchingNextPage: false,
   hasNextPage: false,
@@ -69,6 +74,21 @@ jest.mock('@librechat/client', () => {
       React.createElement('h2', null, children),
     OGDialogDescription: ({ children }: { children: ReactNode }) =>
       React.createElement('p', null, children),
+    OGDialogTemplate: ({
+      title,
+      main,
+      selection,
+    }: {
+      title: string;
+      main: ReactNode;
+      selection: { selectText: string; selectHandler: () => void };
+    }) =>
+      React.createElement(
+        'div',
+        { role: 'dialog', 'aria-label': title },
+        main,
+        React.createElement('button', { onClick: selection.selectHandler }, selection.selectText),
+      ),
     TooltipAnchor: ({ render }: { render: ReactNode }) => render,
     useToastContext: () => ({ showToast: mockShowToast }),
   };
@@ -81,6 +101,10 @@ jest.mock('~/data-provider', () => ({
   useUploadFileMutation: () => ({ mutateAsync: mockUploadMutateAsync, isLoading: false }),
   useAddProjectFileMutation: () => ({ mutateAsync: mockAddMutateAsync, isLoading: false }),
   useRemoveProjectFileMutation: () => ({ mutateAsync: mockRemoveMutateAsync, isLoading: false }),
+  useUpdateProjectFileModesMutation: () => ({
+    mutateAsync: mockUpdateModesMutateAsync,
+    isLoading: false,
+  }),
   useGetStartupConfig: () => ({ data: mockStartupConfig }),
 }));
 
@@ -122,6 +146,13 @@ jest.mock('~/hooks', () => ({
       com_ui_loading: 'Loading',
       com_ui_load_more: 'Load more',
       com_ui_no_search_results: 'No results match your search',
+      com_ui_project_file_mode_context: 'Always include',
+      com_ui_project_file_mode_search: 'Search',
+      com_ui_project_file_mode_unused: 'Not used now',
+      com_ui_project_files_unused: '{{count}} search files are not used',
+      com_ui_project_files_use_context: 'Always include them',
+      com_ui_project_context_confirm_title: 'Include this much?',
+      com_ui_confirm: 'Confirm',
     };
     return (translations[key] ?? key).replace('{{count}}', String(options?.count ?? ''));
   },
@@ -174,6 +205,8 @@ describe('ProjectResources', () => {
     mockCanUseFileSearch.mockReturnValue(true);
     mockAddMutateAsync.mockResolvedValue({});
     mockRemoveMutateAsync.mockResolvedValue({});
+    mockUpdateModesMutateAsync.mockResolvedValue({});
+    mockStartupConfig = undefined;
   });
 
   it('renders loading, error, and empty states with recovery controls', () => {
@@ -204,11 +237,16 @@ describe('ProjectResources', () => {
     fireEvent.change(input, { target: { files: [new File(['x'], 'reference.txt')] } });
     expect(screen.getByText('Processing')).toBeInTheDocument();
 
+    /* 「常に渡す」で追加するファイルは、検索用に登録しない。 */
+    const formData = mockUploadMutateAsync.mock.calls[0][0] as FormData;
+    expect(formData.get('tool_resource')).toBeNull();
+
     resolveUpload(uploadedFile);
     await waitFor(() =>
       expect(mockAddMutateAsync).toHaveBeenCalledWith({
         projectId: 'project-1',
         file_id: 'canonical-file-id',
+        mode: 'context',
       }),
     );
     await waitFor(() => expect(screen.queryByText('Processing')).not.toBeInTheDocument());
@@ -372,6 +410,7 @@ describe('ProjectResources', () => {
     expect(mockAddMutateAsync).toHaveBeenLastCalledWith({
       projectId: 'project-1',
       file_id: 'canonical-file-id',
+      mode: 'context',
     });
   });
 
@@ -379,8 +418,14 @@ describe('ProjectResources', () => {
     mockProjectQueryState = {
       ...mockProjectQueryState,
       data: [
-        { file_id: 'attached-id', filename: 'attached.txt', availability: 'ready' },
-        { file_id: 'gone-id', availability: 'unavailable' },
+        {
+          file_id: 'attached-id',
+          filename: 'attached.txt',
+          availability: 'ready',
+          mode: 'search',
+          modes: ['search'],
+        },
+        { file_id: 'gone-id', availability: 'unavailable', mode: 'search', modes: [] },
       ],
     };
     mockAvailableFilesState = {
@@ -390,7 +435,7 @@ describe('ProjectResources', () => {
           {
             files: [
               { ...uploadedFile, file_id: 'ready-id', filename: 'ready.txt', bytes: 12800 },
-            ] as TFile[],
+            ] as TChatProjectAvailableFile[],
             nextCursor: null,
           },
         ],
@@ -420,7 +465,12 @@ describe('ProjectResources', () => {
     mockAvailableFilesState = {
       ...mockAvailableFilesState,
       data: {
-        pages: [{ files: [{ ...uploadedFile, file_id: 'doc-id' }] as TFile[], nextCursor: null }],
+        pages: [
+          {
+            files: [{ ...uploadedFile, file_id: 'doc-id' }] as TChatProjectAvailableFile[],
+            nextCursor: null,
+          },
+        ],
       },
     };
     renderResources();
@@ -435,7 +485,9 @@ describe('ProjectResources', () => {
 
   it('retries the page that failed, keeping the files already loaded', async () => {
     const firstPage = {
-      files: [{ ...uploadedFile, file_id: 'first-id', filename: 'first.txt' }] as TFile[],
+      files: [
+        { ...uploadedFile, file_id: 'first-id', filename: 'first.txt' },
+      ] as TChatProjectAvailableFile[],
       nextCursor: null,
     };
     /* The next page fails: the query reports its error from then on. */
@@ -473,7 +525,9 @@ describe('ProjectResources', () => {
       data: {
         pages: [
           {
-            files: [{ ...uploadedFile, file_id: 'first-id', filename: 'first.txt' }] as TFile[],
+            files: [
+              { ...uploadedFile, file_id: 'first-id', filename: 'first.txt' },
+            ] as TChatProjectAvailableFile[],
             nextCursor: null,
           },
         ],
@@ -514,7 +568,9 @@ describe('ProjectResources', () => {
       data: {
         pages: [
           {
-            files: [{ ...uploadedFile, file_id: 'first-id', filename: 'first.txt' }] as TFile[],
+            files: [
+              { ...uploadedFile, file_id: 'first-id', filename: 'first.txt' },
+            ] as TChatProjectAvailableFile[],
             nextCursor: null,
           },
         ],
@@ -555,7 +611,9 @@ describe('ProjectResources', () => {
       data: {
         pages: [
           {
-            files: [{ ...uploadedFile, file_id: 'first-id', filename: 'first.txt' }] as TFile[],
+            files: [
+              { ...uploadedFile, file_id: 'first-id', filename: 'first.txt' },
+            ] as TChatProjectAvailableFile[],
             nextCursor: null,
           },
         ],
@@ -593,7 +651,9 @@ describe('ProjectResources', () => {
       data: {
         pages: [
           {
-            files: [{ ...uploadedFile, file_id: 'first-id', filename: 'first.txt' }] as TFile[],
+            files: [
+              { ...uploadedFile, file_id: 'first-id', filename: 'first.txt' },
+            ] as TChatProjectAvailableFile[],
             nextCursor: null,
           },
         ],
@@ -622,7 +682,14 @@ describe('ProjectResources', () => {
       data: {
         pages: [
           {
-            files: [{ ...uploadedFile, file_id: 'ready-id', filename: 'ready.txt' }] as TFile[],
+            files: [
+              {
+                ...uploadedFile,
+                file_id: 'ready-id',
+                filename: 'ready.txt',
+                projectModes: ['context', 'search'],
+              },
+            ] as TChatProjectAvailableFile[],
             nextCursor: null,
           },
         ],
@@ -640,14 +707,21 @@ describe('ProjectResources', () => {
     );
   });
 
-  it('keeps eligible existing files available when device upload is denied', async () => {
+  it('uploads and attaches as "Always include" when File Search is unavailable', async () => {
     mockCanUseFileSearch.mockReturnValue(false);
     mockAvailableFilesState = {
       ...mockAvailableFilesState,
       data: {
         pages: [
           {
-            files: [{ ...uploadedFile, file_id: 'ready-id', filename: 'ready.txt' }] as TFile[],
+            files: [
+              {
+                ...uploadedFile,
+                file_id: 'ready-id',
+                filename: 'ready.txt',
+                projectModes: ['context', 'search'],
+              },
+            ] as TChatProjectAvailableFile[],
             nextCursor: null,
           },
         ],
@@ -656,12 +730,100 @@ describe('ProjectResources', () => {
     renderResources();
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Add files' }));
-    expect(screen.queryByRole('menuitem', { name: 'Upload file' })).not.toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: 'Upload file' })).toBeInTheDocument();
     await user.click(screen.getByRole('menuitem', { name: 'Choose an existing file' }));
     await user.click(await screen.findByRole('button', { name: /ready.txt/ }));
     expect(mockAddMutateAsync).toHaveBeenCalledWith({
       projectId: 'project-1',
       file_id: 'ready-id',
+      mode: 'context',
+    });
+  });
+
+  it('refuses a file that can only be searched while File Search is unavailable', async () => {
+    renderResources();
+    fireEvent.change(screen.getByTestId('project-upload-input'), {
+      target: {
+        files: [
+          new File(['x'], 'deck.pptx', {
+            type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          }),
+        ],
+      },
+    });
+    expect(await screen.findByText('com_ui_project_file_mode_unsupported')).toBeInTheDocument();
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it('flags "Search" files File Search cannot serve and switches them together', async () => {
+    const searchFile = (file_id: string): TChatProjectFile => ({
+      file_id,
+      filename: `${file_id}.pdf`,
+      availability: 'ready',
+      mode: 'search',
+      modes: ['context', 'search'],
+      contextTokens: 1500,
+    });
+    mockProjectQueryState = {
+      ...mockProjectQueryState,
+      data: [searchFile('a'), searchFile('b')],
+    };
+    renderResources();
+    expect(screen.getAllByText('Not used now')).toHaveLength(2);
+    expect(screen.getByText('2 search files are not used')).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Always include them' }));
+    expect(mockUpdateModesMutateAsync).toHaveBeenCalledWith({
+      projectId: 'project-1',
+      file_ids: ['a', 'b'],
+      mode: 'context',
+    });
+  });
+
+  it('asks before "Always include" files pass the configured total', async () => {
+    mockStartupConfig = { projects: { files: { contextConfirmTokens: 2000 } } };
+    mockProjectQueryState = {
+      ...mockProjectQueryState,
+      data: [
+        {
+          file_id: 'big',
+          filename: 'big.pdf',
+          availability: 'ready',
+          mode: 'context',
+          modes: ['context'],
+          contextTokens: 1500,
+        },
+      ],
+    };
+    mockAvailableFilesState = {
+      ...mockAvailableFilesState,
+      data: {
+        pages: [
+          {
+            files: [
+              {
+                ...uploadedFile,
+                file_id: 'more-id',
+                filename: 'more.pdf',
+                projectModes: ['context'],
+                contextTokens: 1500,
+              },
+            ] as TChatProjectAvailableFile[],
+            nextCursor: null,
+          },
+        ],
+      },
+    };
+    renderResources();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Add files' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Choose an existing file' }));
+    await user.click(await screen.findByRole('button', { name: /more.pdf/ }));
+    expect(mockAddMutateAsync).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(mockAddMutateAsync).toHaveBeenCalledWith({
+      projectId: 'project-1',
+      file_id: 'more-id',
+      mode: 'context',
     });
   });
 });

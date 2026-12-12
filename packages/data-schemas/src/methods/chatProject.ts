@@ -3,13 +3,15 @@ import {
   FileContext,
   projectFilesEnabled,
   convertStringsToRegex,
+  canProjectFileUseSearch,
+  canProjectFileUseContext,
   MAX_CHAT_PROJECT_FILES,
   MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH,
   MAX_CHAT_PROJECT_NAME_LENGTH,
   MAX_CHAT_PROJECT_DESCRIPTION_LENGTH,
 } from 'librechat-data-provider';
+import type { TChatProjectsConfig, TChatProjectFileMode } from 'librechat-data-provider';
 import type { QueryFilter, Model, SortOrder, Types } from 'mongoose';
-import type { TChatProjectsConfig } from 'librechat-data-provider';
 import type { IChatProject, IChatProjectDocument, IConversation, IMongoFile } from '~/types';
 import { buildRetentionVisibilityFilter } from '~/utils/retention';
 import { isValidObjectIdString } from '~/utils/objectId';
@@ -81,11 +83,19 @@ export interface ChatProjectMethods {
     projectId: string,
     fileId: string,
     limits?: Partial<ChatProjectLimits>,
+    mode?: TChatProjectFileMode,
   ): Promise<IChatProject | null>;
   removeChatProjectFile(
     user: string,
     projectId: string,
     fileId: string,
+  ): Promise<IChatProject | null>;
+  /** 追加済みファイルのモードをまとめて変える。1 件でも選べないファイルがあれば何も変えない。 */
+  setChatProjectFileModes(
+    user: string,
+    projectId: string,
+    fileIds: string[],
+    mode: TChatProjectFileMode,
   ): Promise<IChatProject | null>;
   assignConversationToProject(
     user: string,
@@ -108,6 +118,7 @@ export type ChatProjectErrorCode =
   | 'CHAT_PROJECT_FILES_OFF'
   | 'CHAT_PROJECT_FILE_TOO_LARGE'
   | 'CHAT_PROJECT_FILE_TYPE'
+  | 'CHAT_PROJECT_FILE_MODE'
   | 'CHAT_PROJECT_STORAGE_LIMIT';
 
 /** A project write refused by a `projects` limit; `code` is the stable contract callers match. */
@@ -128,9 +139,19 @@ const projectFileRefusal = {
   off: () => new ChatProjectError('CHAT_PROJECT_FILES_OFF', 'Project files are turned off'),
   tooLarge: () => new ChatProjectError('CHAT_PROJECT_FILE_TOO_LARGE', 'Project file too large'),
   type: () => new ChatProjectError('CHAT_PROJECT_FILE_TYPE', 'Project file type not allowed'),
+  mode: () =>
+    new ChatProjectError('CHAT_PROJECT_FILE_MODE', 'Project file does not support this mode'),
   storage: () =>
     new ChatProjectError('CHAT_PROJECT_STORAGE_LIMIT', 'Project storage limit reached'),
 };
+
+type ModeCandidate = Pick<IMongoFile, 'type' | 'embedded' | 'text' | 'metadata'>;
+
+const hasSearchDestination = (file: ModeCandidate): boolean =>
+  file.embedded === true || file.metadata?.searchDestination === true;
+
+const supportsContextMode = (file: ModeCandidate): boolean =>
+  canProjectFileUseContext({ type: file.type, textLength: file.text?.length });
 
 const DUPLICATE_KEY = 11000;
 
@@ -643,6 +664,7 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     projectId: string,
     fileId: string,
     limits?: Partial<ChatProjectLimits>,
+    mode: TChatProjectFileMode = 'search',
     attempt = 1,
   ): Promise<IChatProject | null> {
     const { maxFiles } = resolveChatProjectLimits(limits);
@@ -669,14 +691,19 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
       tenantId: project.tenantId ?? null,
       context: FileContext.message_attachment,
       $and: [
-        { $or: [{ embedded: true }, { 'metadata.searchDestination': true }] },
+        ...(mode === 'search'
+          ? [{ $or: [{ embedded: true }, { 'metadata.searchDestination': true }] }]
+          : []),
         { $or: [{ expiredAt: null }, { expiredAt: { $gt: new Date() } }] },
       ],
     })
-      .select('_id file_id expiresAt temp_file_id bytes type')
+      .select('_id file_id expiresAt temp_file_id bytes type text')
       .lean();
     if (!file) {
       throw new Error('Project file unavailable');
+    }
+    if (mode === 'context' && !supportsContextMode(file)) {
+      throw projectFileRefusal.mode();
     }
     const fileLimits = limits?.files;
     if (fileLimits?.fileSizeLimit != null && file.bytes > mbToBytes(fileLimits.fileSizeLimit)) {
@@ -738,7 +765,7 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     const detach = () =>
       ChatProject.updateOne(
         { _id: project._id, user, file_ids: fileId },
-        { $pull: { file_ids: fileId }, $inc: { contextRevision: 1 } },
+        { $pull: { file_ids: fileId, context_file_ids: fileId }, $inc: { contextRevision: 1 } },
       );
     /** A file deleted between the release and the attach has already run its project
      *  cleanup, so the reference added after it would dangle; take it back out. */
@@ -758,7 +785,13 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
           [`file_ids.${maxFiles - 1}`]: { $exists: false },
           ...(capsStorage && { contextRevision: project.contextRevision ?? 0 }),
         },
-        { $addToSet: { file_ids: fileId }, $inc: { contextRevision: 1 } },
+        {
+          $addToSet: {
+            file_ids: fileId,
+            ...(mode === 'context' ? { context_file_ids: fileId } : {}),
+          },
+          $inc: { contextRevision: 1 },
+        },
         { new: true, runValidators: true },
       ).lean<IChatProject>();
       if (updated) {
@@ -788,7 +821,7 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
         if (attempt > maxFiles) {
           throw new Error(CHAT_PROJECT_CONFLICT);
         }
-        return await addChatProjectFile(user, projectId, fileId, limits, attempt + 1);
+        return await addChatProjectFile(user, projectId, fileId, limits, mode, attempt + 1);
       }
     } catch (error) {
       await restoreTemporaryHold();
@@ -808,10 +841,83 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
     const project = await ChatProject.findOneAndUpdate(
       { _id: new mongoose.Types.ObjectId(projectId), user, file_ids: fileId },
-      { $pull: { file_ids: fileId }, $inc: { contextRevision: 1 } },
+      { $pull: { file_ids: fileId, context_file_ids: fileId }, $inc: { contextRevision: 1 } },
       { new: true },
     ).lean<IChatProject>();
     return project ?? getChatProject(user, projectId);
+  }
+
+  async function setChatProjectFileModes(
+    user: string,
+    projectId: string,
+    fileIds: string[],
+    mode: TChatProjectFileMode,
+  ): Promise<IChatProject | null> {
+    const project = await getChatProject(user, projectId);
+    if (!project) {
+      return null;
+    }
+    const attached = new Set(project.file_ids ?? []);
+    const current = new Set(project.context_file_ids ?? []);
+    const requested = [...new Set(fileIds)];
+    if (requested.some((fileId) => !attached.has(fileId))) {
+      throw new Error('Project file unavailable');
+    }
+    const changing = requested.filter((fileId) => current.has(fileId) !== (mode === 'context'));
+    if (changing.length === 0) {
+      return project;
+    }
+
+    const File = mongoose.models.File as Model<IMongoFile>;
+    const ownerFilter = {
+      trashedAt: null,
+      user,
+      tenantId: project.tenantId ?? null,
+      context: FileContext.message_attachment,
+    };
+    const files = await File.find({ ...ownerFilter, file_id: { $in: changing } })
+      .select('file_id type text embedded metadata.searchDestination')
+      .lean<(ModeCandidate & { file_id: string })[]>();
+    if (files.length !== changing.length) {
+      throw new Error('Project file unavailable');
+    }
+    if (mode === 'context') {
+      if (!files.every(supportsContextMode)) {
+        throw projectFileRefusal.mode();
+      }
+    } else {
+      const unindexed = files.filter((file) => !hasSearchDestination(file));
+      if (!unindexed.every((file) => canProjectFileUseSearch(file))) {
+        throw projectFileRefusal.mode();
+      }
+      /* 索引への登録は、次にファイル検索を使うターンで既存の遅延登録が行う。 */
+      if (unindexed.length > 0) {
+        await File.updateMany(
+          { ...ownerFilter, file_id: { $in: unindexed.map((file) => file.file_id) } },
+          { $set: { 'metadata.searchDestination': true } },
+          { timestamps: false },
+        );
+      }
+    }
+
+    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
+    const updated = await ChatProject.findOneAndUpdate(
+      { _id: project._id, user, file_ids: { $all: changing } },
+      {
+        ...(mode === 'context'
+          ? { $addToSet: { context_file_ids: { $each: changing } } }
+          : { $pull: { context_file_ids: { $in: changing } } }),
+        $inc: { contextRevision: 1 },
+      },
+      { new: true },
+    ).lean<IChatProject>();
+    if (updated) {
+      return updated;
+    }
+    if (await getChatProject(user, projectId)) {
+      throw new Error(CHAT_PROJECT_CONFLICT);
+    }
+    return null;
   }
 
   async function deleteChatProject(
@@ -915,6 +1021,7 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     deleteUserChatProjects,
     addChatProjectFile,
     removeChatProjectFile,
+    setChatProjectFileModes,
     assignConversationToProject,
   };
 }
