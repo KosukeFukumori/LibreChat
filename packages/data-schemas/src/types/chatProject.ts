@@ -20,6 +20,8 @@ export interface IChatProject {
   /** Who added a file, for those that are not the owner's. An entry counts only while its id is in
    *  `file_ids`; read both through `projectFileRefs`. */
   contributed?: ProjectFileRef[];
+  /** `file_ids` のうち、全文・画像のまま毎回渡すもの。ここにないファイルは検索用。 */
+  context_file_ids?: string[];
   hasInstructions?: boolean;
   fileCount?: number;
   user: string;

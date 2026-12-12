@@ -255,6 +255,8 @@ const {
   createQueuedCompactionControl,
   resolvePersistableCodeEnvironmentDecision,
   getChatProjectContextKey,
+  prepareProjectContextMessage,
+  applyProjectContextMessage,
   isTemporaryTurn,
   hasEntityEmbeddings,
   restoreGoogleThoughtSignatures,
@@ -296,6 +298,7 @@ const {
 } = require('librechat-data-provider');
 const { filterFilesByAgentAccess } = require('~/server/services/Files/permissions');
 const { encodeAndFormat } = require('~/server/services/Files/images/encode');
+const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { createContextHandlers } = require('~/app/clients/prompts');
 const {
   getLinkedInstructionsResolver,
@@ -4154,6 +4157,22 @@ class AgentClient extends BaseClient {
         await createCachedTokenCounter(this.getEncoding(), agentsEConfig?.tokenCountCache),
         this.getEncoding(),
       );
+      /** Project files in `context` mode reach the model whole, read alongside formatting. */
+      const projectContextPromise = prepareProjectContextMessage({
+        req: this.options.req,
+        skip: this.isCompactionTurn(),
+        tokenCounter,
+        getProjectFiles: db.getProjectFiles,
+        getStrategyFunctions,
+        filters: appConfig?.filters,
+        legacyPii: appConfig?.messageFilter?.pii,
+        encode: async (file) => {
+          const draft = {};
+          await BaseClient.prototype.processAttachments.call(this, draft, [file]);
+          return [...(draft.image_urls ?? []), ...(draft.documents ?? [])];
+        },
+      });
+      projectContextPromise.catch(() => {});
 
       /** Pre-resolve invoked skill bodies + re-prime files before formatting messages */
       if (this.eventActorContinuation === 'cold') {
@@ -4319,6 +4338,12 @@ class AgentClient extends BaseClient {
         messages: initialMessages,
         indexTokenCountMap,
         tokenCounter,
+      }));
+      ({ messages: initialMessages, indexTokenCountMap } = applyProjectContextMessage({
+        context: await projectContextPromise,
+        messages: initialMessages,
+        indexTokenCountMap,
+        maxContextTokens: this.maxContextTokens,
       }));
 
       const memoryMessages =

@@ -31,6 +31,7 @@ import type { TMinimalFeedback } from './feedback';
 import type { ContentTypes } from './types/runs';
 import type { ProviderId } from './providers';
 import type { Agent } from './types/agents';
+import type { TFile } from './types/files';
 
 export * from './schemas';
 export * from './types/subagents';
@@ -430,6 +431,8 @@ export type TChatProject = {
   sharedWith?: number;
   instructionsEditor?: string;
   instructionsAt?: string;
+  /** `file_ids` のうち、検索を通さず全文・画像のまま毎回渡すもの。残りはファイル検索で使う。 */
+  context_file_ids?: string[];
   hasInstructions?: boolean;
   fileCount?: number;
   user?: string;
@@ -453,6 +456,12 @@ export type TUpdateChatProjectRequest = Partial<TCreateChatProjectRequest> & {
   contextRevision?: number;
 };
 
+/** `context`: 全文・画像のまま毎回渡す。`search`: ファイル検索で関連部分だけ渡す。 */
+export type TChatProjectFileMode = 'context' | 'search';
+
+/** 実際の渡し方。`unused` は、検索用なのにファイル検索が使えず、渡されない状態。 */
+export type TChatProjectFileDelivery = TChatProjectFileMode | 'unused';
+
 export type TChatProjectFile = {
   file_id: string;
   filename?: string;
@@ -462,6 +471,30 @@ export type TChatProjectFile = {
   availability: 'ready' | 'unavailable';
   /** The name of whoever added it, when that is not the person asking. */
   addedBy?: string;
+  mode: TChatProjectFileMode;
+  /** このファイルが選べるモード。 */
+  modes: TChatProjectFileMode[];
+  /** `context` で渡したときの概算トークン数。 */
+  contextTokens?: number;
+};
+
+/** プロジェクトに追加できるファイルの候補。選べるモードと概算トークン数を添える。 */
+export type TChatProjectAvailableFile = TFile & {
+  projectModes: TChatProjectFileMode[];
+  contextTokens?: number;
+};
+
+export type TAddProjectFileRequest = {
+  projectId: string;
+  file_id: string;
+  /** 省略時は `search`。 */
+  mode?: TChatProjectFileMode;
+};
+
+export type TUpdateProjectFileModesRequest = {
+  projectId: string;
+  file_ids: string[];
+  mode: TChatProjectFileMode;
 };
 
 export type TDeleteChatProjectResponse = {

@@ -1753,6 +1753,41 @@ describe('File Methods', () => {
       );
     });
 
+    it('lists unindexed files that can be read whole only with includeUnindexed', async () => {
+      const userId = new mongoose.Types.ObjectId().toString();
+      const base = {
+        user: userId,
+        object: 'file' as const,
+        bytes: 1,
+        embedded: false,
+        context: FileContext.message_attachment,
+      };
+      await File.create([
+        { ...base, file_id: 'json', filename: 'a.json', filepath: '/a', type: 'application/json' },
+        { ...base, file_id: 'png', filename: 'b.png', filepath: '/b', type: 'image/png' },
+        {
+          ...base,
+          file_id: 'docx',
+          filename: 'c.docx',
+          filepath: '/c',
+          type: 'x/docx',
+          text: 'hi',
+        },
+        { ...base, file_id: 'pptx', filename: 'd.pptx', filepath: '/d', type: 'x/pptx' },
+      ]);
+
+      const without = await fileMethods.getAvailableProjectFiles({ userId, limit: 10 });
+      expect(without.files).toEqual([]);
+
+      const listed = await fileMethods.getAvailableProjectFiles({
+        userId,
+        limit: 10,
+        includeUnindexed: true,
+      });
+      expect(listed.files.map((file) => file.file_id).sort()).toEqual(['docx', 'json', 'png']);
+      expect(listed.files.find((file) => file.file_id === 'docx')?.textLength).toBe(2);
+    });
+
     it('treats an empty tenant id as no tenant, matching project file reads', async () => {
       const userId = new mongoose.Types.ObjectId().toString();
       await File.create({

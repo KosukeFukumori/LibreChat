@@ -20,12 +20,14 @@ import {
   cn,
   Button,
   Chip,
+  Dropdown,
   DropdownPopup,
   FileUpload,
   InfoHoverCard,
   OGDialog,
   Skeleton,
   labelVariants,
+  OGDialogTemplate,
   useToastContext,
 } from '@librechat/client';
 import {
@@ -41,6 +43,12 @@ import {
   convertStringsToRegex,
   canToolResourceConsume,
   getFileSearchAccept,
+  hasTextExtractionPath,
+  canProjectFileUseSearch,
+  canProjectFileUseContext,
+  estimateProjectFileTokens,
+  resolveProjectFileDelivery,
+  DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS,
 } from 'librechat-data-provider';
 import type {
   TFile,
@@ -49,6 +57,8 @@ import type {
   TFileUpload,
   TChatProjectFile,
   TChatProjectsConfig,
+  TChatProjectFileMode,
+  TChatProjectAvailableFile,
 } from 'librechat-data-provider';
 import type { RefObject } from 'react';
 import {
@@ -57,6 +67,7 @@ import {
   useProjectAvailableFilesInfiniteQuery,
   useProjectFilesQuery,
   useRemoveProjectFileMutation,
+  useUpdateProjectFileModesMutation,
   useUploadFileMutation,
 } from '~/data-provider';
 import { useAgentCapabilities, useGetAgentsConfig, useHasAccess, useLocalize } from '~/hooks';
@@ -85,7 +96,12 @@ type UploadState = {
   status: 'processing' | 'failed';
   /** Refused by a `projects.files` limit before upload: retrying cannot change that. */
   refused?: boolean;
+  /** 追加するときのモード。`search` のときだけ検索用に登録しながらアップロードする。 */
+  mode: TChatProjectFileMode;
 };
+
+/** 確認を待っている「常に渡す」の追加や切り替え。 */
+type PendingConfirm = { total: number; run: () => void };
 
 const getUploadErrorMessage = (error: unknown, localize: LocalizeFunction): string => {
   const uploadError = error as TError | undefined;
@@ -140,14 +156,30 @@ const getAssociationErrorMessage = (
       return localize('com_ui_project_file_conflict');
     case 'CHAT_PROJECT_STORAGE_LIMIT':
       return localize('com_ui_project_storage_limit', { size: limits?.totalSizeLimit ?? '' });
+    case 'CHAT_PROJECT_FILE_MODE':
+      return localize('com_ui_project_file_mode_error');
   }
   return (error as TError | undefined)?.response?.status === 409
     ? localize('com_ui_project_file_limit', { count: fileLimit })
     : localize('com_ui_project_file_attach_error');
 };
+function statusLabel(localize: LocalizeFunction, file: TChatProjectFile, searchAvailable: boolean) {
+  if (file.availability !== 'ready') {
+    return localize('com_ui_project_file_unavailable');
+  }
+  switch (resolveProjectFileDelivery(file.mode ?? 'search', searchAvailable)) {
+    case 'context':
+      return localize('com_ui_project_file_mode_context');
+    case 'search':
+      return localize('com_ui_project_file_mode_search');
+    default:
+      return localize('com_ui_project_file_mode_unused');
+  }
+}
 
-const isEligibleFile = (file: TFile) =>
-  file.embedded === true &&
+/** 「常に渡す」は索引を問わない。「検索」は検索用に登録されていること。 */
+const isEligibleFile = (file: TFile, mode: TChatProjectFileMode) =>
+  (mode === 'context' || file.embedded === true) &&
   file.context === FileContext.message_attachment &&
   (!file.expiredAt || new Date(file.expiredAt).getTime() > Date.now());
 
@@ -192,6 +224,29 @@ const FilesSkeleton = () => (
   </div>
 );
 
+/** アップロードする前に、ファイルの形式から選べるモードを求める。 */
+const getUploadModes = (file: File, searchAvailable: boolean): TChatProjectFileMode[] => {
+  const type = inferMimeType(file.name, file.type);
+  const modes: TChatProjectFileMode[] = [];
+  /* docx などは、検索用に登録しなくてもアップロード時に文字が抽出される。 */
+  if (canProjectFileUseContext({ type }) || hasTextExtractionPath(type)) {
+    modes.push('context');
+  }
+  if (searchAvailable && canProjectFileUseSearch({ type })) {
+    modes.push('search');
+  }
+  return modes;
+};
+
+const pickMode = (
+  modes: readonly TChatProjectFileMode[],
+  preferred: TChatProjectFileMode,
+  searchAvailable: boolean,
+): TChatProjectFileMode | undefined => {
+  const usable = modes.filter((mode) => mode === 'context' || searchAvailable);
+  return usable.includes(preferred) ? preferred : usable[0];
+};
+
 export default function ProjectResources({ project, canEdit = true }: ProjectResourcesProps) {
   const localize = useLocalize();
   const { i18n } = useTranslation();
@@ -215,7 +270,13 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
     permissionType: PermissionTypes.FILE_SEARCH,
     permission: Permissions.USE,
   });
-  const canUploadFromDevice = fileSearchEnabled && canUseFileSearch;
+  /** ファイル検索が使えるか。使えないときはモードを選ばせず、すべて「常に渡す」で追加する。 */
+  const searchAvailable =
+    startupConfig?.ragEnabled === true && fileSearchEnabled && canUseFileSearch;
+  const [addMode, setAddMode] = useState<TChatProjectFileMode>('context');
+  const preferredMode: TChatProjectFileMode = searchAvailable ? addMode : 'context';
+  const confirmTokens = fileLimits?.contextConfirmTokens ?? DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS;
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const { showToast } = useToastContext();
   const inputRef = useRef<HTMLInputElement>(null);
   const pickerMenuRef = useRef<HTMLButtonElement>(null);
@@ -319,6 +380,34 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
   const uploadFile = useUploadFileMutation();
   const addFile = useAddProjectFileMutation();
   const removeFile = useRemoveProjectFileMutation();
+  const updateModes = useUpdateProjectFileModesMutation();
+  const contextTotal = useMemo(
+    () =>
+      (projectFiles ?? []).reduce(
+        (sum, file) => sum + (file.mode === 'context' ? (file.contextTokens ?? 0) : 0),
+        0,
+      ),
+    [projectFiles],
+  );
+  /** 「検索」のままなのにファイル検索が使えず、どこにも渡らないファイル。 */
+  const unusedFiles = useMemo(
+    () =>
+      (projectFiles ?? []).filter(
+        (file) =>
+          file.availability === 'ready' &&
+          resolveProjectFileDelivery(file.mode ?? 'search', searchAvailable) === 'unused',
+      ),
+    [projectFiles, searchAvailable],
+  );
+  const convertibleUnused = unusedFiles.filter((file) => file.modes?.includes('context'));
+  /** 「常に渡す」の合計が確認の目安を超えるときは、確かめてから進める。 */
+  const confirmContext = (added: number, run: () => void) => {
+    if (added > 0 && contextTotal + added > confirmTokens) {
+      setPendingConfirm({ total: contextTotal + added, run });
+      return;
+    }
+    run();
+  };
   const attachedIds = useMemo(
     () => new Set((projectFiles ?? []).map((file) => file.file_id)),
     [projectFiles],
@@ -372,9 +461,9 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
     setPickerSearch('');
   }, [project._id]);
 
-  const addExistingFile = async (fileId: string) => {
+  const attachExistingFile = async (fileId: string, mode: TChatProjectFileMode) => {
     try {
-      await addFile.mutateAsync({ projectId: project._id, file_id: fileId });
+      await addFile.mutateAsync({ projectId: project._id, file_id: fileId, mode });
       setIsPickerOpen(false);
       setIsFileMenuOpen(false);
     } catch (error: unknown) {
@@ -384,6 +473,51 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
         showIcon: true,
       });
     }
+  };
+
+  const addExistingFile = (file: TChatProjectAvailableFile | undefined) => {
+    if (file == null) {
+      return;
+    }
+    const mode = pickMode(file.projectModes ?? [], preferredMode, searchAvailable);
+    if (mode == null) {
+      showToast({
+        message: localize('com_ui_project_file_mode_unsupported'),
+        severity: NotificationSeverity.ERROR,
+        showIcon: true,
+      });
+      return;
+    }
+    confirmContext(mode === 'context' ? (file.contextTokens ?? 0) : 0, () => {
+      void attachExistingFile(file.file_id, mode);
+    });
+  };
+
+  const changeModes = (files: readonly TChatProjectFile[], mode: TChatProjectFileMode) => {
+    const changing = files.filter((file) => file.mode !== mode);
+    if (changing.length === 0) {
+      return;
+    }
+    const added =
+      mode === 'context' ? changing.reduce((sum, file) => sum + (file.contextTokens ?? 0), 0) : 0;
+    confirmContext(added, () => {
+      updateModes
+        .mutateAsync({
+          projectId: project._id,
+          file_ids: changing.map((file) => file.file_id),
+          mode,
+        })
+        .catch((error: unknown) => {
+          showToast({
+            message:
+              getResponseErrorCode(error) === 'CHAT_PROJECT_FILE_MODE'
+                ? localize('com_ui_project_file_mode_error')
+                : localize('com_ui_project_file_mode_change_error'),
+            severity: NotificationSeverity.ERROR,
+            showIcon: true,
+          });
+        });
+    });
   };
 
   const runUpload = async (item: UploadState) => {
@@ -396,10 +530,13 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
         formData.append('file_id', item.id);
         formData.append('endpoint', 'agents');
         formData.append('message_file', 'true');
-        formData.append('tool_resource', EToolResources.file_search);
+        /* 「常に渡す」は検索用に登録しない。embedding は「検索」のときだけ行う。 */
+        if (item.mode === 'search') {
+          formData.append('tool_resource', EToolResources.file_search);
+        }
         const uploaded = (await uploadFile.mutateAsync(formData)) as TFileUpload;
-        if (!uploaded.file_id || !isEligibleFile(uploaded)) {
-          throw new Error('Uploaded file is not eligible for project search');
+        if (!uploaded.file_id || !isEligibleFile(uploaded, item.mode)) {
+          throw new Error('Uploaded file is not eligible for the project');
         }
         fileId = uploaded.file_id;
         setUploading((current) =>
@@ -409,7 +546,7 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
         );
       }
       uploaded = true;
-      await addFile.mutateAsync({ projectId: project._id, file_id: fileId });
+      await addFile.mutateAsync({ projectId: project._id, file_id: fileId, mode: item.mode });
       pendingUploadIdsRef.current.delete(item.id);
       optimisticAttachedIdsRef.current.add(fileId);
       setOptimisticAttachedIds(Array.from(optimisticAttachedIdsRef.current));
@@ -446,16 +583,19 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
   const handleUploadChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? []);
     event.target.value = '';
-    if (!selected.length || !canUploadFromDevice) {
+    if (!selected.length) {
       return;
     }
     const availableCapacity = Math.max(0, projectFileLimit - getEffectiveFileCount());
     /* Refused files never upload, so they take none of the remaining capacity. */
     const refused: UploadState[] = [];
-    const valid: File[] = [];
+    const valid: { file: File; mode: TChatProjectFileMode }[] = [];
     for (const file of selected) {
-      const errorMessage = getFileLimitMessage(file, fileLimits, supportedMimeTypes, localize);
-      if (errorMessage) {
+      const mode = pickMode(getUploadModes(file, searchAvailable), preferredMode, searchAvailable);
+      const errorMessage =
+        getFileLimitMessage(file, fileLimits, supportedMimeTypes, localize) ??
+        (mode == null ? localize('com_ui_project_file_mode_unsupported') : undefined);
+      if (errorMessage || mode == null) {
         refused.push({
           id: v4(),
           filename: file.name,
@@ -463,23 +603,40 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
           errorMessage,
           status: 'failed',
           refused: true,
+          mode: preferredMode,
         });
       } else {
-        valid.push(file);
+        valid.push({ file, mode });
       }
     }
-    const accepted: UploadState[] = valid.slice(0, availableCapacity).map((file) => ({
+    const accepted: UploadState[] = valid.slice(0, availableCapacity).map(({ file, mode }) => ({
       id: v4(),
       filename: file.name,
       file,
       status: 'processing' as const,
+      mode,
     }));
-    accepted.forEach((item) => pendingUploadIdsRef.current.add(item.id));
-    if (refused.length || accepted.length) {
-      setUploading((current) => [...current, ...refused, ...accepted]);
+    if (refused.length) {
+      setUploading((current) => [...current, ...refused]);
     }
-    if (accepted.length) {
+    const start = () => {
+      accepted.forEach((item) => pendingUploadIdsRef.current.add(item.id));
+      setUploading((current) => [...current, ...accepted]);
       void processUploads(accepted);
+    };
+    if (accepted.length) {
+      const added = accepted.reduce(
+        (sum, item) =>
+          item.mode === 'context'
+            ? sum +
+              estimateProjectFileTokens({
+                type: inferMimeType(item.file.name, item.file.type),
+                bytes: item.file.size,
+              })
+            : sum,
+        0,
+      );
+      confirmContext(added, start);
     }
     if (valid.length > accepted.length) {
       showToast({
@@ -512,7 +669,7 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
     : null;
 
   const retryUpload = (item: UploadState) => {
-    if (pendingUploadIdsRef.current.has(item.id) || (!item.fileId && !canUploadFromDevice)) {
+    if (pendingUploadIdsRef.current.has(item.id)) {
       return;
     }
     if (
@@ -560,7 +717,9 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
             {localize('com_ui_project_files')}
           </h2>
           <InfoHoverCard
-            text={`${localize('com_ui_project_files_help')} ${localize('com_ui_project_files_retrieval_only')}`}
+            text={`${localize(
+              searchAvailable ? 'com_ui_project_files_help' : 'com_ui_project_files_help_context',
+            )} ${localize('com_ui_project_files_retrieval_only')}`}
             label={localize('com_ui_project_files_info')}
           />
           {totalShownCount > 0 && (
@@ -594,15 +753,11 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                 </Ariakit.MenuButton>
               }
               items={[
-                ...(canUploadFromDevice
-                  ? [
-                      {
-                        label: localize('com_ui_project_upload_file'),
-                        icon: <Upload className="text-text-secondary size-4" aria-hidden="true" />,
-                        onClick: () => inputRef.current?.click(),
-                      },
-                    ]
-                  : []),
+                {
+                  label: localize('com_ui_project_upload_file'),
+                  icon: <Upload className="text-text-secondary size-4" aria-hidden="true" />,
+                  onClick: () => inputRef.current?.click(),
+                },
                 {
                   label: localize('com_ui_project_choose_file'),
                   icon: <Link2 className="text-text-secondary size-4" aria-hidden="true" />,
@@ -617,6 +772,55 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
         )}
       </div>
 
+      {canEdit && searchAvailable && (
+        <div className="mb-3 flex items-center gap-2">
+          <span className="text-text-secondary text-xs" id={`${fileMenuId}-mode`}>
+            {localize('com_ui_project_file_add_as')}
+          </span>
+          <Dropdown
+            value={addMode}
+            onChange={(value) => setAddMode(value as TChatProjectFileMode)}
+            ariaLabel={localize('com_ui_project_file_add_as')}
+            variant="compact"
+            options={[
+              { value: 'context', label: localize('com_ui_project_file_mode_context') },
+              { value: 'search', label: localize('com_ui_project_file_mode_search') },
+            ]}
+          />
+        </div>
+      )}
+      {canEdit && contextTotal > 0 && (
+        <p
+          className={
+            contextTotal > confirmTokens
+              ? 'text-text-warning mb-3 text-xs'
+              : 'text-text-secondary mb-3 text-xs'
+          }
+          role="note"
+        >
+          {localize('com_ui_project_context_total', {
+            tokens: contextTotal.toLocaleString(),
+          })}
+        </p>
+      )}
+      {canEdit && unusedFiles.length > 0 && (
+        <Alert variant="warning" icon={false} role="note" className="mb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{localize('com_ui_project_files_unused', { count: unusedFiles.length })}</span>
+            {convertibleUnused.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={updateModes.isLoading}
+                onClick={() => changeModes(convertibleUnused, 'context')}
+              >
+                {localize('com_ui_project_files_use_context')}
+              </Button>
+            )}
+          </div>
+        </Alert>
+      )}
       {canEdit && project.owner != null && (
         <p className="text-text-secondary text-xs" role="note">
           {localize('com_ui_project_file_stays')}
@@ -721,7 +925,6 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                             type="button"
                             variant="ghost"
                             size="sm"
-                            disabled={!item.fileId && !canUploadFromDevice}
                             onClick={() => retryUpload(item)}
                           >
                             {localize('com_ui_retry')}
@@ -753,16 +956,20 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                   ? localize('com_ui_project_file_added_by', { name: file.addedBy })
                   : null;
                 const meta = [typeLabel, sizeLabel, adder].filter(Boolean).join(' · ');
+                const isReady = file.availability === 'ready';
+                const canChooseMode = searchAvailable && isReady && (file.modes?.length ?? 0) > 1;
+                const isUnused =
+                  resolveProjectFileDelivery(file.mode ?? 'search', searchAvailable) === 'unused';
                 return (
                   <div
                     key={file.file_id}
                     role="listitem"
-                    className="hover:bg-surface-hover rounded-lg transition-colors"
+                    className="hover:bg-surface-hover flex items-center gap-2 rounded-lg pe-1 transition-colors"
                   >
                     <Button
                       type="button"
                       variant="row-content"
-                      className="h-auto w-full min-w-0"
+                      className="h-auto min-w-0 flex-1"
                       aria-label={localize('com_ui_project_file_details', { name: displayName })}
                       onClick={(event) => {
                         fileTriggerRef.current = event.currentTarget;
@@ -795,13 +1002,38 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                             </span>
                           ) : null}
                         </span>
-                        {file.availability !== 'ready' && (
+                        {!isReady && (
                           <Chip tone="error" size="sm" shape="round">
                             {localize('com_ui_project_file_unavailable')}
                           </Chip>
                         )}
                       </span>
                     </Button>
+                    {/* 行のボタンの中に置くと操作要素が入れ子になるので、モードの切替は行の外に置く。 */}
+                    {canChooseMode && (
+                      <Dropdown
+                        value={file.mode}
+                        onChange={(value) => changeModes([file], value as TChatProjectFileMode)}
+                        ariaLabel={localize('com_ui_project_file_mode_for', { name: displayName })}
+                        variant="compact"
+                        disabled={updateModes.isLoading}
+                        options={[
+                          { value: 'context', label: localize('com_ui_project_file_mode_context') },
+                          { value: 'search', label: localize('com_ui_project_file_mode_search') },
+                        ]}
+                      />
+                    )}
+                    {!canChooseMode && isReady && (
+                      <span
+                        className={
+                          isUnused
+                            ? 'text-text-destructive shrink-0 text-xs'
+                            : 'text-text-secondary shrink-0 text-xs'
+                        }
+                      >
+                        {statusLabel(localize, file, searchAvailable)}
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -845,7 +1077,11 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
             <FileGrid
               query={deferredPickerSearch.trim().toLowerCase()}
               view="all"
-              onAttach={(file) => void addExistingFile(file.file_id)}
+              onAttach={(file) =>
+                addExistingFile(
+                  availableFiles.find((candidate) => candidate.file_id === file.file_id),
+                )
+              }
               source={{
                 files: availableFiles,
                 /* A further page can still hold a match for the current search. */
@@ -891,6 +1127,36 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
             )}
           </CatalogContent>
         ) : null}
+      </OGDialog>
+
+      <OGDialog
+        open={pendingConfirm != null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingConfirm(null);
+          }
+        }}
+      >
+        <OGDialogTemplate
+          title={localize('com_ui_project_context_confirm_title')}
+          className="max-w-md"
+          main={
+            <p className="text-text-secondary text-sm">
+              {localize('com_ui_project_context_confirm', {
+                total: (pendingConfirm?.total ?? 0).toLocaleString(),
+                limit: confirmTokens.toLocaleString(),
+              })}
+            </p>
+          }
+          selection={{
+            selectText: localize('com_ui_confirm'),
+            selectHandler: () => {
+              const run = pendingConfirm?.run;
+              setPendingConfirm(null);
+              run?.();
+            },
+          }}
+        />
       </OGDialog>
     </section>
   );

@@ -125,7 +125,7 @@ const TEXT_RECOVERABLE_MIME_TYPES: RegExp[] = [
  */
 /** Application types whose payload is text. Mirrors the set the content-protection code
  *  treats as textual, plus the source and data formats this pipeline also accepts. */
-const TEXTUAL_APPLICATION_MIME_TYPES = new Set([
+export const TEXTUAL_APPLICATION_MIME_TYPES: ReadonlySet<string> = new Set([
   'application/json',
   'application/javascript',
   'application/sql',

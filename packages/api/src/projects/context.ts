@@ -13,6 +13,8 @@ export interface ResolvedChatProjectContext {
   instructions: string;
   /** The project's files, each with the person who added it: the only names they are looked up by. */
   files: readonly ProjectFileRef[];
+  /** `files` のうち、全文・画像のまま毎回渡すもの。並びは `files` に揃える。未設定は空と同じ。 */
+  context_file_ids?: string[];
   /** Owner-scoped canonical file metadata, with no extracted content. */
   resources: readonly CanonicalProjectResource[];
 }
@@ -25,7 +27,7 @@ export type ConversationSnapshot = Partial<IConversation> & {
 
 type ProjectSnapshot = Pick<
   IChatProject,
-  'user' | 'instructions' | 'contextRevision' | 'file_ids' | 'contributed'
+  'user' | 'instructions' | 'contextRevision' | 'file_ids' | 'contributed' | 'context_file_ids'
 > & {
   _id?: { toString(): string } | string;
   tenantId?: string | null;
@@ -109,6 +111,7 @@ export async function hydrateChatProjectContextResources(
     ...context,
     resources: await resolveChatProjectResources({
       files: context.files,
+      context_file_ids: context.context_file_ids,
       tenantId: tenantId ?? undefined,
       getProjectFiles,
     }),
@@ -270,11 +273,20 @@ export async function resolveChatProjectContext(
       ? project._id
       : (project._id?.toString() ?? projectId);
   const files = projectFilesEnabled(deps.projectsConfig) ? projectFileRefs(project) : [];
+  const contextIds = new Set(
+    Array.isArray(project.context_file_ids)
+      ? project.context_file_ids.filter((fileId): fileId is string => typeof fileId === 'string')
+      : [],
+  );
+  const context_file_ids = files
+    .map((file) => file.file_id)
+    .filter((fileId) => contextIds.has(fileId));
   const resources =
     includeResources === false
       ? []
       : await resolveChatProjectResources({
           files,
+          context_file_ids,
           tenantId: tenantId ?? undefined,
           getProjectFiles: deps.getProjectFiles,
         });
@@ -289,6 +301,7 @@ export async function resolveChatProjectContext(
         ? project.instructions
         : '',
     files,
+    context_file_ids,
     resources,
   };
 }
@@ -305,7 +318,7 @@ export function getChatProjectContextKey(
     resource.availability,
     resource.version,
   ]);
-  return `chat-project:${context.projectId}:${context.contextRevision}:${JSON.stringify(context.files.map((file) => file.file_id))}:${JSON.stringify(resourceKey)}`;
+  return `chat-project:${context.projectId}:${context.contextRevision}:${JSON.stringify(context.files.map((file) => file.file_id))}:${JSON.stringify(context.context_file_ids ?? [])}:${JSON.stringify(resourceKey)}`;
 }
 
 export function formatChatProjectInstructions(

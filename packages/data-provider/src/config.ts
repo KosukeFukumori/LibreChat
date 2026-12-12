@@ -6361,6 +6361,9 @@ export const chatProjectsConfigSchema = z
         totalSizeLimit: z.number().positive().optional(),
         /** MIME type patterns (regular expressions, as in `fileConfig`) a project file must match. */
         supportedMimeTypes: supportedMimeTypesSchema.optional(),
+        /** 「常に渡す」資料の合計が、この概算トークン数を超えるときに画面で確認を求める。
+         *  既定は `DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS`。 */
+        contextConfirmTokens: z.number().int().positive().optional(),
       })
       .strict()
       .optional(),

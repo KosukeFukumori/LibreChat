@@ -22,6 +22,7 @@ const mockCreateProjectHandlers = jest.fn(() => ({
   openProjectFile: mockHandler,
   listAvailableProjectFiles: mockHandler,
   addProjectFile: mockHandler,
+  updateProjectFileModes: mockHandler,
   removeProjectFile: mockHandler,
 }));
 const mockRequireJwtAuth = jest.fn((req, _res, next) => {

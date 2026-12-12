@@ -1739,11 +1739,16 @@ export function getAvailableProjectFiles(
   return request.get(endpoints.projectAvailableFiles(projectId, params));
 }
 
-export function addProjectFile(payload: {
-  projectId: string;
-  file_id: string;
-}): Promise<t.TChatProject> {
-  return request.post(endpoints.projectFiles(payload.projectId), { file_id: payload.file_id });
+export function addProjectFile(payload: t.TAddProjectFileRequest): Promise<t.TChatProject> {
+  const { projectId, ...data } = payload;
+  return request.post(endpoints.projectFiles(projectId), data);
+}
+
+export function updateProjectFileModes(
+  payload: t.TUpdateProjectFileModesRequest,
+): Promise<t.TChatProject> {
+  const { projectId, ...data } = payload;
+  return request.patch(endpoints.projectFiles(projectId), data);
 }
 
 export function removeProjectFile(payload: {

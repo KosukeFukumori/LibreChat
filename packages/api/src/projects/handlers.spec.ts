@@ -49,6 +49,7 @@ function setup(overrides: Partial<Parameters<typeof createProjectHandlers>[0]> =
     assignConversationToProject: jest.fn(),
     addChatProjectFile: jest.fn(),
     removeChatProjectFile: jest.fn(),
+    setChatProjectFileModes: jest.fn(),
     releaseLostChats: jest.fn().mockResolvedValue(0),
     listSharedChatProjects: jest.fn().mockResolvedValue({ projects: [], hasMore: false }),
     countChatProjectShares: jest.fn().mockResolvedValue(0),
@@ -329,6 +330,129 @@ describe('ChatProject handlers', () => {
     expect(result.body).toEqual({ ...project, permissions: 15 });
   });
 
+  describe('file modes', () => {
+    it('attaches a "context" file even when RAG is disabled', async () => {
+      const project = { _id: projectId, file_ids: ['file-1'], context_file_ids: ['file-1'] };
+      const { handlers, deps } = setup({
+        isRagEnabled: () => false,
+        addChatProjectFile: jest.fn().mockResolvedValue(project),
+      });
+      const { res, result } = response();
+      await handlers.addProjectFile(
+        request({ params: { projectId }, body: { file_id: 'file-1', mode: 'context' } }),
+        res,
+      );
+      expect(result.statusCode).toBe(200);
+      expect(deps.addChatProjectFile).toHaveBeenCalledWith(
+        'owner',
+        projectId,
+        'file-1',
+        undefined,
+        'owner',
+        'context',
+      );
+    });
+
+    it('defaults an attach without a mode to "search"', async () => {
+      const { handlers, deps } = setup({
+        addChatProjectFile: jest.fn().mockResolvedValue({ _id: projectId }),
+      });
+      const { res } = response();
+      await handlers.addProjectFile(
+        request({ params: { projectId }, body: { file_id: 'file-1' } }),
+        res,
+      );
+      expect(deps.addChatProjectFile).toHaveBeenCalledWith(
+        'owner',
+        projectId,
+        'file-1',
+        undefined,
+        'owner',
+        'search',
+      );
+    });
+
+    it('rejects an unknown mode before persistence', async () => {
+      const { handlers, deps } = setup();
+      const { res, result } = response();
+      await handlers.addProjectFile(
+        request({ params: { projectId }, body: { file_id: 'file-1', mode: 'always' } }),
+        res,
+      );
+      expect(result.statusCode).toBe(400);
+      expect(deps.addChatProjectFile).not.toHaveBeenCalled();
+    });
+
+    it('maps a file that cannot use the mode to 400 CHAT_PROJECT_FILE_MODE', async () => {
+      const message = 'Project file does not support this mode';
+      const { handlers } = setup({
+        setChatProjectFileModes: jest
+          .fn()
+          .mockRejectedValue(new ChatProjectError('CHAT_PROJECT_FILE_MODE', message)),
+      });
+      const { res, result } = response();
+      await handlers.updateProjectFileModes(
+        request({ params: { projectId }, body: { file_ids: ['f'], mode: 'context' } }),
+        res,
+      );
+      expect(result.statusCode).toBe(400);
+      expect(result.body).toEqual({ error: message, code: 'CHAT_PROJECT_FILE_MODE' });
+    });
+
+    it('changes several files at once', async () => {
+      const project = { _id: projectId, file_ids: ['a', 'b'], context_file_ids: ['a', 'b'] };
+      const { handlers, deps } = setup({
+        setChatProjectFileModes: jest.fn().mockResolvedValue(project),
+      });
+      const { res, result } = response();
+      await handlers.updateProjectFileModes(
+        request({ params: { projectId }, body: { file_ids: ['a', 'b'], mode: 'context' } }),
+        res,
+      );
+      expect(result.statusCode).toBe(200);
+      expect(result.body).toEqual(project);
+      expect(deps.setChatProjectFileModes).toHaveBeenCalledWith(
+        'owner',
+        projectId,
+        ['a', 'b'],
+        'context',
+      );
+    });
+
+    it.each([
+      ['no file ids', { file_ids: [], mode: 'context' }],
+      ['a non-string id', { file_ids: [1], mode: 'context' }],
+      ['an unknown mode', { file_ids: ['a'], mode: 'both' }],
+    ])('rejects a mode change with %s', async (_label, body) => {
+      const { handlers, deps } = setup();
+      const { res, result } = response();
+      await handlers.updateProjectFileModes(request({ params: { projectId }, body }), res);
+      expect(result.statusCode).toBe(400);
+      expect(deps.setChatProjectFileModes).not.toHaveBeenCalled();
+    });
+
+    it('refuses switching to "search" while RAG is disabled', async () => {
+      const { handlers, deps } = setup({ isRagEnabled: () => false });
+      const { res, result } = response();
+      await handlers.updateProjectFileModes(
+        request({ params: { projectId }, body: { file_ids: ['a'], mode: 'search' } }),
+        res,
+      );
+      expect(result.statusCode).toBe(409);
+      expect(deps.setChatProjectFileModes).not.toHaveBeenCalled();
+    });
+
+    it('answers 404 when the project is not the requester’s', async () => {
+      const { handlers } = setup({ setChatProjectFileModes: jest.fn().mockResolvedValue(null) });
+      const { res, result } = response();
+      await handlers.updateProjectFileModes(
+        request({ params: { projectId }, body: { file_ids: ['a'], mode: 'context' } }),
+        res,
+      );
+      expect(result.statusCode).toBe(404);
+    });
+  });
+
   it('surfaces atomic resource errors without pretending the attach succeeded', async () => {
     const { handlers } = setup({
       addChatProjectFile: jest.fn().mockRejectedValue(new Error('Project file limit reached')),
@@ -349,7 +473,9 @@ describe('ChatProject handlers', () => {
     const { res, result } = response();
     await handlers.listProjectFiles(request({ params: { projectId } }), res);
     expect(result.statusCode).toBe(200);
-    expect(result.body).toEqual([{ file_id: 'gone', availability: 'unavailable' }]);
+    expect(result.body).toEqual([
+      { file_id: 'gone', availability: 'unavailable', mode: 'search', modes: [] },
+    ]);
   });
 
   it.each(['listProjectFiles', 'listAvailableProjectFiles'] as const)(

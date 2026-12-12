@@ -17,6 +17,8 @@ const sampleFile: TChatProjectFile = {
   bytes: 2_516_582,
   createdAt: '2026-12-02T10:00:00.000Z',
   availability: 'ready',
+  mode: 'search',
+  modes: ['context', 'search'],
 };
 
 describe('ProjectFileDialog', () => {
@@ -80,7 +82,7 @@ describe('ProjectFileDialog', () => {
         projectId="project-1"
         open={true}
         onOpenChange={onOpenChange}
-        file={{ file_id: 'file-2', availability: 'unavailable' }}
+        file={{ file_id: 'file-2', availability: 'unavailable', mode: 'search', modes: [] }}
         onRemove={onRemove}
         isRemoving={false}
       />,
