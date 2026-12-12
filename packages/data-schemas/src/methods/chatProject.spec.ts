@@ -1249,3 +1249,113 @@ describe('projects.files', () => {
     ]);
   });
 });
+
+describe('project file modes', () => {
+  const owner = new mongoose.Types.ObjectId().toString();
+  const other = new mongoose.Types.ObjectId().toString();
+
+  async function upload(fileId: string, overrides: Partial<IMongoFile> = {}) {
+    return File.create({
+      user: owner,
+      file_id: fileId,
+      filename: `${fileId}.pdf`,
+      filepath: `/uploads/${fileId}.pdf`,
+      type: 'application/pdf',
+      bytes: 1024,
+      embedded: false,
+      context: FileContext.message_attachment,
+      ...overrides,
+    });
+  }
+
+  async function newProject() {
+    const project = await methods.createChatProject(owner, { name: 'Modes' });
+    return project._id!.toString();
+  }
+
+  it('attaches an unindexed file in "context" mode, which "search" would refuse', async () => {
+    const projectId = await newProject();
+    await upload('scan');
+
+    await expect(
+      methods.addChatProjectFile(owner, projectId, 'scan', undefined, 'search'),
+    ).rejects.toThrow('Project file unavailable');
+    const project = await methods.addChatProjectFile(
+      owner,
+      projectId,
+      'scan',
+      undefined,
+      'context',
+    );
+    expect(project?.file_ids).toEqual(['scan']);
+    expect(project?.context_file_ids).toEqual(['scan']);
+  });
+
+  it('keeps the default attach in "search" mode', async () => {
+    const projectId = await newProject();
+    await upload('indexed', { embedded: true });
+    const project = await methods.addChatProjectFile(owner, projectId, 'indexed');
+    expect(project?.file_ids).toEqual(['indexed']);
+    expect(project?.context_file_ids ?? []).toEqual([]);
+  });
+
+  it('refuses "context" for a file that cannot be read whole', async () => {
+    const projectId = await newProject();
+    await upload('deck', {
+      type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    });
+    await expect(
+      methods.addChatProjectFile(owner, projectId, 'deck', undefined, 'context'),
+    ).rejects.toMatchObject({ code: 'CHAT_PROJECT_FILE_MODE' });
+  });
+
+  it('switches modes both ways, marking an unindexed file for lazy indexing', async () => {
+    const projectId = await newProject();
+    await upload('a');
+    await upload('b');
+    await methods.addChatProjectFile(owner, projectId, 'a', undefined, 'context');
+    await methods.addChatProjectFile(owner, projectId, 'b', undefined, 'context');
+
+    const searched = await methods.setChatProjectFileModes(owner, projectId, ['a'], 'search');
+    expect(searched?.context_file_ids).toEqual(['b']);
+    const marked = await File.findOne({ file_id: 'a' }).lean();
+    expect(marked?.metadata?.searchDestination).toBe(true);
+    expect(marked?.embedded).toBe(false);
+
+    const back = await methods.setChatProjectFileModes(owner, projectId, ['a', 'b'], 'context');
+    expect([...(back?.context_file_ids ?? [])].sort()).toEqual(['a', 'b']);
+    /* 「常に渡す」に戻しても、検索用の登録は消さない。 */
+    expect((await File.findOne({ file_id: 'a' }).lean())?.metadata?.searchDestination).toBe(true);
+  });
+
+  it('changes nothing when one requested file is not attached', async () => {
+    const projectId = await newProject();
+    await upload('a');
+    await methods.addChatProjectFile(owner, projectId, 'a', undefined, 'context');
+    await expect(
+      methods.setChatProjectFileModes(owner, projectId, ['a', 'stranger'], 'search'),
+    ).rejects.toThrow('Project file unavailable');
+    expect((await methods.getChatProject(owner, projectId))?.context_file_ids).toEqual(['a']);
+  });
+
+  it('does not let another user attach or change the owner’s files', async () => {
+    const projectId = await newProject();
+    await upload('mine');
+    await expect(
+      methods.setChatProjectFileModes(other, projectId, ['mine'], 'context'),
+    ).resolves.toBeNull();
+    const theirs = await methods.createChatProject(other, { name: 'Theirs' });
+    await expect(
+      methods.addChatProjectFile(other, theirs._id!.toString(), 'mine', undefined, 'context'),
+    ).rejects.toThrow('Project file unavailable');
+  });
+
+  it('drops a removed file from context_file_ids too', async () => {
+    const projectId = await newProject();
+    await upload('a');
+    await methods.addChatProjectFile(owner, projectId, 'a', undefined, 'context');
+    const project = await methods.removeChatProjectFile(owner, projectId, 'a');
+    expect(project?.file_ids).toEqual([]);
+    expect(project?.context_file_ids).toEqual([]);
+  });
+});

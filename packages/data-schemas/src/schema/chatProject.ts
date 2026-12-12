@@ -34,6 +34,11 @@ const chatProjectSchema: Schema<IChatProjectDocument> = new Schema<IChatProjectD
       type: [String],
       default: [],
     },
+    /** `file_ids` のうち、全文・画像のまま毎回渡すもの。ここにないファイルは検索用。 */
+    context_file_ids: {
+      type: [String],
+      default: undefined,
+    },
     user: {
       type: String,
       required: true,

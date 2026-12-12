@@ -67,13 +67,21 @@ const getProjectFiles = async ({
   userId,
   tenantId,
   includeContent = false,
+  includeUnindexed = false,
 }: {
   fileIds: string[];
   userId: string;
   tenantId?: string | null;
   includeContent?: boolean;
+  includeUnindexed?: boolean;
 }): Promise<ProjectFileRecord[]> => {
-  return createMethods(mongoose).getProjectFiles({ fileIds, userId, tenantId, includeContent });
+  return createMethods(mongoose).getProjectFiles({
+    fileIds,
+    userId,
+    tenantId,
+    includeContent,
+    includeUnindexed,
+  });
 };
 
 describe('ChatProject resource hydration', () => {
@@ -354,6 +362,9 @@ describe('ChatProject resource hydration', () => {
       tenantId,
       getProjectFiles,
     });
+    /* 抽出済みの文字（'must never be loaded'）の文字数で見積もる。 */
+    const textModes = { mode: 'search', modes: ['context', 'search'], contextTokens: 20 };
+    const missing = { availability: 'unavailable', mode: 'search', modes: [] };
     expect(views).toEqual([
       {
         file_id: 'ready',
@@ -362,6 +373,7 @@ describe('ChatProject resource hydration', () => {
         bytes: 12,
         createdAt: expect.any(String),
         availability: 'ready',
+        ...textModes,
       },
       {
         file_id: 'expired',
@@ -370,13 +382,54 @@ describe('ChatProject resource hydration', () => {
         bytes: 12,
         createdAt: expect.any(String),
         availability: 'unavailable',
+        ...textModes,
       },
-      {
-        file_id: 'agent-scoped',
-        availability: 'unavailable',
-      },
-      { file_id: 'foreign', availability: 'unavailable' },
-      { file_id: 'missing', availability: 'unavailable' },
+      { file_id: 'agent-scoped', ...missing },
+      { file_id: 'foreign', ...missing },
+      { file_id: 'missing', ...missing },
     ]);
+  });
+
+  describe('file modes', () => {
+    const owner = new mongoose.Types.ObjectId().toString();
+
+    it('treats an unindexed "context" file as ready and keeps it out of file search', async () => {
+      await File.create([
+        file('ctx', owner, { embedded: false, type: 'application/pdf', filename: 'scan.pdf' }),
+        file('idx', owner),
+        file('raw', owner, { embedded: false }),
+      ]);
+      const project = { file_ids: ['ctx', 'idx', 'raw'], context_file_ids: ['ctx'] };
+
+      const views = await listChatProjectFileViews({ project, userId: owner, getProjectFiles });
+      expect(views.map(({ file_id, availability, mode }) => [file_id, availability, mode])).toEqual(
+        [
+          ['ctx', 'ready', 'context'],
+          ['idx', 'ready', 'search'],
+          /* 検索用なのに索引がないファイルは、これまでどおり使えない扱い。 */
+          ['raw', 'unavailable', 'search'],
+        ],
+      );
+      expect(views[0].modes).toEqual(['context', 'search']);
+
+      const files = await resolveChatProjectFiles({ project, userId: owner, getProjectFiles });
+      expect(files.map((runtime) => runtime.file_id)).toEqual(['idx']);
+    });
+
+    it('treats a project without context_file_ids as all "search"', async () => {
+      await File.create([file('old', owner)]);
+      const views = await listChatProjectFileViews({
+        project: { file_ids: ['old'] },
+        userId: owner,
+        getProjectFiles,
+      });
+      expect(views[0]).toEqual(expect.objectContaining({ mode: 'search', availability: 'ready' }));
+    });
+
+    it('keeps the availability check strict for search mode', () => {
+      const unindexed = { context: FileContext.message_attachment };
+      expect(getChatProjectFileAvailability(unindexed)).toBe('unavailable');
+      expect(getChatProjectFileAvailability(unindexed, 'context')).toBe('ready');
+    });
   });
 });

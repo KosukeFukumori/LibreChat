@@ -1,6 +1,12 @@
 import { Types } from 'mongoose';
 import { createHash } from 'crypto';
-import { EToolResources, FileContext, FileSources, getCodeEnvRefs } from 'librechat-data-provider';
+import {
+  FileSources,
+  FileContext,
+  getCodeEnvRefs,
+  EToolResources,
+  PROJECT_CONTEXT_MIME_PATTERN,
+} from 'librechat-data-provider';
 import type {
   TFile,
   FilePage,
@@ -91,13 +97,15 @@ export type AvailableProjectFileRecord = {
   embedded?: boolean;
   metadata?: { searchDestination?: boolean; routingMimeType?: string };
   context?: string;
+  /** 抽出済みの文字数。`includeUnindexed` で取得したときだけ入る。 */
+  textLength?: number;
   user: string;
   tenantId?: string;
   createdAt?: Date;
   updatedAt?: Date;
 };
 
-type AvailableProjectFileRecordSource = Pick<
+type AvailableProjectFileRecordSource = { textLength?: number } & Pick<
   IMongoFile,
   | '_id'
   | 'file_id'
@@ -143,6 +151,7 @@ function normalizeAvailableProjectFileRecord(
         }
       : {}),
     ...(file.context !== undefined ? { context: file.context } : {}),
+    ...(file.textLength !== undefined ? { textLength: file.textLength } : {}),
     user: file.user.toString(),
     ...(file.tenantId !== undefined ? { tenantId: file.tenantId } : {}),
     ...(file.createdAt !== undefined ? { createdAt: file.createdAt } : {}),
@@ -152,6 +161,8 @@ function normalizeAvailableProjectFileRecord(
 
 export type AvailableProjectFilesOptions = FileOwnerScope & {
   excludedFileIds?: string[];
+  /** 検索用の索引がなくても、全文・画像のまま渡せるファイルを候補に含める。 */
+  includeUnindexed?: boolean;
   limit?: number;
   cursor?: string | null;
   search?: string;
@@ -186,9 +197,13 @@ export type ProjectFileRecord = {
   previewRevision?: string;
   status?: 'pending' | 'ready' | 'failed';
   text?: string;
+  /** 抽出済みの文字数。`includeUnindexed` で本文なしに取得したときだけ入る。 */
+  textLength?: number;
+  height?: number;
+  width?: number;
 };
 
-type ProjectFileRecordSource = Pick<
+type ProjectFileRecordSource = { textLength?: number } & Pick<
   IMongoFile,
   | '_id'
   | 'file_id'
@@ -212,6 +227,8 @@ type ProjectFileRecordSource = Pick<
   | 'previewRevision'
   | 'status'
   | 'text'
+  | 'height'
+  | 'width'
 >;
 
 function normalizeProjectFileRecord(file: ProjectFileRecordSource): ProjectFileRecord {
@@ -250,13 +267,27 @@ function normalizeProjectFileRecord(file: ProjectFileRecordSource): ProjectFileR
     ...(file.previewRevision !== undefined ? { previewRevision: file.previewRevision } : {}),
     ...(file.status !== undefined ? { status: file.status } : {}),
     ...(file.text !== undefined ? { text: file.text } : {}),
+    ...(file.textLength !== undefined ? { textLength: file.textLength } : {}),
+    ...(file.height !== undefined ? { height: file.height } : {}),
+    ...(file.width !== undefined ? { width: file.width } : {}),
   };
 }
 
 export type ProjectFilesOptions = FileOwnerScope & {
   fileIds: string[];
   includeContent?: boolean;
+  /** 検索用の索引がないファイルも返す。既定では索引のあるものだけを返す。 */
+  includeUnindexed?: boolean;
 };
+
+/** 検索用の索引があるファイルの条件。クエリごとに新しく作り、Mongoose による書き換えが他へ波及しないようにする。 */
+const indexedFileFilter = (): QueryFilter<IMongoFile>[] => [
+  { embedded: true },
+  { 'metadata.searchDestination': true },
+];
+
+/** 本文を転送せずに、抽出済みの文字数だけを得る。 */
+const TEXT_LENGTH_PROJECTION = { textLength: { $strLenCP: { $ifNull: ['$text', ''] } } };
 
 export class InvalidAvailableProjectFilesCursorError extends Error {
   constructor() {
@@ -1130,13 +1161,14 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     userId,
     tenantId,
     includeContent = false,
+    includeUnindexed = false,
   }: ProjectFilesOptions): Promise<ProjectFileRecord[]> {
     const File = mongoose.models.File as Model<IMongoFile>;
     const query = File.find({
       trashedAt: null,
       file_id: { $in: fileIds },
       user: userId,
-      $or: [{ embedded: true }, { 'metadata.searchDestination': true }],
+      ...(includeUnindexed ? {} : { $or: indexedFileFilter() }),
       context: FileContext.message_attachment,
       // Mongo's null predicate matches explicit null and legacy missing tenant fields.
       tenantId: tenantId != null && tenantId !== '' ? tenantId : null,
@@ -1167,6 +1199,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         updatedAt: 1,
         previewRevision: 1,
         status: 1,
+        ...(includeUnindexed ? { height: 1, width: 1, ...TEXT_LENGTH_PROJECTION } : {}),
       });
     }
     const files = (await query.lean<ProjectFileRecordSource[]>()) ?? [];
@@ -1180,6 +1213,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     limit = DEFAULT_AVAILABLE_PROJECT_FILES_LIMIT,
     cursor,
     search,
+    includeUnindexed = false,
     now = new Date(),
   }: AvailableProjectFilesOptions): Promise<AvailableProjectFilesResult> {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_AVAILABLE_PROJECT_FILES_LIMIT) {
@@ -1192,7 +1226,13 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         trashedAt: null,
         user: userId,
         tenantId: tenantId != null && tenantId !== '' ? tenantId : null,
-        $or: [{ embedded: true }, { 'metadata.searchDestination': true }],
+        $or: includeUnindexed
+          ? [
+              ...indexedFileFilter(),
+              { type: { $regex: PROJECT_CONTEXT_MIME_PATTERN, $options: 'i' } },
+              { text: { $type: 'string', $ne: '' } },
+            ]
+          : indexedFileFilter(),
         context: FileContext.message_attachment,
         $and: [{ $or: [{ expiredAt: null }, { expiredAt: { $gt: now } }] }],
       },
@@ -1230,6 +1270,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         tenantId: 1,
         createdAt: 1,
         updatedAt: 1,
+        ...(includeUnindexed ? TEXT_LENGTH_PROJECTION : {}),
       })
       .sort({ _id: -1 })
       .limit(limit + 1)
@@ -2173,7 +2214,10 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         [...idsByScope.values()].map(({ user, tenantId, fileIds }) =>
           ChatProject.updateMany(
             { user, $and: [{ tenantId }], file_ids: { $in: fileIds } },
-            { $pull: { file_ids: { $in: fileIds } }, $inc: { contextRevision: 1 } },
+            {
+              $pull: { file_ids: { $in: fileIds }, context_file_ids: { $in: fileIds } },
+              $inc: { contextRevision: 1 },
+            },
           ),
         ),
       );
@@ -2191,7 +2235,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     try {
       await ChatProject.updateMany(
         { user, 'file_ids.0': { $exists: true } },
-        { $set: { file_ids: [] }, $inc: { contextRevision: 1 } },
+        { $set: { file_ids: [], context_file_ids: [] }, $inc: { contextRevision: 1 } },
       );
     } catch (error) {
       logger.warn('[detachAllUserFilesFromProjects] Failed to detach deleted files', error);

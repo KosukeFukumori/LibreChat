@@ -134,11 +134,11 @@ export default function ProjectWorkspace() {
     projectId,
   );
   const { data: startupConfig } = useGetStartupConfig();
-  const isRagEnabled = startupConfig?.ragEnabled === true;
   /** A limit of 0 turns the field off for the deployment: no editor, and nothing shown. */
   const hasInstructions = startupConfig?.projects?.maxInstructionsLength !== 0;
   const hasDescription = startupConfig?.projects?.maxDescriptionLength !== 0;
-  const hasFiles = isRagEnabled && projectFilesEnabled(startupConfig?.projects);
+  /** 「常に渡す」資料はファイル検索に依存しないので、RAG がなくても Files 欄を出す。 */
+  const hasFiles = projectFilesEnabled(startupConfig?.projects);
   const conversation = useRecoilValue(store.conversationByIndex(0));
   const { newConversation } = useNewConvo();
   const activeProjectId = project?._id;

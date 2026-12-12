@@ -7,6 +7,8 @@ export interface IChatProject {
   instructions?: string;
   contextRevision?: number;
   file_ids?: string[];
+  /** `file_ids` のうち、全文・画像のまま毎回渡すもの。ここにないファイルは検索用。 */
+  context_file_ids?: string[];
   hasInstructions?: boolean;
   fileCount?: number;
   user: string;
