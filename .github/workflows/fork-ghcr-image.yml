@@ -17,7 +17,7 @@ on:
       - 'packages/**'
       - 'package.json'
       - 'package-lock.json'
-      - 'Dockerfile'
+      - 'Dockerfile.multi'
       - '.dockerignore'
       - '.github/workflows/fork-ghcr-image.yml'
       - '!**.md'
@@ -99,8 +99,9 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: Dockerfile
-          target: node
+          # 本家の本番用イメージ（librechat-dev-api）と同じ構成。ビルド済みの成果物と本番用の依存だけを入れる
+          file: Dockerfile.multi
+          target: api-build
           platforms: ${{ env.PLATFORMS }}
           push: true
           tags: ${{ env.TAGS }}
