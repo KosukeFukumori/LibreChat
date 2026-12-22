@@ -44,6 +44,8 @@ interface FilePreviewDialogProps {
   fileSource?: string;
   fileSize?: number;
   deliveryPath?: TFile['llmDeliveryPath'];
+  /** The project the file may belong to when the viewer did not add it. */
+  projectId?: string | null;
   /** Where focus returns on close when the dialog is opened without a trigger. */
   triggerRef?: React.RefObject<HTMLElement | null>;
 }
@@ -81,14 +83,14 @@ export function getDisplayType(
     if (fileType.includes('pdf')) {
       return 'PDF';
     }
-    if (fileType.includes('word') || fileType.includes('document')) {
-      return localize('com_ui_file_type_document');
-    }
     if (fileType.includes('spreadsheet') || fileType.includes('excel')) {
       return localize('com_ui_file_type_spreadsheet');
     }
     if (fileType.includes('presentation') || fileType.includes('powerpoint')) {
       return localize('com_ui_file_type_presentation');
+    }
+    if (fileType.includes('word') || fileType.includes('document')) {
+      return localize('com_ui_file_type_document');
     }
     if (fileType.includes('image')) {
       return localize('com_ui_file_type_image');
@@ -119,13 +121,14 @@ export default function FilePreviewDialog({
   fileSource,
   fileSize,
   deliveryPath,
+  projectId,
   triggerRef,
 }: FilePreviewDialogProps) {
   const localize = useLocalize();
   const viewLabelId = useId();
   const { useUser, useFileMap } = useMessagePartsHost();
   const user = useUser();
-  const { shareId } = useShareContext();
+  const { shareId, projectId: sharedProjectId } = useShareContext();
   const fileMap = useFileMap();
   const textDelivery = shouldUseExtractedTextPreview(
     deliveryPath ?? (!shareId && fileId ? fileMap?.[fileId]?.llmDeliveryPath : undefined),
@@ -136,9 +139,22 @@ export default function FilePreviewDialog({
   const dual = textDelivery && kind === 'pdf';
   const [view, setView] = useState<PreviewView>(DEFAULT_PREVIEW_VIEW);
   // Downloads own URLs; previews share bytes and create only their display URL.
-  const { refetch: downloadOwned } = useFileDownload(user?.id ?? '', fileId, { direct: false });
-  const { refetch: downloadShared } = useSharedFileDownload(shareId, fileId);
-  const { refetch: previewFile } = useFilePreviewBlob(user?.id, fileId, shareId);
+  const { refetch: downloadOwned } = useFileDownload(user?.id ?? '', fileId, {
+    direct: false,
+    projectId,
+  });
+  const { refetch: downloadShared } = useSharedFileDownload(
+    shareId,
+    fileId,
+    'download',
+    sharedProjectId,
+  );
+  const { refetch: previewFile } = useFilePreviewBlob(
+    user?.id,
+    fileId,
+    shareId,
+    shareId ? sharedProjectId : projectId,
+  );
   // A shared viewer must stay inside the share-scoped authorization boundary;
   // citation and retrieval previews do not carry a rewritten filepath signal.
   const useShared = shouldUseSharedFileDownload(shareId, fileId);
@@ -166,6 +182,7 @@ export default function FilePreviewDialog({
       enabled: open && showExtractedText && !!fileId,
     },
     shareId,
+    sharedProjectId,
   );
   const downloadFilename = getDownloadFilename(fileName, fileId, fileSource);
   const displayedText = showExtractedText ? (extractedPreview?.text ?? null) : fileContent;

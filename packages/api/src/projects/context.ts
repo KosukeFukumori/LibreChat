@@ -1,15 +1,20 @@
+import { projectFileRefs } from '@librechat/data-schemas';
 import { projectFilesEnabled } from 'librechat-data-provider';
+import type { IChatProject, IConversation, ProjectFileRef } from '@librechat/data-schemas';
 import type { TEndpointOption, TChatProjectsConfig } from 'librechat-data-provider';
-import type { IChatProject, IConversation } from '@librechat/data-schemas';
 import type { CanonicalProjectResource, GetProjectFiles } from './resources';
 import { PARTIAL_RESOLVED_CONVERSATION } from '../agents/conversationSymbols';
 import { resolveChatProjectResources } from './resources';
+import { readEventBinding } from '../agents/chat/origin';
 
 export interface ResolvedChatProjectContext {
   projectId: string;
   contextRevision: number;
   instructions: string;
-  file_ids: string[];
+  /** The project's files, each with the person who added it: the only names they are looked up by. */
+  files: readonly ProjectFileRef[];
+  /** `files` のうち、全文・画像のまま毎回渡すもの。並びは `files` に揃える。未設定は空と同じ。 */
+  context_file_ids?: string[];
   /** Owner-scoped canonical file metadata, with no extracted content. */
   resources: readonly CanonicalProjectResource[];
 }
@@ -20,7 +25,10 @@ export type ConversationSnapshot = Partial<IConversation> & {
   tenantId?: string | null;
 };
 
-type ProjectSnapshot = Pick<IChatProject, 'instructions' | 'contextRevision' | 'file_ids'> & {
+type ProjectSnapshot = Pick<
+  IChatProject,
+  'user' | 'instructions' | 'contextRevision' | 'file_ids' | 'contributed' | 'context_file_ids'
+> & {
   _id?: { toString(): string } | string;
   tenantId?: string | null;
 };
@@ -36,6 +44,8 @@ export interface ResolveChatProjectContextInput {
 }
 export interface ResolveChatProjectContextDeps {
   getConvo: (userId: string, conversationId: string) => Promise<ConversationSnapshot | null>;
+  /** Build it with `projectReaderFor` or `requestProjectReader`: it decides who may open the
+   *  project, and answers `null` when the user may not. */
   getChatProject: (userId: string, projectId: string) => Promise<ProjectSnapshot | null>;
   getProjectFiles: GetProjectFiles;
   /**
@@ -59,8 +69,6 @@ export const NO_CHAT_PROJECT_CONTEXT_KEY = 'chat-project:none';
 
 export interface ChatProjectTenantSource {
   user: { id: string; tenantId?: string | null };
-  _agentEventBindingParentConversationId?: string | null;
-  _agentEventBindingTenantId?: string | null;
 }
 
 /** An empty tenant id is no tenant, as the project file queries already treat it. */
@@ -73,9 +81,8 @@ export function isSameChatProjectTenant(
 
 /** Bound child conversations resolve project context in the event binding's tenant. */
 export function getChatProjectTenantId(req: ChatProjectTenantSource): string | null | undefined {
-  return req._agentEventBindingParentConversationId != null
-    ? req._agentEventBindingTenantId
-    : req.user.tenantId || undefined;
+  const binding = readEventBinding(req);
+  return binding?.parentConversationId != null ? binding.tenantId : req.user.tenantId || undefined;
 }
 
 export interface AgentProjectContextRequest extends ChatProjectTenantSource {
@@ -90,23 +97,21 @@ export interface AgentProjectContextRequest extends ChatProjectTenantSource {
 export async function hydrateChatProjectContextResources(
   context: ResolvedChatProjectContext,
   {
-    userId,
     tenantId,
     getProjectFiles,
   }: {
-    userId: string;
     tenantId?: string | null;
     getProjectFiles: GetProjectFiles;
   },
 ): Promise<ResolvedChatProjectContext> {
-  if (context.resources.length === new Set(context.file_ids).size) {
+  if (context.resources.length === context.files.length) {
     return context;
   }
   return {
     ...context,
     resources: await resolveChatProjectResources({
-      project: { file_ids: context.file_ids },
-      userId,
+      files: context.files,
+      context_file_ids: context.context_file_ids,
       tenantId: tenantId ?? undefined,
       getProjectFiles,
     }),
@@ -267,16 +272,21 @@ export async function resolveChatProjectContext(
     typeof project._id === 'string' && project._id !== ''
       ? project._id
       : (project._id?.toString() ?? projectId);
-  const file_ids =
-    projectFilesEnabled(deps.projectsConfig) && Array.isArray(project.file_ids)
-      ? project.file_ids.filter((fileId): fileId is string => typeof fileId === 'string')
-      : [];
+  const files = projectFilesEnabled(deps.projectsConfig) ? projectFileRefs(project) : [];
+  const contextIds = new Set(
+    Array.isArray(project.context_file_ids)
+      ? project.context_file_ids.filter((fileId): fileId is string => typeof fileId === 'string')
+      : [],
+  );
+  const context_file_ids = files
+    .map((file) => file.file_id)
+    .filter((fileId) => contextIds.has(fileId));
   const resources =
     includeResources === false
       ? []
       : await resolveChatProjectResources({
-          project: { file_ids },
-          userId,
+          files,
+          context_file_ids,
           tenantId: tenantId ?? undefined,
           getProjectFiles: deps.getProjectFiles,
         });
@@ -290,7 +300,8 @@ export async function resolveChatProjectContext(
       deps.projectsConfig?.maxInstructionsLength !== 0 && typeof project.instructions === 'string'
         ? project.instructions
         : '',
-    file_ids,
+    files,
+    context_file_ids,
     resources,
   };
 }
@@ -307,7 +318,7 @@ export function getChatProjectContextKey(
     resource.availability,
     resource.version,
   ]);
-  return `chat-project:${context.projectId}:${context.contextRevision}:${JSON.stringify(context.file_ids)}:${JSON.stringify(resourceKey)}`;
+  return `chat-project:${context.projectId}:${context.contextRevision}:${JSON.stringify(context.files.map((file) => file.file_id))}:${JSON.stringify(context.context_file_ids ?? [])}:${JSON.stringify(resourceKey)}`;
 }
 
 export function formatChatProjectInstructions(

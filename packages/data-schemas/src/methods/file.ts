@@ -1,6 +1,12 @@
 import { Types } from 'mongoose';
 import { createHash } from 'crypto';
-import { EToolResources, FileContext, FileSources, getCodeEnvRefs } from 'librechat-data-provider';
+import {
+  FileSources,
+  FileContext,
+  getCodeEnvRefs,
+  EToolResources,
+  PROJECT_CONTEXT_MIME_PATTERN,
+} from 'librechat-data-provider';
 import type {
   TFile,
   FilePage,
@@ -29,9 +35,10 @@ import type {
   DeleteFilesOptions,
   DeleteFilesResult,
 } from '~/types/file';
+import type { IChatProject, IChatProjectDocument, ProjectFileRef } from '~/types';
 import type { ReleaseResult } from './retentionFiles';
-import type { IChatProjectDocument } from '~/types';
 import { buildCursorPredicate, decodeFileCursor, encodeFileCursor } from './fileCursor';
+import { matchProjectFiles, projectFileRefs } from '~/utils/projectFiles';
 import { fileContentUpdate, writesFileContent } from './fileContent';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { readResponseArtifactCatalog } from './artifacts';
@@ -91,13 +98,15 @@ export type AvailableProjectFileRecord = {
   embedded?: boolean;
   metadata?: { searchDestination?: boolean; routingMimeType?: string };
   context?: string;
+  /** 抽出済みの文字数。`includeUnindexed` で取得したときだけ入る。 */
+  textLength?: number;
   user: string;
   tenantId?: string;
   createdAt?: Date;
   updatedAt?: Date;
 };
 
-type AvailableProjectFileRecordSource = Pick<
+type AvailableProjectFileRecordSource = { textLength?: number } & Pick<
   IMongoFile,
   | '_id'
   | 'file_id'
@@ -143,6 +152,7 @@ function normalizeAvailableProjectFileRecord(
         }
       : {}),
     ...(file.context !== undefined ? { context: file.context } : {}),
+    ...(file.textLength !== undefined ? { textLength: file.textLength } : {}),
     user: file.user.toString(),
     ...(file.tenantId !== undefined ? { tenantId: file.tenantId } : {}),
     ...(file.createdAt !== undefined ? { createdAt: file.createdAt } : {}),
@@ -152,6 +162,8 @@ function normalizeAvailableProjectFileRecord(
 
 export type AvailableProjectFilesOptions = FileOwnerScope & {
   excludedFileIds?: string[];
+  /** 検索用の索引がなくても、全文・画像のまま渡せるファイルを候補に含める。 */
+  includeUnindexed?: boolean;
   limit?: number;
   cursor?: string | null;
   search?: string;
@@ -186,9 +198,19 @@ export type ProjectFileRecord = {
   previewRevision?: string;
   status?: 'pending' | 'ready' | 'failed';
   text?: string;
+  /** 抽出済みの文字数。`includeUnindexed` で本文なしに取得したときだけ入る。 */
+  textLength?: number;
+  height?: number;
+  width?: number;
 };
 
-type ProjectFileRecordSource = Pick<
+/** A user's stored file as a run reads it, without database types. */
+export type OwnedFileRecord = Pick<
+  ProjectFileRecord,
+  'file_id' | 'filename' | 'filepath' | 'storageKey' | 'bytes' | 'type' | 'metadata' | 'expiredAt'
+> & { source: string };
+
+type ProjectFileRecordSource = { textLength?: number } & Pick<
   IMongoFile,
   | '_id'
   | 'file_id'
@@ -212,6 +234,8 @@ type ProjectFileRecordSource = Pick<
   | 'previewRevision'
   | 'status'
   | 'text'
+  | 'height'
+  | 'width'
 >;
 
 function normalizeProjectFileRecord(file: ProjectFileRecordSource): ProjectFileRecord {
@@ -250,13 +274,29 @@ function normalizeProjectFileRecord(file: ProjectFileRecordSource): ProjectFileR
     ...(file.previewRevision !== undefined ? { previewRevision: file.previewRevision } : {}),
     ...(file.status !== undefined ? { status: file.status } : {}),
     ...(file.text !== undefined ? { text: file.text } : {}),
+    ...(file.textLength !== undefined ? { textLength: file.textLength } : {}),
+    ...(file.height !== undefined ? { height: file.height } : {}),
+    ...(file.width !== undefined ? { width: file.width } : {}),
   };
 }
 
-export type ProjectFilesOptions = FileOwnerScope & {
-  fileIds: string[];
+export type ProjectFilesOptions = {
+  /** Take them from a project the caller was just let into, through `projectFileRefs`. */
+  files: readonly ProjectFileRef[];
+  tenantId?: string | null;
   includeContent?: boolean;
+  /** 検索用の索引がないファイルも返す。既定では索引のあるものだけを返す。 */
+  includeUnindexed?: boolean;
 };
+
+/** 検索用の索引があるファイルの条件。クエリごとに新しく作り、Mongoose による書き換えが他へ波及しないようにする。 */
+const indexedFileFilter = (): QueryFilter<IMongoFile>[] => [
+  { embedded: true },
+  { 'metadata.searchDestination': true },
+];
+
+/** 本文を転送せずに、抽出済みの文字数だけを得る。 */
+const TEXT_LENGTH_PROJECTION = { textLength: { $strLenCP: { $ifNull: ['$text', ''] } } };
 
 export class InvalidAvailableProjectFilesCursorError extends Error {
   constructor() {
@@ -351,6 +391,13 @@ function fileStorageCleanupFilter(data: FileStorageCleanupParams): QueryFilter<I
       : { embedded: { $ne: true } }),
   };
 }
+
+/**
+ * Most times a clean-up reads projects again after a concurrent change. A termination bound and not
+ * a setting: one edit landing in between costs one round, and a reference left behind only shows
+ * its file as unavailable.
+ */
+const DETACH_ATTEMPTS = 8;
 
 // Internal driver batch bound, not a limit on the number of files a turn can use.
 const FILE_USAGE_BATCH_SIZE = 100;
@@ -570,6 +617,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     ownerScope?: FileOwnerScope,
   ) => Promise<IMongoFile[]>;
   getUserCodeFiles: (fileIds: string[], ownerScope: FileOwnerScope) => Promise<IMongoFile[]>;
+  getOwnedFiles: (fileIds: string[], owner: FileOwnerScope) => Promise<OwnedFileRecord[]>;
   getDeferredProvisionFiles: (
     fileIds: string[],
     ownerScope: FileOwnerScope,
@@ -774,7 +822,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
       const published = await File.findOneAndUpdate(
         filter,
         { $setOnInsert: insert },
-        { upsert: true, new: true, runValidators: true, timestamps: false },
+        { upsert: true, returnDocument: 'after', runValidators: true, timestamps: false },
       ).lean<RunArtifactDocument>();
       if (published == null) {
         throw new Error('Run artifact publication did not produce a file');
@@ -1126,17 +1174,23 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   }
 
   async function getProjectFiles({
-    fileIds,
-    userId,
+    files: refs,
     tenantId,
     includeContent = false,
+    includeUnindexed = false,
   }: ProjectFilesOptions): Promise<ProjectFileRecord[]> {
+    if (refs.length === 0) {
+      return [];
+    }
     const File = mongoose.models.File as Model<IMongoFile>;
     const query = File.find({
       trashedAt: null,
-      file_id: { $in: fileIds },
-      user: userId,
-      $or: [{ embedded: true }, { 'metadata.searchDestination': true }],
+      $and: [
+        matchProjectFiles(refs),
+        ...(includeUnindexed
+          ? []
+          : [{ $or: [{ embedded: true }, { 'metadata.searchDestination': true }] }]),
+      ],
       context: FileContext.message_attachment,
       // Mongo's null predicate matches explicit null and legacy missing tenant fields.
       tenantId: tenantId != null && tenantId !== '' ? tenantId : null,
@@ -1167,6 +1221,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         updatedAt: 1,
         previewRevision: 1,
         status: 1,
+        ...(includeUnindexed ? { height: 1, width: 1, ...TEXT_LENGTH_PROJECTION } : {}),
       });
     }
     const files = (await query.lean<ProjectFileRecordSource[]>()) ?? [];
@@ -1180,6 +1235,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     limit = DEFAULT_AVAILABLE_PROJECT_FILES_LIMIT,
     cursor,
     search,
+    includeUnindexed = false,
     now = new Date(),
   }: AvailableProjectFilesOptions): Promise<AvailableProjectFilesResult> {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_AVAILABLE_PROJECT_FILES_LIMIT) {
@@ -1192,7 +1248,13 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         trashedAt: null,
         user: userId,
         tenantId: tenantId != null && tenantId !== '' ? tenantId : null,
-        $or: [{ embedded: true }, { 'metadata.searchDestination': true }],
+        $or: includeUnindexed
+          ? [
+              ...indexedFileFilter(),
+              { type: { $regex: PROJECT_CONTEXT_MIME_PATTERN, $options: 'i' } },
+              { text: { $type: 'string', $ne: '' } },
+            ]
+          : indexedFileFilter(),
         context: FileContext.message_attachment,
         $and: [{ $or: [{ expiredAt: null }, { expiredAt: { $gt: now } }] }],
       },
@@ -1230,6 +1292,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         tenantId: 1,
         createdAt: 1,
         updatedAt: 1,
+        ...(includeUnindexed ? TEXT_LENGTH_PROJECTION : {}),
       })
       .sort({ _id: -1 })
       .limit(limit + 1)
@@ -1306,7 +1369,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
        *  bumping it here would make a failed sweep look like a newer writer
        *  and a background harvest would drop its attachment. Same reasoning
        *  as `claimCodeFile`. */
-      { new: true, projection: { deletionAttempts: 1 }, timestamps: false },
+      { returnDocument: 'after', projection: { deletionAttempts: 1 }, timestamps: false },
     ).lean<Pick<IMongoFile, 'deletionAttempts'> | null>();
 
     return file?.deletionAttempts ?? 0;
@@ -1585,6 +1648,23 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   }
 
   /**
+   * Files of exactly this user and tenant, by ID. An owner without a tenant gets only files
+   * without one. A missing file is left out of the result, and a failed query throws.
+   */
+  async function getOwnedFiles(
+    fileIds: string[],
+    owner: FileOwnerScope,
+  ): Promise<OwnedFileRecord[]> {
+    if (!fileIds.length) return [];
+    const files = await getFiles({
+      file_id: { $in: fileIds },
+      user: owner.userId,
+      $and: [{ tenantId: owner.tenantId ?? null }],
+    });
+    return files ?? [];
+  }
+
+  /**
    * Retrieves user-uploaded execute_code files (not code-generated) by their file IDs.
    * These are files with fileIdentifier metadata but context is NOT execute_code (e.g., agents or message_attachment).
    * File IDs should be collected from message.files arrays in the current thread.
@@ -1671,7 +1751,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
          *  write — bumping `updatedAt` here would make the row look freshly
          *  written to the background harvest's out-of-order guard, which
          *  compares `updatedAt` against the harvest's start time. */
-        { upsert: true, new: true, timestamps: false },
+        { upsert: true, returnDocument: 'after', timestamps: false },
       ).lean<IMongoFile>();
     } catch (error) {
       rethrowCodeFileStorageConflict(error);
@@ -1723,7 +1803,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
           ...fileContentUpdate(fileData),
           $setOnInsert: { embeddingOwnersComplete: true, embeddingOwnersTrackedAt: new Date() },
         },
-        { new: true, upsert: true },
+        { returnDocument: 'after', upsert: true },
       ).lean<IMongoFile>();
     } catch (error) {
       if (generatedOutput) rethrowCodeFileStorageConflict(error);
@@ -1766,7 +1846,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     return File.findOneAndUpdate(
       query,
       { ...update, $unset: { expiresAt: '' } },
-      { new: true, timestamps: writesFileContent(update) },
+      { returnDocument: 'after', timestamps: writesFileContent(update) },
     ).lean<IMongoFile>();
   }
 
@@ -1821,7 +1901,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     return File.findOneAndUpdate(
       { file_id },
       { $set: update, $unset: { expiresAt: '' } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean<IMongoFile>();
   }
 
@@ -2043,7 +2123,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         $addToSet: { 'metadata.embeddedEntities': data.entityId },
         $unset: { expiresAt: '' },
       },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean<IMongoFile>();
   }
 
@@ -2111,7 +2191,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     const scope = user ? { userId: user, tenantId } : undefined;
     /** Usage and temporary-upload cleanup are bookkeeping, not content writes. */
     return File.findOneAndUpdate(fileUsageFilter(file_id, scope), fileUsageUpdate(inc), {
-      new: true,
+      returnDocument: 'after',
       timestamps: false,
     }).lean<IMongoFile>();
   }
@@ -2143,8 +2223,55 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   }
 
   /**
-   * Removes deleted file ids from the owner's Chat Projects so a project never
-   * keeps a dangling reference, bumping the revision of every project it changes.
+   * Takes the refs `doomed` picks out of each project `filter` finds, with their record of who
+   * added them. A removal names files by id alone, so it only lands at the revision the refs were
+   * read at: by then the id may stand for a file somebody else attached. A project that changed in
+   * between is read again.
+   */
+  async function detachProjectRefs(
+    ChatProject: Model<IChatProjectDocument>,
+    filter: QueryFilter<IChatProjectDocument>,
+    doomed: (ref: ProjectFileRef) => boolean,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < DETACH_ATTEMPTS; attempt++) {
+      const projects = await ChatProject.find(filter)
+        .select('user file_ids contributed contextRevision')
+        .lean<
+          Pick<IChatProject, '_id' | 'user' | 'file_ids' | 'contributed' | 'contextRevision'>[]
+        >();
+      const settled = await Promise.all(
+        projects.map(async (project) => {
+          const ids = projectFileRefs(project)
+            .filter(doomed)
+            .map((ref) => ref.file_id);
+          if (ids.length === 0) {
+            return true;
+          }
+          const result = await ChatProject.updateOne(
+            { _id: project._id, contextRevision: project.contextRevision ?? null },
+            {
+              $pull: {
+                file_ids: { $in: ids },
+                contributed: { file_id: { $in: ids } },
+                context_file_ids: { $in: ids },
+              },
+              $inc: { contextRevision: 1 },
+            },
+          );
+          return result.matchedCount > 0;
+        }),
+      );
+      if (settled.every(Boolean)) {
+        return;
+      }
+    }
+    throw new Error('Projects kept changing while deleted files were taken out of them');
+  }
+
+  /**
+   * Removes deleted files from every Chat Project that refers to them, their owner's and those of
+   * others they were added to, so a project never keeps a dangling reference. Bumps the revision
+   * of every project it changes.
    */
   async function detachFilesFromProjects(
     files: { file_id: string; user: { toString(): string }; tenantId?: string | null }[],
@@ -2170,12 +2297,36 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     }
     try {
       await Promise.all(
-        [...idsByScope.values()].map(({ user, tenantId, fileIds }) =>
-          ChatProject.updateMany(
-            { user, $and: [{ tenantId }], file_ids: { $in: fileIds } },
-            { $pull: { file_ids: { $in: fileIds } }, $inc: { contextRevision: 1 } },
-          ),
-        ),
+        [...idsByScope.values()].flatMap(({ user, tenantId, fileIds }) => {
+          const ids = { $in: fileIds };
+          const deleted = new Set(fileIds);
+          return [
+            ChatProject.updateMany(
+              {
+                user,
+                $and: [{ tenantId }],
+                file_ids: ids,
+                'contributed.file_id': { $nin: fileIds },
+              },
+              {
+                $pull: { file_ids: ids, context_file_ids: ids },
+                $inc: { contextRevision: 1 },
+              },
+            ),
+            /** Somebody else's file can carry the same id, so these are told apart one by one. */
+            detachProjectRefs(
+              ChatProject,
+              {
+                $and: [{ tenantId }],
+                $or: [
+                  { user, file_ids: ids, 'contributed.file_id': ids },
+                  { contributed: { $elemMatch: { user, file_id: ids } } },
+                ],
+              },
+              (ref) => ref.user === user && deleted.has(ref.file_id),
+            ),
+          ];
+        }),
       );
     } catch (error) {
       logger.warn('[detachFilesFromProjects] Failed to detach deleted files from projects', error);
@@ -2189,10 +2340,17 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
       return;
     }
     try {
-      await ChatProject.updateMany(
-        { user, 'file_ids.0': { $exists: true } },
-        { $set: { file_ids: [] }, $inc: { contextRevision: 1 } },
-      );
+      await Promise.all([
+        ChatProject.updateMany(
+          { user, 'file_ids.0': { $exists: true }, 'contributed.0': { $exists: false } },
+          { $set: { file_ids: [], context_file_ids: [] }, $inc: { contextRevision: 1 } },
+        ),
+        detachProjectRefs(
+          ChatProject,
+          { $or: [{ user, 'contributed.0': { $exists: true } }, { 'contributed.user': user }] },
+          (ref) => ref.user === user,
+        ),
+      ]);
     } catch (error) {
       logger.warn('[detachAllUserFilesFromProjects] Failed to detach deleted files', error);
     }
@@ -2522,6 +2680,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     getToolFilesByIds,
     getCodeGeneratedFiles,
     getUserCodeFiles,
+    getOwnedFiles,
     getDeferredProvisionFiles,
     claimCodeFile,
     commitCodeFile,

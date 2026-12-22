@@ -38,6 +38,7 @@ const {
   applyCspNonce,
   createCspPolicy,
   shellCacheHeaders,
+  shellOpenerHeaders,
   escapeHtmlAttribute,
   ErrorController,
   QUERY_DEVTOOLS_HEADER,
@@ -45,7 +46,7 @@ const {
   performStartupChecks,
   handleJsonParseError,
   initializeFileStorage,
-  loadToolApprovalHooks,
+  loadConfiguredToolApprovalHooks,
   maybeInjectQueryDevtoolsBootstrap,
   injectConfiguredFooterBootstrap,
   injectSidebarBootstrap,
@@ -69,13 +70,13 @@ const {
   configureAgentEventRuntime,
   rejectClusteredAgentEvents,
   GenerationJobManager,
+  checkDiscordWorkerStreams,
+  startDiscordApiWorker,
   createAgentEventTerminalHandler,
-  createCompactionRetirement,
   startCodeEnvironmentLifecycleReconciler,
   startMeiliRetention,
   mountProtectedSearch,
   waitForKeyvRedisClient,
-  createCodeApiUploadRegistry,
   createSdkFileHost,
   createSdkModelHost,
   cacheConfig,
@@ -89,6 +90,7 @@ const {
   protectSearchTelemetry,
   getAgentCheckpointer,
   parseTrustedProxyHops,
+  publicPageHeaders,
 } = require('@librechat/api');
 const { connectDb, indexSync } = require('~/db');
 const initializeOAuthReconnectManager = require('./services/initializeOAuthReconnectManager');
@@ -97,6 +99,7 @@ const createValidateImageRequest = require('./middleware/validateImageRequest');
 const { startExpiredFileSweep } = require('./services/Files/process');
 const { initializeGitHubSkillSync } = require('./services/Skills/sync');
 const { startSkillDeletionSweep } = require('./services/Skills/deletion');
+const { startArtifactSweep, mountArtifactOrigin } = require('./services/Exhibits');
 const {
   initializeAgentTriggerService,
   enqueueAgentTrigger,
@@ -144,6 +147,7 @@ const optionalJwtAuth = require('./middleware/optionalJwtAuth');
 const requireJwtAuth = require('./middleware/requireJwtAuth');
 const noIndex = require('./middleware/noIndex');
 const agentEventMethods = require('~/models');
+const configureGenerationStorage = require('./services/GenerationStorage');
 
 /** Route admin file-config MIME patterns through a linear-time engine (ReDoS-safe) on upload. */
 configureFileConfigRegexEngine();
@@ -418,11 +422,9 @@ if (cluster.isMaster) {
    */
   const app = express();
   app.locals.automationsUnavailable = 'clustered';
-  app.locals.codeApiUploadRegistry = createCodeApiUploadRegistry();
   // The clustered entrypoint deliberately does not arm the v1 schedule engine,
   // but an already-fired scheduled generation can still reach HITL here. Settle
   // its durable run when the generic approval runtime expires it.
-  GenerationJobManager.setCompactionRetirement(createCompactionRetirement(agentEventMethods));
   GenerationJobManager.setApprovalExpiredHandler(recordExpiredScheduleApproval);
   GenerationJobManager.setAdmissionGuard(agentEventMethods.isAgentTriggerPrincipalActive);
   GenerationJobManager.setTerminalHostActionHandler(
@@ -431,7 +433,6 @@ if (cluster.isMaster) {
     }),
   );
   GenerationJobManager.setInterruptedGenerationHandler(promoteInterruptedRunSteers);
-  GenerationJobManager.initialize();
   // Stop active generations and close their SSE streams while the HTTP server drains.
   registerShutdownTask(
     'generation job manager prepare',
@@ -541,6 +542,12 @@ if (cluster.isMaster) {
     await initializeFavorites(await loadCustomConfig(false, { storageSelection: true }));
     registerShutdownTask('favorites persistence', closeFavorites, { priority: -100 });
     const appConfig = await getAppConfig({ baseOnly: true });
+    configureGenerationStorage(appConfig);
+    GenerationJobManager.initialize();
+    checkDiscordWorkerStreams(
+      appConfig?.endpoints?.agents?.channels?.discord?.worker?.placement,
+      GenerationJobManager.isRedis,
+    );
     const { checks: readinessChecks, openIdReadiness } = createServerReadinessSettings(
       appConfig?.config,
       {
@@ -561,6 +568,7 @@ if (cluster.isMaster) {
       },
       { checks: readinessChecks, isOpenIdReady: openIdReadiness.isReady },
     );
+    await mountArtifactOrigin(app, appConfig);
     await mountProtectedSearch(
       app,
       appConfig,
@@ -583,6 +591,7 @@ if (cluster.isMaster) {
         logger,
       }),
     );
+    registerShutdownTask('stored Chat recovery', agentEventMethods.startChatPublicationRecovery());
     registerShutdownTask(
       'playground history recovery',
       startPlaygroundRecovery(
@@ -615,8 +624,9 @@ if (cluster.isMaster) {
     initializeFileStorage(appConfig);
     initializeGitHubSkillSync(appConfig);
     startSkillDeletionSweep(appConfig.skillDeletion);
+    startArtifactSweep(appConfig);
     // Register configured tool-approval policy hooks (mirrors the standard startup path).
-    // Honors the `enabled` kill switch; hooks are registered process-wide.
+    // Hooks are registered process-wide and act only in runs where approval is on.
     await configureSubagentTaskRouting(appConfig?.endpoints?.agents?.subagentActivity);
     configureTitleStream();
     registerBackgroundTaskShutdown({
@@ -624,8 +634,7 @@ if (cluster.isMaster) {
       getBudgetMs: clusterShutdownBudgetMs,
     });
     configureAgentEventRuntime(appConfig?.endpoints?.agents?.eventDriven);
-    const toolApproval = appConfig?.endpoints?.agents?.toolApproval;
-    await loadToolApprovalHooks(toolApproval?.enabled ? toolApproval.hooks : undefined, {
+    await loadConfiguredToolApprovalHooks(appConfig, {
       basePath: path.resolve(__dirname, '../..'),
     });
     expiredFileSweep.configure({ appConfig, loadAppConfig: getAppConfig });
@@ -682,9 +691,11 @@ if (cluster.isMaster) {
 
     const cspPolicy = createCspPolicy();
     const shellCache = shellCacheHeaders(cspPolicy != null);
+    const shellOpener = shellOpenerHeaders(process.env);
 
     const sendIndexHtml = (req, res) => {
       res.set(shellCache);
+      res.set(shellOpener);
       res.vary(QUERY_DEVTOOLS_HEADER);
 
       const lang = req.cookies.lang || req.headers['accept-language']?.split(',')[0] || 'en-US';
@@ -716,6 +727,7 @@ if (cluster.isMaster) {
     app.use(createProductTrackingMiddleware(appConfig.config?.telemetry));
     app.use(requestContextMiddleware);
     app.use(noIndex);
+    app.use('/share/artifact', publicPageHeaders);
     app.use(express.json({ limit: '3mb' }));
     app.use(express.urlencoded({ extended: true, limit: '3mb' }));
 
@@ -786,10 +798,13 @@ if (cluster.isMaster) {
     app.use('/api/messages', routes.messages);
     app.use('/api/convos', routes.convos);
     app.use('/api/pull-requests', preAuthTenantMiddleware, routes.pullRequests);
+    app.use('/api/background-sign-in', preAuthTenantMiddleware, routes.backgroundSignIn);
+    app.use('/api/integrations', preAuthTenantMiddleware, routes.integrations);
     app.use('/api/presets', routes.presets);
     app.use('/api/projects', routes.projects);
     app.use('/api/prompts', routes.prompts);
     app.use('/api/skills', routes.skills);
+    app.use('/api/artifacts', routes.exhibits);
     app.use('/api/categories', routes.categories);
     app.use('/api/endpoints', routes.endpoints);
     app.use('/api/balance', routes.balance);
@@ -804,6 +819,7 @@ if (cluster.isMaster) {
       }),
       routes.staticRoute,
     );
+    app.use('/api/share/artifact', routes.artifactShare);
     app.use('/api/share', preAuthTenantMiddleware, routes.share);
     app.use('/api/roles', routes.roles);
     app.use('/api/agents/events', requireJwtAuth, rejectClusteredAgentEvents);
@@ -876,6 +892,7 @@ if (cluster.isMaster) {
         registerShutdownTask('channel feedback export', stopChannelFeedback, { priority: 100 });
         registerShutdownTask('channel authority cleanup', stopChannelCleanup, { priority: 100 });
         await initializeChannelCleanup();
+        startDiscordApiWorker(require('~/server/services/DiscordControl'));
         readiness.markReady();
       } catch (initErr) {
         logger.error(`Worker ${process.pid} post-listen initialization failed:`, initErr);

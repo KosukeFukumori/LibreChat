@@ -1,4 +1,4 @@
-import { logger } from '@librechat/data-schemas';
+import { logger, getKeyId, tenantStorage } from '@librechat/data-schemas';
 import {
   Providers,
   ContentTypes,
@@ -98,6 +98,7 @@ interface RawProviderUsage {
 interface ModelEndOutput {
   usage_metadata?: UsageMetadata;
   response_metadata?: {
+    model_provider?: string;
     usage?: RawProviderUsage | null;
     /** Bedrock's streamed `metadata` event */
     metadata?: { usage?: RawProviderUsage | null } | null;
@@ -206,7 +207,7 @@ export function createUsageCollector(provider?: string): {
     const usage =
       getModelEndUsage(message) ??
       (message?.response_metadata != null
-        ? mapCollectedMetadataToUsage([message.response_metadata])[0]
+        ? mapCollectedMetadataToUsage([message.response_metadata], provider)[0]
         : undefined);
     if (usage != null) {
       collected.push(provider != null ? { ...usage, provider } : usage);
@@ -886,7 +887,7 @@ function hasSummarizationBaseURLOverride(parameters: unknown): boolean {
 }
 
 function resolveCanonicalEndpoint(
-  rawEndpoint: string | undefined,
+  rawEndpoint: string | null | undefined,
   appConfig?: AppConfig,
 ):
   | { canonical: string; sdkProvider: string; customEndpointConfig?: Partial<TEndpoint> }
@@ -1021,7 +1022,7 @@ export async function createAgentTokenConfigResolver({
   byAgentId?: Map<string, EndpointTokenConfig | undefined>;
   fallback?: EndpointTokenConfig;
   appConfig?: AppConfig;
-  primaryEndpoint?: string;
+  primaryEndpoint?: string | null;
   userId?: string;
   tenantId?: string | null;
   tokenConfigStore?: TokenConfigStore;
@@ -1085,7 +1086,7 @@ export function resolveAgentTokenConfig({
   fallback?: EndpointTokenConfig;
   usageType?: string | null;
   appConfig?: AppConfig;
-  primaryEndpoint?: string;
+  primaryEndpoint?: string | null;
   summarizationTokenConfig?: ResolvedSummarizationTokenConfig;
   resolver?: (
     usage?: Pick<UsageMetadata, 'agentId' | 'usage_type'> | null,
@@ -1526,28 +1527,37 @@ export function createDetachedSubagentUsageRecorder(
         ? undefined
         : new Map(params.endpointTokenConfigByAgentId),
   };
+  /** The API key the run acts for. A detached child bills after the run's request ended, from
+   * a context that carries only its owner, so its spend is attributed to the key here. */
+  const keyId = getKeyId();
+  const attributed = <T>(write: () => Promise<T>): Promise<T> =>
+    keyId == null || getKeyId() === keyId
+      ? write()
+      : tenantStorage.run({ ...tenantStorage.getStore(), keyId }, write);
   return async (usage) => {
     try {
       if (deps.isPrincipalActive != null && !(await deps.isPrincipalActive(billing.user))) {
         return;
       }
-      await recordCollectedUsage(deps, {
-        user: billing.user,
-        conversationId: billing.conversationId,
-        collectedUsage: [usage],
-        model: billing.model,
-        context: 'subagent',
-        messageId: billing.messageId,
-        balance: billing.balance,
-        transactions: billing.transactions,
-        endpointTokenConfig: billing.endpointTokenConfig,
-        resolveEndpointTokenConfig: (entry) =>
-          resolveAgentTokenConfig({
-            agentId: entry.agentId,
-            byAgentId: billing.endpointTokenConfigByAgentId,
-            fallback: billing.endpointTokenConfig,
-          }),
-      });
+      await attributed(() =>
+        recordCollectedUsage(deps, {
+          user: billing.user,
+          conversationId: billing.conversationId,
+          collectedUsage: [usage],
+          model: billing.model,
+          context: 'subagent',
+          messageId: billing.messageId,
+          balance: billing.balance,
+          transactions: billing.transactions,
+          endpointTokenConfig: billing.endpointTokenConfig,
+          resolveEndpointTokenConfig: (entry) =>
+            resolveAgentTokenConfig({
+              agentId: entry.agentId,
+              byAgentId: billing.endpointTokenConfigByAgentId,
+              fallback: billing.endpointTokenConfig,
+            }),
+        }),
+      );
     } catch (error) {
       logger.error('[agents/usage] Failed to record detached subagent usage', error);
     }

@@ -11,16 +11,17 @@ import type {
   ReasoningParameterFormat,
 } from './schemas';
 import type {
+  CodeEnvironmentUserConfigSchema,
+  CodeEnvironmentUserSettings,
+  ResolvedSkillLearningConfig,
+  TAgentsEndpoint,
+} from './config';
+import type {
   CodeWorkspaceDescriptor,
   CodeEnvironmentMode,
   CodeWorkspaceOperation,
   CodeWorkspaceSelection,
 } from './code/workspace';
-import type {
-  CodeEnvironmentUserConfigSchema,
-  CodeEnvironmentUserSettings,
-  TAgentsEndpoint,
-} from './config';
 import type { BalanceRefillMode, RefillIntervalUnit } from './balance';
 import type { StatefulCodeEnvironment } from './stateful-code';
 import type { CodeApprovalMode } from './code/approval';
@@ -30,11 +31,13 @@ import type { TMinimalFeedback } from './feedback';
 import type { ContentTypes } from './types/runs';
 import type { ProviderId } from './providers';
 import type { Agent } from './types/agents';
+import type { TFile } from './types/files';
 
 export * from './schemas';
 export * from './types/subagents';
 export * from './types/background';
 export * from './types/pullRequest';
+export * from './types/backgroundSignIn';
 
 export type TMessages = TMessage[];
 
@@ -140,7 +143,10 @@ export type TEphemeralAgent = {
 };
 
 export type TPayload = Partial<TMessage> &
-  Partial<TEndpointOption> & {
+  Partial<Omit<TEndpointOption, 'endpoint' | 'endpointType'>> & {
+    /** A built-in endpoint, or the name a deployment gave a custom one. */
+    endpoint?: string | null;
+    endpointType?: string | null;
     isEdited?: boolean;
     isContinued: boolean;
     isRegenerate?: boolean;
@@ -364,6 +370,8 @@ export type TUpdateUserKeyRequest = {
 export type TAgentApiKeyCreateRequest = {
   name: string;
   expiresAt?: string | null;
+  /** Refuse this key's runs when an MCP server does not load; unset follows the deployment. */
+  mcpStrict?: boolean;
 };
 
 export type TAgentApiKeyCreateResponse = {
@@ -373,6 +381,7 @@ export type TAgentApiKeyCreateResponse = {
   keyPrefix: string;
   createdAt: string;
   expiresAt?: string;
+  mcpStrict?: boolean;
 };
 
 export type TAgentApiKeyListItem = {
@@ -384,6 +393,8 @@ export type TAgentApiKeyListItem = {
   lastUsedAt?: string;
   expiresAt?: string;
   createdAt: string;
+  /** The key's own choice whether its runs need every MCP server; absent when unset. */
+  mcpStrict?: boolean;
 };
 
 export type TAgentApiKeyListResponse = {
@@ -411,14 +422,26 @@ export type TChatProject = {
   instructions?: string;
   contextRevision?: number;
   file_ids?: string[];
+  /** `PermissionBits` of the person asking; absent in lists. */
+  permissions?: number;
+  /** The owner's name, on a project somebody else shares with the person asking; empty when it
+   *  cannot be read. */
+  owner?: string;
+  /** How many it is shared with besides its owner; only for the owner, when they open it. */
+  sharedWith?: number;
+  instructionsEditor?: string;
+  instructionsAt?: string;
+  /** `file_ids` のうち、検索を通さず全文・画像のまま毎回渡すもの。残りはファイル検索で使う。 */
+  context_file_ids?: string[];
   hasInstructions?: boolean;
   fileCount?: number;
   user?: string;
-  conversationCount: number;
+  /** The owner's own chats; absent for everybody else. */
+  conversationCount?: number;
   lastConversationAt?: string | null;
   lastConversationId?: string | null;
   createdAt: string;
-  updatedAt: string;
+  updatedAt?: string;
 };
 
 export type TCreateChatProjectRequest = {
@@ -433,12 +456,45 @@ export type TUpdateChatProjectRequest = Partial<TCreateChatProjectRequest> & {
   contextRevision?: number;
 };
 
+/** `context`: 全文・画像のまま毎回渡す。`search`: ファイル検索で関連部分だけ渡す。 */
+export type TChatProjectFileMode = 'context' | 'search';
+
+/** 実際の渡し方。`unused` は、検索用なのにファイル検索が使えず、渡されない状態。 */
+export type TChatProjectFileDelivery = TChatProjectFileMode | 'unused';
+
 export type TChatProjectFile = {
   file_id: string;
   filename?: string;
   type?: string;
   bytes?: number;
+  createdAt?: string;
   availability: 'ready' | 'unavailable';
+  /** The name of whoever added it, when that is not the person asking. */
+  addedBy?: string;
+  mode: TChatProjectFileMode;
+  /** このファイルが選べるモード。 */
+  modes: TChatProjectFileMode[];
+  /** `context` で渡したときの概算トークン数。 */
+  contextTokens?: number;
+};
+
+/** プロジェクトに追加できるファイルの候補。選べるモードと概算トークン数を添える。 */
+export type TChatProjectAvailableFile = TFile & {
+  projectModes: TChatProjectFileMode[];
+  contextTokens?: number;
+};
+
+export type TAddProjectFileRequest = {
+  projectId: string;
+  file_id: string;
+  /** 省略時は `search`。 */
+  mode?: TChatProjectFileMode;
+};
+
+export type TUpdateProjectFileModesRequest = {
+  projectId: string;
+  file_ids: string[];
+  mode: TChatProjectFileMode;
 };
 
 export type TDeleteChatProjectResponse = {
@@ -524,6 +580,62 @@ export type TSharedMessagesResponse = Omit<TSharedLink, 'messages'> & {
   hasConfiguredSender?: boolean;
 };
 
+/** A chat shared with its project, as its author sees it. */
+export type TProjectChat = {
+  chatId: string;
+  projectId: string;
+  title: string;
+  /** Whether its files went along. */
+  files: boolean;
+  createdAt: string;
+  updatedAt: string;
+  /** The chat left the project because its author can no longer open it. */
+  detached?: boolean;
+};
+
+export type TProjectChatStatus = {
+  projectId: string | null;
+  temporary: boolean;
+  /** What sharing now would include. */
+  messages: number;
+  files: number;
+  tools: string[];
+  /** The deployment lets files go along. */
+  canIncludeFiles: boolean;
+  /** `newer` counts the messages since then. */
+  shared: (TProjectChat & { newer: number }) | null;
+};
+
+export type TProjectChatListItem = Pick<
+  TProjectChat,
+  'chatId' | 'title' | 'createdAt' | 'updatedAt'
+> & {
+  /** The author's name, empty when it cannot be read. */
+  author: string;
+  mine: boolean;
+};
+
+export type TProjectChatListResponse = {
+  chats: TProjectChatListItem[];
+  nextCursor: string | null;
+};
+
+export type TProjectChatMessagesResponse = TSharedMessagesResponse &
+  Pick<TProjectChatListItem, 'author' | 'mine'>;
+
+export type TShareProjectChatRequest = {
+  projectId: string;
+  conversationId: string;
+  /** The end of the branch to share; without it the whole chat is. */
+  targetMessageId?: string;
+  files?: boolean;
+};
+
+export type TStopProjectChatRequest = Pick<TProjectChat, 'projectId' | 'chatId'>;
+
+export type TContinueProjectChatRequest = TStopProjectChatRequest &
+  Pick<TForkSharedConvoRequest, 'targetMessageIndex' | 'shareRevision'>;
+
 export type TCreateShareLinkRequest = Pick<TConversation, 'conversationId'>;
 
 export type TUpdateShareLinkRequest = Pick<TSharedLink, 'shareId' | 'targetMessageId'>;
@@ -539,7 +651,12 @@ export type TSharedLinkGetResponse = Omit<TSharedLinkResponse, 'shareId'> & {
   success: boolean;
   /** Per-link "share files" choice; absent on legacy links (treated as enabled). */
   snapshotFiles?: boolean;
+  /** Whether the link was to share the artifacts of the chat, too. */
+  includeArtifacts?: boolean;
 };
+
+/** What a person chooses to share along with a chat. */
+export type TSharedLinkChoices = { snapshotFiles?: boolean; includeArtifacts?: boolean };
 
 // type for getting conversation tags
 export type TConversationTagsResponse = TConversationTag[];
@@ -607,6 +724,8 @@ export type TForkConvoResponse = {
 
 export type TForkSharedConvoRequest = {
   shareId: string;
+  /** Continues a chat shared with this project, where `shareId` is the shared chat's id. */
+  projectId?: string;
   /** Index of the viewer's active message within the shared payload; reduces the
    *  fork to that branch. An index is used because shared ids are re-anonymized
    *  per request and `createdAt` can collide, while the payload order is stable. */
@@ -746,10 +865,18 @@ export type TConfig = {
   linkedInstructions?: {
     langfuse?: { enabled?: boolean };
   };
+  /** From `endpoints.agents.skills.learning`: only the switch and the ceiling reach the client. */
+  skills?: {
+    learning?: Pick<ResolvedSkillLearningConfig, 'enabled' | 'maxMode'>;
+  };
   /** Concurrent Code API uploads allowed per route and authenticated principal. */
   codeApiUploadConcurrency?: number;
   /** Milliseconds one operation may spend waiting on Code API rate limits. */
   codeApiMaxRetryWaitMs?: number;
+  /** Milliseconds a file rejected by the Code API with HTTP 413 stays skipped on that route; 0 disables caching. */
+  codeApiTooLargeCacheTtlMs?: number;
+  /** Maximum entries kept in the in-memory Code API HTTP 413 rejection cache. */
+  codeApiTooLargeCacheMaxEntries?: number;
   customParams?: {
     defaultParamsEndpoint?: string;
     reasoningFormat?: ReasoningParameterFormat;

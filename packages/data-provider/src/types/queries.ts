@@ -4,7 +4,6 @@ import type { FullToolCall } from '../previews';
 import type * as p from '../accessPermissions';
 import type * as a from '../types/agents';
 import type * as s from '../schemas';
-import type { TFile } from './files';
 import type * as t from '../types';
 
 export type Conversation = {
@@ -86,6 +85,10 @@ export type ProjectListParams = {
 
 export type ProjectListResponse = {
   projects: t.TChatProject[];
+  /** Projects of others, with the first page only. */
+  shared?: t.TChatProject[];
+  /** There are more of those than the server lists. A search reaches the rest. */
+  moreShared?: boolean;
   nextCursor: string | null;
 };
 
@@ -97,7 +100,7 @@ export type ProjectAvailableFilesParams = {
 };
 
 export type ProjectAvailableFilesResponse = {
-  files: TFile[];
+  files: t.TChatProjectAvailableFile[];
   nextCursor: string | null;
 };
 

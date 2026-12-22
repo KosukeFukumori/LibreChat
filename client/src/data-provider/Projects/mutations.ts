@@ -1,9 +1,13 @@
+import { useCallback } from 'react';
 import { useRecoilCallback } from 'recoil';
+import { useToastContext } from '@librechat/client';
 import { dataService, QueryKeys } from 'librechat-data-provider';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type {
   TChatProject,
   TConversation,
+  TChatProjectFileMode,
+  TUpdateProjectFileModesRequest,
   TCreateChatProjectRequest,
   TDeleteChatProjectResponse,
   TUpdateChatProjectRequest,
@@ -13,6 +17,7 @@ import type {
 import type { QueryClient, UseMutationResult } from '@tanstack/react-query';
 import { enqueue, updateConvoInAllQueries, invalidateConversationLists } from '~/utils';
 import { getSessionPrincipal } from '~/utils/session';
+import useLocalize from '~/hooks/useLocalize';
 import store from '~/store';
 
 export const useCreateProjectMutation = (): UseMutationResult<
@@ -30,18 +35,62 @@ export const useCreateProjectMutation = (): UseMutationResult<
 };
 
 export const useUpdateProjectMutation = (): UseMutationResult<
-  TChatProject,
+  TChatProject | undefined,
   unknown,
   TUpdateChatProjectRequest,
   unknown
 > => {
   const queryClient = useQueryClient();
   return useMutation((payload: TUpdateChatProjectRequest) => dataService.updateProject(payload), {
-    onSuccess: (project) => {
-      queryClient.setQueryData([QueryKeys.project, project._id], project);
+    onSuccess: (project, { projectId }) => {
+      if (project) {
+        queryClient.setQueryData([QueryKeys.project, projectId], project);
+      } else {
+        queryClient.invalidateQueries([QueryKeys.project, projectId]);
+      }
       queryClient.invalidateQueries([QueryKeys.projects]);
     },
   });
+};
+
+/** Takes the open chat out of a project in this tab; the server has done so for the stored chats. */
+const useClearActiveProject = (): ((projectId: string) => Promise<boolean>) =>
+  useRecoilCallback(
+    ({ snapshot, set }) =>
+      async (projectId: string) => {
+        const conversation = await snapshot.getPromise(store.conversationByIndex(0));
+        if (!conversation?.conversationId || conversation.chatProjectId !== projectId) {
+          return false;
+        }
+        set(store.updateConversationSelector(conversation.conversationId), {
+          ...conversation,
+          chatProjectId: null,
+        });
+        return true;
+      },
+    [],
+  );
+
+/** Follows a project the person can no longer open: their chats are back in their own list. */
+export const useLostProject = (): ((projectId: string) => void) => {
+  const localize = useLocalize();
+  const queryClient = useQueryClient();
+  const { showToast } = useToastContext();
+  const clear = useClearActiveProject();
+  return useCallback(
+    (projectId) => {
+      void clear(projectId).then((cleared) => {
+        if (!cleared) {
+          return;
+        }
+        showToast({ message: localize('com_ui_project_access_lost'), status: 'info' });
+        queryClient.invalidateQueries([QueryKeys.projects]);
+        invalidateConversationLists(queryClient);
+        queryClient.invalidateQueries([QueryKeys.pinnedConversations]);
+      });
+    },
+    [clear, localize, queryClient, showToast],
+  );
 };
 
 export const useDeleteProjectMutation = (): UseMutationResult<
@@ -51,22 +100,10 @@ export const useDeleteProjectMutation = (): UseMutationResult<
   unknown
 > => {
   const queryClient = useQueryClient();
-  const clearActiveConversationProject = useRecoilCallback(
-    ({ snapshot, set }) =>
-      async (projectId: string) => {
-        const conversation = await snapshot.getPromise(store.conversationByIndex(0));
-        if (conversation?.conversationId && conversation.chatProjectId === projectId) {
-          set(store.updateConversationSelector(conversation.conversationId), {
-            ...conversation,
-            chatProjectId: null,
-          });
-        }
-      },
-    [],
-  );
+  const clearActiveConversationProject = useClearActiveProject();
   return useMutation((projectId: string) => dataService.deleteProject(projectId), {
     onSuccess: (_result, projectId) => {
-      clearActiveConversationProject(projectId);
+      void clearActiveConversationProject(projectId);
       // Invalidate so an *active* project-detail observer refetches and settles into a
       // not-found state — consumers (e.g. ChatRoute) can then react to the deletion.
       // (Removing it instead leaves observers stuck loading under `refetchOnMount: false`.)
@@ -226,6 +263,11 @@ export type ProjectFileMutationVariables = {
   file_id: string;
 };
 
+export type AddProjectFileMutationVariables = ProjectFileMutationVariables & {
+  /** 省略時はサーバーの既定（`search`）。 */
+  mode?: TChatProjectFileMode;
+};
+
 const invalidateProjectFiles = (queryClient: QueryClient, projectId: string): void => {
   queryClient.invalidateQueries({
     queryKey: [QueryKeys.project, projectId],
@@ -239,13 +281,29 @@ const invalidateProjectFiles = (queryClient: QueryClient, projectId: string): vo
 export const useAddProjectFileMutation = (): UseMutationResult<
   TChatProject,
   unknown,
-  ProjectFileMutationVariables,
+  AddProjectFileMutationVariables,
   unknown
 > => {
   const queryClient = useQueryClient();
   return useMutation(
-    ({ projectId, file_id }: ProjectFileMutationVariables) =>
-      dataService.addProjectFile({ projectId, file_id }),
+    ({ projectId, file_id, mode }: AddProjectFileMutationVariables) =>
+      dataService.addProjectFile({ projectId, file_id, ...(mode != null ? { mode } : {}) }),
+    {
+      onSuccess: (_project, variables) => invalidateProjectFiles(queryClient, variables.projectId),
+    },
+  );
+};
+
+/** 追加済みファイルの「常に渡す」と「検索」をまとめて切り替える。 */
+export const useUpdateProjectFileModesMutation = (): UseMutationResult<
+  TChatProject,
+  unknown,
+  TUpdateProjectFileModesRequest,
+  unknown
+> => {
+  const queryClient = useQueryClient();
+  return useMutation(
+    (payload: TUpdateProjectFileModesRequest) => dataService.updateProjectFileModes(payload),
     {
       onSuccess: (_project, variables) => invalidateProjectFiles(queryClient, variables.projectId),
     },

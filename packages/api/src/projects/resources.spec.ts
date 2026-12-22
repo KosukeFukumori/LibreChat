@@ -2,7 +2,8 @@ import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { FileContext, FileSources } from 'librechat-data-provider';
 import { createModels, createMethods } from '@librechat/data-schemas';
-import type { IChatProject, IMongoFile, ProjectFileRecord } from '@librechat/data-schemas';
+import type { IMongoFile } from '@librechat/data-schemas';
+import type { GetProjectFiles } from './resources';
 import {
   getChatProjectFileAvailability,
   listChatProjectFileViews,
@@ -13,6 +14,7 @@ import {
 } from './resources';
 import { getChatProjectContextKey, resolveChatProjectContext } from './context';
 import { filterFilesByEndpointRuntimeConfig } from '../files/filter';
+import { projectReaderFor } from './access';
 
 let mongoServer: InstanceType<typeof MongoMemoryServer>;
 let File: mongoose.Model<IMongoFile>;
@@ -62,19 +64,10 @@ const file = (
   ...overrides,
 });
 
-const getProjectFiles = async ({
-  fileIds,
-  userId,
-  tenantId,
-  includeContent = false,
-}: {
-  fileIds: string[];
-  userId: string;
-  tenantId?: string | null;
-  includeContent?: boolean;
-}): Promise<ProjectFileRecord[]> => {
-  return createMethods(mongoose).getProjectFiles({ fileIds, userId, tenantId, includeContent });
-};
+const getProjectFiles: GetProjectFiles = async (options) =>
+  createMethods(mongoose).getProjectFiles(options);
+
+const refs = (user: string, ...ids: string[]) => ids.map((file_id) => ({ file_id, user }));
 
 describe('ChatProject resource hydration', () => {
   it.each([
@@ -91,11 +84,10 @@ describe('ChatProject resource hydration', () => {
       }),
     );
     const params = {
-      project: { file_ids: ['converted-project-file'] },
-      userId: owner,
+      files: refs(owner, 'converted-project-file'),
       getProjectFiles,
     };
-    const [record] = await getProjectFiles({ fileIds: params.project.file_ids, userId: owner });
+    const [record] = (await getProjectFiles({ files: params.files })) ?? [];
     const resource = toCanonicalProjectResource(record);
     if (resource.availability !== 'ready') {
       throw new Error('Expected a ready converted Project file');
@@ -189,7 +181,12 @@ describe('ChatProject resource hydration', () => {
 
   it('preserves Project compatibility when signed file URLs are refreshed', async () => {
     const owner = new mongoose.Types.ObjectId().toString();
-    const methods = { ...createMethods(mongoose), getProjectFiles };
+    const db = createMethods(mongoose);
+    const methods = {
+      ...db,
+      getProjectFiles,
+      getChatProject: projectReaderFor({ id: owner }, db),
+    };
     const fileId = 'signed-reference';
     const originalUrl = 'https://bucket.s3.amazonaws.com/reference.txt?X-Amz-Signature=original';
     const refreshedUrl = 'https://bucket.s3.amazonaws.com/reference.txt?X-Amz-Signature=refreshed';
@@ -219,7 +216,12 @@ describe('ChatProject resource hydration', () => {
 
   it('preserves Project compatibility when a referenced image is reused', async () => {
     const owner = new mongoose.Types.ObjectId().toString();
-    const methods = { ...createMethods(mongoose), getProjectFiles };
+    const db = createMethods(mongoose);
+    const methods = {
+      ...db,
+      getProjectFiles,
+      getChatProject: projectReaderFor({ id: owner }, db),
+    };
     const fileId = 'reused-image';
     await File.create(
       file(fileId, owner, { type: 'image/png', filename: 'reference.png', source: 'local' }),
@@ -256,7 +258,7 @@ describe('ChatProject resource hydration', () => {
         metadata: { destinationChosen: true },
       }),
     );
-    const options = { fileIds: ['repair'], userId: owner };
+    const options = { files: refs(owner, 'repair') };
     const [before] = await methods.getProjectFiles(options);
     const originalVersion = toCanonicalProjectResource(before).version;
     expect(
@@ -272,8 +274,7 @@ describe('ChatProject resource hydration', () => {
     expect(resource.availability).toBe('ready');
     expect(resource.version).not.toBe(originalVersion);
     const runtime = await resolveChatProjectFiles({
-      project: { file_ids: ['repair'] },
-      userId: owner,
+      files: refs(owner, 'repair'),
       getProjectFiles: methods.getProjectFiles,
     });
     expect(runtime).toEqual([
@@ -287,8 +288,7 @@ describe('ChatProject resource hydration', () => {
     ]);
     expect(
       await listChatProjectFileViews({
-        project: { file_ids: ['repair'] },
-        userId: owner,
+        files: refs(owner, 'repair'),
         getProjectFiles: methods.getProjectFiles,
       }),
     ).toEqual([expect.objectContaining({ file_id: 'repair', availability: 'ready' })]);
@@ -334,14 +334,10 @@ describe('ChatProject resource hydration', () => {
     await File.create(file('agent-scoped', owner, { tenantId, context: FileContext.agents }));
     await File.create(file('foreign', new mongoose.Types.ObjectId().toString(), { tenantId }));
 
-    const project = {
-      file_ids: ['ready', 'expired', 'agent-scoped', 'foreign', 'missing'],
-      tenantId,
-    } as Pick<IChatProject, 'file_ids' | 'tenantId'>;
+    const files = refs(owner, 'ready', 'expired', 'agent-scoped', 'foreign', 'missing');
 
     const runtimeFiles = await resolveChatProjectFiles({
-      project,
-      userId: owner,
+      files,
       tenantId,
       getProjectFiles,
     });
@@ -349,32 +345,81 @@ describe('ChatProject resource hydration', () => {
     expect(runtimeFiles[0]).not.toHaveProperty('text');
 
     const views = await listChatProjectFileViews({
-      project,
-      userId: owner,
+      files,
       tenantId,
       getProjectFiles,
     });
+    /* 抽出済みの文字（'must never be loaded'）の文字数で見積もる。 */
+    const textModes = { mode: 'search', modes: ['context', 'search'], contextTokens: 20 };
+    const missing = { availability: 'unavailable', mode: 'search', modes: [] };
     expect(views).toEqual([
       {
         file_id: 'ready',
         filename: 'ready.txt',
         type: 'text/plain',
         bytes: 12,
+        createdAt: expect.any(String),
         availability: 'ready',
+        ...textModes,
       },
       {
         file_id: 'expired',
         filename: 'expired.txt',
         type: 'text/plain',
         bytes: 12,
+        createdAt: expect.any(String),
         availability: 'unavailable',
+        ...textModes,
       },
-      {
-        file_id: 'agent-scoped',
-        availability: 'unavailable',
-      },
-      { file_id: 'foreign', availability: 'unavailable' },
-      { file_id: 'missing', availability: 'unavailable' },
+      { file_id: 'agent-scoped', ...missing },
+      { file_id: 'foreign', ...missing },
+      { file_id: 'missing', ...missing },
     ]);
+  });
+
+  describe('file modes', () => {
+    const owner = new mongoose.Types.ObjectId().toString();
+
+    it('treats an unindexed "context" file as ready and keeps it out of file search', async () => {
+      await File.create([
+        file('ctx', owner, { embedded: false, type: 'application/pdf', filename: 'scan.pdf' }),
+        file('idx', owner),
+        file('raw', owner, { embedded: false }),
+      ]);
+      const params = {
+        files: refs(owner, 'ctx', 'idx', 'raw'),
+        context_file_ids: ['ctx'],
+        getProjectFiles,
+      };
+
+      const views = await listChatProjectFileViews(params);
+      expect(views.map(({ file_id, availability, mode }) => [file_id, availability, mode])).toEqual(
+        [
+          ['ctx', 'ready', 'context'],
+          ['idx', 'ready', 'search'],
+          /* 検索用なのに索引がないファイルは、これまでどおり使えない扱い。 */
+          ['raw', 'unavailable', 'search'],
+        ],
+      );
+      expect(views[0].modes).toEqual(['context', 'search']);
+
+      const files = await resolveChatProjectFiles(params);
+      expect(files.map((runtime) => runtime.file_id)).toEqual(['idx']);
+    });
+
+    it('treats a project without context_file_ids as all "search"', async () => {
+      await File.create([file('old', owner)]);
+      const views = await listChatProjectFileViews({
+        files: refs(owner, 'old'),
+        getProjectFiles,
+      });
+      expect(views[0]).toEqual(expect.objectContaining({ mode: 'search', availability: 'ready' }));
+    });
+
+    it('keeps the availability check strict for search mode', () => {
+      const unindexed = { context: FileContext.message_attachment };
+      expect(getChatProjectFileAvailability(unindexed)).toBe('unavailable');
+      expect(getChatProjectFileAvailability(unindexed, 'context')).toBe('ready');
+    });
   });
 });
