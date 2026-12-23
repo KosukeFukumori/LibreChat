@@ -1828,7 +1828,10 @@ class AgentClient extends BaseClient {
           modelLabel: this.options.modelLabel,
           resendFiles: this.options.resendFiles,
           imageDetail: this.options.imageDetail,
-          maxContextTokens: this.maxContextTokens,
+          /** The limit the request asked for, never `this.maxContextTokens`: that one is worked
+           *  out for this model, and saved it would hold for every model the chat moves to. */
+          maxContextTokens:
+            this.options.req.body.endpointOption?.model_parameters?.maxContextTokens,
           codeApprovalMode,
           ...persistedCodeEnvironmentDecision,
         },
@@ -4951,14 +4954,6 @@ class AgentClient extends BaseClient {
 
       /** @type {AppConfig['endpoints']['agents']} */
       const agentsEConfig = appConfig.endpoints?.[EModelEndpoint.agents];
-      const resolvedToolApprovalHooks = isHITLEnabled(agentsEConfig?.toolApproval)
-        ? buildToolApprovalHooks({
-            userId: this.options.req?.user?.id,
-            conversationId: this.conversationId,
-            tenantId: resolveRequestTenantId(this.options.req ?? {}),
-            appConfig,
-          })
-        : undefined;
 
       BaseClient.prototype.setModelBoundStoredMessages.call(
         this,
@@ -5273,7 +5268,6 @@ class AgentClient extends BaseClient {
         approvalCard: showsApprovalCard(this.options.req),
         toolApprovalStorage: db,
         reviewedToolApprovals,
-        resolvedToolApprovalHooks,
         skillLearning: resolveChatSkillLearning({
           client: this,
           agents: graphAgents,

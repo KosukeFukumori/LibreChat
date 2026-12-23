@@ -15,7 +15,7 @@ import {
 } from '@librechat/client';
 import type { Index, ListRowProps } from 'react-virtualized';
 import type { TMessage } from 'librechat-data-provider';
-import { useElementSize, useLocalize, useAuthContext } from '~/hooks';
+import { useElementSize, useLocalize, useAuthContext, usePageTitle } from '~/hooks';
 import SearchMessage from '~/components/Chat/Messages/SearchMessage';
 import { useMessagesInfiniteQuery } from '~/data-provider';
 import { useFileMapContext } from '~/Providers';
@@ -91,6 +91,7 @@ MeasuredRow.displayName = 'SearchMeasuredRow';
 
 export default function Search() {
   const localize = useLocalize();
+  usePageTitle(localize('com_nav_search_placeholder'));
   const fileMap = useFileMapContext();
   const { showToast } = useToastContext();
   const { isAuthenticated } = useAuthContext();
@@ -318,7 +319,7 @@ export default function Search() {
 
   const loadingSpinner = (
     <div className="bg-surface-canvas absolute inset-0 flex items-center justify-center">
-      <Spinner tone="primary" />
+      <Spinner tone="primary" aria-label={localize('com_ui_loading')} />
     </div>
   );
 
@@ -416,7 +417,7 @@ export default function Search() {
       </div>
       {isFetchingNextPage && (
         <div className="pointer-events-none absolute right-0 bottom-0 left-0 flex justify-center py-4">
-          <Spinner tone="primary" />
+          <Spinner tone="primary" aria-label={localize('com_ui_loading_more_data')} />
         </div>
       )}
       <div className="from-surface-canvas pointer-events-none absolute right-0 bottom-0 left-0 h-[5%] bg-gradient-to-t to-transparent" />
