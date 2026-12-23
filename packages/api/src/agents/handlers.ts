@@ -187,6 +187,7 @@ import { runWithDetachedTelemetry, withDetachedTelemetry } from '~/protection/de
 import { buildSkillPrimeMessage, isSkillFilePath, SKILL_FILE_PREFIX } from './skills';
 import { CODE_FILE_CONTEXT_ROOTS, getCodeFileLocation } from '~/files/code/priming';
 import { resolveCallerCapabilityProjectionSnapshot } from './callerCapabilities';
+import { getEnclosure, getEnclosureText, toEnclosureMessage } from './enclosure';
 import { SteerToolInterrupt, interruptedToolResult } from './steering/tools';
 import { getProvisionedCodeFileNotice } from '~/files/provision/callback';
 import { BACKGROUND_TOOL_INVOCATION_CONFIG_KEY } from './invocation';
@@ -8328,12 +8329,15 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         ? cleanCodeToolOutput(result.content)
                         : result.content;
                     const outputContent = withCodeProvisionNoticeContent(tc, cleanedContent);
+                    const enclosure = getEnclosure(result.artifact);
+                    const artifact = enclosure == null ? result.artifact : undefined;
                     const filteredOutput = filteredToolOutputResult(
                       tc,
                       mergedConfigurable?.req as ServerRequest | undefined,
                       {
                         content: outputContent,
-                        artifact: result.artifact,
+                        artifact,
+                        ...(enclosure != null && { enclosure: getEnclosureText(enclosure) }),
                       },
                     );
                     if (filteredOutput != null) {
@@ -8374,7 +8378,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                             name: tc.name,
                             tool_call_id: tc.id,
                             content: outputContent,
-                            artifact: result.artifact,
+                            artifact,
                           },
                         },
                         {
@@ -8395,7 +8399,10 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     return {
                       toolCallId: tc.id,
                       content: outputContent,
-                      artifact: result.artifact,
+                      artifact,
+                      ...(enclosure != null && {
+                        injectedMessages: [toEnclosureMessage(enclosure)],
+                      }),
                       status: result.status === 'error' ? ('error' as const) : ('success' as const),
                       ...(result.status === 'error' && {
                         errorMessage: getToolFailureFeedback(outputContent),

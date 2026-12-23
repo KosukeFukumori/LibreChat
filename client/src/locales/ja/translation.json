@@ -2428,7 +2428,7 @@
   "com_ui_project_files_use_context": "まとめて「常に渡す」にする",
   "com_ui_project_files_use_read": "まとめて「必要なときに渡す」にする",
   "com_ui_project_files_help_default": "「既定」のファイルは「既定のファイルの渡し方」に従い、それを変えると一緒に変わります。",
-  "com_ui_project_files_help_read": "「必要なときに渡す」のファイルは、ふだんは名前と要約だけを渡し、AI が必要だと判断したときに、そのページを開いて読みます。文字を検索できない、スキャンした PDF や画像も読めます。",
+  "com_ui_project_files_help_read": "「必要なときに渡す」のファイルは、ふだんは名前と要約だけを渡し、AI が必要だと判断したときに、PDF・画像・テキストのまま全体を渡します。大きすぎて全体を渡せないファイルは、ページごとに読みます。",
   "com_ui_project_summary": "要約",
   "com_ui_project_summary_title": "「{{name}}」の要約",
   "com_ui_project_summary_help": "アシスタントは、ファイル名と要約を見て、どのファイルを開くかを決めます。",

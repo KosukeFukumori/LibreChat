@@ -7,21 +7,24 @@ import type { TProjectFileReadLimits } from 'librechat-data-provider';
 import type { LCTool, LCToolRegistry } from '@librechat/agents';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { FilePage, FileReadErrorCode, FileReadResult } from './pages';
-import type { ServerRequest, StrategyFunctions } from '~/types';
+import type { WholeFileContext, WholeFileDeps } from './whole';
 import type { AgentProjectContextRequest } from '../context';
 import type { GetProjectFiles } from '../resources';
 import type { CatalogEntry } from './catalog';
+import type { ServerRequest } from '~/types';
 import { assertModelBoundContent } from '~/middleware/modelBoundContent';
 import { isContentFilterError } from '~/middleware/contentFilter';
 import { findCatalogEntry, loadProjectCatalog } from './catalog';
+import { createProjectContextReader, getKind } from '../message';
 import { MODEL_ONLY_ARTIFACT_KEY } from '~/agents/tools';
-import { createProjectContextReader } from '../message';
 import { getMessageFilterPii } from '~/agents/policy';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { createEnclosure } from '~/agents/enclosure';
 import { getChatProjectTenantId } from '../context';
 import { toToolParameters } from '~/tools/schema';
 import { READ_PROJECT_FILE } from './name';
 import { readProjectFile } from './pages';
+import { encloseFile } from './whole';
 
 /** 引数で指定がないときに読むページ数。 */
 const DEFAULT_PAGES = 5;
@@ -31,14 +34,21 @@ const baseSchema = z.object({
     .string()
     .min(1)
     .describe('File name, exactly as it appears in the list of project files.'),
-  page: z.number().int().min(1).optional().describe('First page to read, from 1. Defaults to 1.'),
+  page: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe(
+      'First page to read, from 1. Used only for a file that cannot be attached whole, which the result says. Defaults to 1.',
+    ),
   count: z
     .number()
     .int()
     .min(1)
     .optional()
     .describe(
-      `How many pages to read. Defaults to ${DEFAULT_PAGES}. Fewer may be returned; the result says where to go on.`,
+      `How many pages to read from a file that cannot be attached whole. Defaults to ${DEFAULT_PAGES}. Fewer may be returned; the result says where to go on.`,
     ),
 });
 
@@ -47,14 +57,14 @@ const visualSchema = baseSchema.extend({
     .boolean()
     .optional()
     .describe(
-      'Set to true to also get every page as a picture. Use it when layout, tables, charts, drawings, stamps or handwriting matter.',
+      'For a file that cannot be attached whole: set to true to also get every page as a picture. Use it when layout, tables, charts, drawings, stamps or handwriting matter.',
     ),
 });
 
 type ReadArgs = z.output<typeof visualSchema>;
 
 const COMMON_DESCRIPTION =
-  'Opens one of the project files listed in your instructions and returns its contents by page. Text documents are divided into pages of about 4,000 characters. Read only the pages you need: start with the first ones (often a table of contents), then go to the page you want.';
+  'Opens one of the project files listed in your instructions. The whole file is attached to the conversation right after the result, and stays there for this reply only. A file that cannot be attached whole, for example because it is too large, is returned by page instead, and the result says so. Text documents are then divided into pages of about 4,000 characters: read only the pages you need, starting with the first ones (often a table of contents).';
 
 const definitionOf = (description: string, schema: z.ZodObject): LCTool => ({
   name: READ_PROJECT_FILE,
@@ -69,14 +79,14 @@ const SPECS = {
   visual: {
     schema: visualSchema,
     definition: definitionOf(
-      `${COMMON_DESCRIPTION} Scanned pages and image files come back as pictures. Pictures can be seen only in the step right after this call, so write down what you need from them, or read the page again later.`,
+      `${COMMON_DESCRIPTION} Scanned pages come back as pictures. Those can be seen only in the step right after this call, so write down what you need from them, or read the page again later.`,
       visualSchema,
     ),
   },
   text: {
     schema: baseSchema,
     definition: definitionOf(
-      `${COMMON_DESCRIPTION} Only text can be returned, so scanned pages and image files cannot be read.`,
+      `${COMMON_DESCRIPTION} Only text can be returned, so PDFs always come by page, and scanned pages and image files cannot be read.`,
       baseSchema,
     ),
   },
@@ -170,9 +180,14 @@ type ReadOutput = [string, Record<string, unknown> | undefined];
 /** 文字だけの結果。SDK は、画像がなくても 2 つ組を求める。 */
 const plain = (text: string): ReadOutput => [text, undefined];
 
-export interface ProjectFileToolDeps {
+export interface ProjectFileToolDeps extends WholeFileDeps {
   getProjectFiles: GetProjectFiles;
-  getStrategyFunctions: (source: string) => StrategyFunctions;
+}
+
+/** ツールを呼んだエージェントと、同じ会話のほかのエージェント。 */
+interface ToolContexts {
+  context?: WholeFileContext;
+  contexts?: ReadonlyMap<string, WholeFileContext>;
 }
 
 type ToolRequest = ServerRequest & AgentProjectContextRequest;
@@ -184,14 +199,18 @@ async function run(
     visual,
     limits,
     signal,
+    context,
+    contexts,
+    encodeImages,
     getProjectFiles,
     getStrategyFunctions,
-  }: ProjectFileToolDeps & {
-    req: ToolRequest;
-    visual: boolean;
-    limits: TProjectFileReadLimits;
-    signal?: AbortSignal;
-  },
+  }: ProjectFileToolDeps &
+    ToolContexts & {
+      req: ToolRequest;
+      visual: boolean;
+      limits: TProjectFileReadLimits;
+      signal?: AbortSignal;
+    },
 ): Promise<ReadOutput> {
   const config: AppConfig | undefined = req.config;
   const entries: CatalogEntry[] = await loadProjectCatalog({
@@ -225,6 +244,37 @@ async function run(
     return plain(describeFailure(entry.name, { code: 'unreadable' }));
   }
 
+  const { file_id, filename, type } = file;
+  const assertAllowed = (content?: string | null) =>
+    assertModelBoundContent({
+      filters: config?.filters,
+      legacyPii: getMessageFilterPii(config),
+      files: [{ file_id, filename, type, text: content }],
+    });
+
+  /** 画像を見られないモデルには、PDF と画像の原本を渡しても読めない。 */
+  const readable = visual || getKind(file) === 'text';
+  const whole = readable
+    ? await encloseFile({
+        req,
+        file,
+        signal,
+        context,
+        contexts,
+        encodeImages,
+        getStrategyFunctions,
+        name: entry.name,
+        share: limits.wholeShare,
+      })
+    : null;
+  if (whole) {
+    assertAllowed(whole.text ?? file.text ?? null);
+    return [
+      `${JSON.stringify(entry.name)} is attached whole right after this result. It stays there for this reply only; open it again if you need it in a later one.`,
+      createEnclosure(whole.content),
+    ];
+  }
+
   let images: 'auto' | 'always' | 'never' = visual ? 'auto' : 'never';
   if (visual && args.images === true) {
     images = 'always';
@@ -241,14 +291,10 @@ async function run(
   if (!result.ok) {
     return plain(describeFailure(entry.name, result.error));
   }
-  const { file_id, filename, type } = file;
-  assertModelBoundContent({
-    filters: config?.filters,
-    legacyPii: getMessageFilterPii(config),
-    files: [{ file_id, filename, type, text: result.pages.map(({ text }) => text).join('\n') }],
-  });
+  assertAllowed(result.pages.map((page) => page.text).join('\n'));
 
-  const text = formatReading(entry.name, result, { maxChars: limits.maxChars, visual });
+  const reading = formatReading(entry.name, result, { maxChars: limits.maxChars, visual });
+  const text = `[This file cannot be attached whole, so its contents follow by page]\n${reading}`;
   const pictures = result.pages.flatMap(({ image }) => (image ? [image] : []));
   if (pictures.length === 0) {
     return plain(text);
@@ -269,14 +315,14 @@ async function run(
  * ツールの読み込み側に渡す入口。実行時の登録簿にあるのがこのツールでなければ `null` を返す。
  * 読めるのは、このターンのプロジェクトで「必要なときに読む」にしたファイルだけ。
  */
-export function createProjectFileToolResolver(
-  deps: ProjectFileToolDeps,
-): (params: {
-  tool: string;
-  req?: ToolRequest;
-  toolRegistry?: LCToolRegistry;
-}) => (() => Promise<StructuredToolInterface | null>) | null {
-  return ({ tool: name, req, toolRegistry }) => {
+export function createProjectFileToolResolver(deps: ProjectFileToolDeps): (
+  params: ToolContexts & {
+    tool: string;
+    req?: ToolRequest;
+    toolRegistry?: LCToolRegistry;
+  },
+) => (() => Promise<StructuredToolInterface | null>) | null {
+  return ({ tool: name, req, toolRegistry, context, contexts }) => {
     const offered = name === READ_PROJECT_FILE ? toolRegistry?.get(name) : undefined;
     const spec = Object.values(SPECS).find(
       ({ definition }) => definition.description === offered?.description,
@@ -294,7 +340,7 @@ export function createProjectFileToolResolver(
           const signal = runtime?.signal instanceof AbortSignal ? runtime.signal : undefined;
           try {
             const visual = spec === SPECS.visual;
-            return await run(args, { ...deps, req, visual, limits, signal });
+            return await run(args, { ...deps, context, contexts, req, visual, limits, signal });
           } catch (error) {
             if (signal?.aborted) {
               throw error;

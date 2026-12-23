@@ -208,6 +208,7 @@ function buildAgentToolContext({ agent, config }) {
       agentContextAttachments: config.agentContextAttachments,
       fileConsumers: config.fileConsumers,
       deliveryRouting: config.deliveryRouting,
+      maxContextTokens: config.maxContextTokens,
     },
     /** Per-agent resolved endpoint token/pricing config. Retained here because
      *  `agentToolContexts` is the one map that holds every agent — including
