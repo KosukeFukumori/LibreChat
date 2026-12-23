@@ -773,19 +773,21 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     }
 
     try {
+      const access = await checkProjectAccess(getViewer(req), projectId, 'edit', deps);
+      if (!access.ok) {
+        return refuse(res, access.error.code);
+      }
       const project = await deps.setChatProjectFileModes(
-        getUserId(req),
+        access.project.user,
         projectId,
         fileIds as string[],
         mode,
       );
-      /* 追加と同じく、本人のプロジェクトとそのテナントのファイルに限る判定は data-schemas 側で行う。 */
       if (!project) {
         return res.status(404).json({ error: PROJECT_NOT_FOUND });
       }
       await summarizeRead(req, project, fileIds as string[], mode);
-      const { file_summaries: _summaries, ...answer } = project;
-      return res.status(200).json(answer);
+      return res.status(200).json(await answerWrite(project, access));
     } catch (error) {
       if (error instanceof Error && error.message === PROJECT_FILE_UNAVAILABLE) {
         return res.status(400).json({ error: PROJECT_FILE_UNAVAILABLE });

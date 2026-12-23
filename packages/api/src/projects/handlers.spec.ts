@@ -413,7 +413,7 @@ describe('ChatProject handlers', () => {
         res,
       );
       expect(result.statusCode).toBe(200);
-      expect(result.body).toEqual(project);
+      expect(result.body).toEqual({ ...project, permissions: 15 });
       expect(deps.setChatProjectFileModes).toHaveBeenCalledWith(
         'owner',
         projectId,
@@ -649,7 +649,7 @@ describe('ChatProject handlers', () => {
       expect(deps.setChatProjectFileModes).not.toHaveBeenCalled();
     });
 
-    it('answers 404 when the project is not the requester’s', async () => {
+    it('answers 404 when the project is gone by the time it is written', async () => {
       const { handlers } = setup({ setChatProjectFileModes: jest.fn().mockResolvedValue(null) });
       const { res, result } = response();
       await handlers.updateProjectFileModes(

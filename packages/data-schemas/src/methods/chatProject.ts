@@ -147,7 +147,8 @@ export interface ChatProjectMethods {
     projectId: string,
     fileId: string,
   ): Promise<IChatProject | null>;
-  /** 追加済みファイルのモードをまとめて変える。1 件でも選べないファイルがあれば何も変えない。 */
+  /** `user` のプロジェクトにあるファイルのモードを、追加した人を問わずまとめて変える。1 件でも
+   *  選べないファイルがあれば何も変えない。変えてよい人かどうかは、呼び出し側が確かめる。 */
   setChatProjectFileModes(
     user: string,
     projectId: string,
@@ -1135,9 +1136,7 @@ export function createChatProjectMethods(
   ): Promise<IChatProject | null> {
     const requested = new Set(fileIds);
     return await retryOnChange(user, projectId, async (project) => {
-      const refs = projectFileRefs(project).filter(
-        (ref) => ref.user === user && requested.has(ref.file_id),
-      );
+      const refs = projectFileRefs(project).filter((ref) => requested.has(ref.file_id));
       const placed = await resolveDefaultModes(project, refs, getProjectDefaultFileMode(project));
       if (placed.size !== requested.size) {
         throw new Error('Project file unavailable');
@@ -1159,29 +1158,28 @@ export function createChatProjectMethods(
     if (!project) {
       return null;
     }
-    const attached = new Set(project.file_ids ?? []);
-    const requested = [...new Set(fileIds)];
-    if (requested.some((fileId) => !attached.has(fileId))) {
+    const wanted = new Set(fileIds);
+    const requested = projectFileRefs(project).filter((ref) => wanted.has(ref.file_id));
+    if (requested.length !== wanted.size) {
       throw new Error('Project file unavailable');
     }
     const following = new Set(project.default_file_ids ?? []);
     const changing = requested.filter(
-      (fileId) => following.has(fileId) || getProjectFileMode(project, fileId) !== mode,
+      ({ file_id }) => following.has(file_id) || getProjectFileMode(project, file_id) !== mode,
     );
     if (changing.length === 0) {
       return project;
     }
 
     const File = mongoose.models.File as Model<IMongoFile>;
-    const ownerFilter = {
+    const files = await File.find({
+      ...matchProjectFiles(changing),
       trashedAt: null,
-      user,
       tenantId: project.tenantId ?? null,
       context: FileContext.message_attachment,
-    };
-    const files = await File.find({ ...ownerFilter, file_id: { $in: changing } })
-      .select('file_id type text embedded metadata.searchDestination')
-      .lean<(ModeCandidate & { file_id: string })[]>();
+    })
+      .select('_id type text embedded metadata.searchDestination')
+      .lean<(ModeCandidate & { _id: Types.ObjectId })[]>();
     if (files.length !== changing.length) {
       throw new Error('Project file unavailable');
     }
@@ -1197,7 +1195,7 @@ export function createChatProjectMethods(
       /* 索引への登録は、次にファイル検索を使うターンで既存の遅延登録が行う。 */
       if (unindexed.length > 0) {
         await File.updateMany(
-          { ...ownerFilter, file_id: { $in: unindexed.map((file) => file.file_id) } },
+          { _id: { $in: unindexed.map((file) => file._id) } },
           { $set: { 'metadata.searchDestination': true } },
           { timestamps: false },
         );
@@ -1205,10 +1203,11 @@ export function createChatProjectMethods(
     }
 
     const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
+    const changingIds = changing.map((ref) => ref.file_id);
     const updated = await ChatProject.findOneAndUpdate(
-      { _id: project._id, user, file_ids: { $all: changing } },
+      { _id: project._id, user, file_ids: { $all: changingIds } },
       {
-        ...modeChange(mode, changing),
+        ...modeChange(mode, changingIds),
         $inc: { contextRevision: 1 },
       },
       { returnDocument: 'after' },

@@ -1729,6 +1729,21 @@ describe('project file modes', () => {
     ).rejects.toThrow('Project file unavailable');
   });
 
+  it('changes a file somebody else added, and only theirs of that id', async () => {
+    const projectId = await newProject();
+    await upload('same-id', { user: other as never });
+    await upload('same-id');
+    await methods.addChatProjectFile(owner, projectId, 'same-id', undefined, other, 'context');
+
+    const searched = await methods.setChatProjectFileModes(owner, projectId, ['same-id'], 'search');
+    expect(searched?.context_file_ids).toEqual([]);
+    const marked = await File.find({ 'metadata.searchDestination': true }).lean();
+    expect(marked.map((file) => String(file.user))).toEqual([other]);
+
+    const back = await methods.setChatProjectFileModes(owner, projectId, ['same-id'], 'default');
+    expect(back).toMatchObject({ context_file_ids: ['same-id'], default_file_ids: ['same-id'] });
+  });
+
   it('drops a removed file from context_file_ids too', async () => {
     const projectId = await newProject();
     await upload('a');

@@ -471,6 +471,55 @@ describe('changing the files of a shared project', () => {
   });
 });
 
+describe('the mode of a project file', () => {
+  const change = (user: string, projectId: string, file_ids: string[], mode = 'read') =>
+    call('updateProjectFileModes', user, { params: { projectId }, body: { file_ids, mode } });
+
+  async function withBoth() {
+    await upload(owner, 'of-owner');
+    await upload(editor, 'of-editor');
+    return sharedProject({
+      file_ids: ['of-owner', 'of-editor'],
+      contributed: [{ file_id: 'of-editor', user: editor }],
+      conversationCount: 7,
+    });
+  }
+
+  it.each([
+    ['the owner', owner],
+    ['an editor', editor],
+  ])('is changed by %s, whoever added the file', async (_label, user) => {
+    const projectId = await withBoth();
+    const both = ['of-owner', 'of-editor'];
+
+    const read = await change(user, projectId, both);
+    expect(read.statusCode).toBe(200);
+    expect(read.body).toMatchObject({ read_file_ids: both });
+    const followed = await change(user, projectId, both, 'default');
+    expect(followed.body).toMatchObject({ context_file_ids: both, default_file_ids: both });
+  });
+
+  it('tells an editor nothing about the chats of the owner', async () => {
+    const projectId = await withBoth();
+    const { body } = await change(editor, projectId, ['of-owner']);
+    for (const field of ['conversationCount', 'updatedAt', 'contributed', 'file_summaries']) {
+      expect(body).not.toHaveProperty(field);
+    }
+  });
+
+  it('is refused to a viewer, a stranger, and for a file that is not on the project', async () => {
+    const projectId = await withBoth();
+    await upload(editor, 'private-of-editor');
+
+    expect((await change(viewer, projectId, ['of-owner'])).statusCode).toBe(403);
+    expect((await change(stranger, projectId, ['of-owner'])).statusCode).toBe(404);
+    expect((await change(editor, projectId, ['of-owner', 'private-of-editor'])).statusCode).toBe(
+      400,
+    );
+    expect((await ChatProject.findById(projectId).lean())?.read_file_ids ?? []).toEqual([]);
+  });
+});
+
 describe('the default for project files', () => {
   const change = (user: string, projectId: string) =>
     call('updateProjectDefaultFileMode', user, { params: { projectId }, body: { mode: 'read' } });
