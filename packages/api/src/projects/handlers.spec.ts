@@ -50,6 +50,7 @@ function setup(overrides: Partial<Parameters<typeof createProjectHandlers>[0]> =
     addChatProjectFile: jest.fn(),
     removeChatProjectFile: jest.fn(),
     setChatProjectFileModes: jest.fn(),
+    setChatProjectDefaultFileMode: jest.fn(),
     setChatProjectFileSummary: jest.fn().mockResolvedValue(true),
     summarizer: { start: jest.fn().mockResolvedValue([]) },
     releaseLostChats: jest.fn().mockResolvedValue(0),
@@ -412,7 +413,7 @@ describe('ChatProject handlers', () => {
         res,
       );
       expect(result.statusCode).toBe(200);
-      expect(result.body).toEqual(project);
+      expect(result.body).toEqual({ ...project, permissions: 15 });
       expect(deps.setChatProjectFileModes).toHaveBeenCalledWith(
         'owner',
         projectId,
@@ -544,6 +545,87 @@ describe('ChatProject handlers', () => {
       });
     });
 
+    describe('the default', () => {
+      const project = {
+        _id: projectId,
+        user: 'owner',
+        file_ids: ['a', 'b', 'own'],
+        context_file_ids: ['b'],
+        read_file_ids: ['a', 'own'],
+        default_file_ids: ['a', 'b'],
+        default_file_mode: 'read',
+        file_summaries: [],
+      };
+      const change = async (mode: unknown, overrides: Parameters<typeof setup>[0] = {}) => {
+        const { handlers, deps } = setup({
+          setChatProjectDefaultFileMode: jest.fn().mockResolvedValue(project),
+          ...overrides,
+        });
+        const { res, result } = response();
+        await handlers.updateProjectDefaultFileMode(
+          request({ params: { projectId }, body: { mode } }),
+          res,
+        );
+        return { deps, result };
+      };
+
+      it('changes, and summarizes the files that are now read when needed', async () => {
+        const { deps, result } = await change('read');
+        expect(result.statusCode).toBe(200);
+        expect(result.body).toMatchObject({ default_file_mode: 'read' });
+        expect(result.body).not.toHaveProperty('file_summaries');
+        expect(deps.setChatProjectDefaultFileMode).toHaveBeenCalledWith('owner', projectId, 'read');
+        const start = deps.summarizer.start as jest.Mock;
+        expect(start.mock.calls.map(([, { files }]) => files)).toEqual([
+          [{ file_id: 'a', user: 'owner' }],
+        ]);
+      });
+
+      it.each([
+        ['an unknown mode', 'always', {}, 400],
+        ['"default" itself', 'default', {}, 400],
+        ['"search" while RAG is off', 'search', { isRagEnabled: () => false }, 409],
+      ])('refuses %s', async (_label, mode, overrides, status) => {
+        const { deps, result } = await change(mode, overrides);
+        expect(result.statusCode).toBe(status);
+        expect(deps.setChatProjectDefaultFileMode).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['a lost race', new Error('Project revision conflict'), 409],
+        ['a failed write', new Error('db down at 10.0.0.1'), 500],
+      ])('answers %s without its details', async (_label, error, status) => {
+        const { result } = await change('read', {
+          setChatProjectDefaultFileMode: jest.fn().mockRejectedValue(error),
+        });
+        expect(result.statusCode).toBe(status);
+        expect(JSON.stringify(result.body)).not.toContain(error.message);
+      });
+
+      it('can be followed by an added and by an existing file, even while RAG is off', async () => {
+        const { handlers, deps } = setup({
+          isRagEnabled: () => false,
+          addChatProjectFile: jest.fn().mockResolvedValue(project),
+          setChatProjectFileModes: jest.fn().mockResolvedValue(project),
+        });
+        const added = response();
+        const switched = response();
+        await handlers.addProjectFile(
+          request({ params: { projectId }, body: { file_id: 'b', mode: 'default' } }),
+          added.res,
+        );
+        await handlers.updateProjectFileModes(
+          request({ params: { projectId }, body: { file_ids: ['a', 'b'], mode: 'default' } }),
+          switched.res,
+        );
+        expect([added.result.statusCode, switched.result.statusCode]).toEqual([200, 200]);
+        const start = deps.summarizer.start as jest.Mock;
+        expect(start.mock.calls.map(([, { files }]) => files)).toEqual([
+          [{ file_id: 'a', user: 'owner' }],
+        ]);
+      });
+    });
+
     it.each([
       ['no file ids', { file_ids: [], mode: 'context' }],
       ['a non-string id', { file_ids: [1], mode: 'context' }],
@@ -567,7 +649,7 @@ describe('ChatProject handlers', () => {
       expect(deps.setChatProjectFileModes).not.toHaveBeenCalled();
     });
 
-    it('answers 404 when the project is not the requester’s', async () => {
+    it('answers 404 when the project is gone by the time it is written', async () => {
       const { handlers } = setup({ setChatProjectFileModes: jest.fn().mockResolvedValue(null) });
       const { res, result } = response();
       await handlers.updateProjectFileModes(

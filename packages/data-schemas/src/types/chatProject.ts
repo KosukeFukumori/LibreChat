@@ -1,4 +1,4 @@
-import type { TChatProjectFileSummaryStatus } from 'librechat-data-provider';
+import type { TChatProjectFileMode, TChatProjectFileSummaryStatus } from 'librechat-data-provider';
 import type { Document, Types } from 'mongoose';
 
 /** A file a project refers to, named with the person whose library it is in: `file_id` is not
@@ -35,6 +35,11 @@ export interface IChatProject {
   context_file_ids?: string[];
   /** `file_ids` のうち、名前と要約だけを毎回渡し、中身はエージェントが必要なときに読むもの。 */
   read_file_ids?: string[];
+  /** `file_ids` のうち、`default_file_mode` に従うもの。従った結果のモードは、ほかのファイルと
+   *  同じく `context_file_ids` と `read_file_ids` に入れておくので、使う側はここを見なくてよい。 */
+  default_file_ids?: string[];
+  /** 既定の渡し方。読むときは `getProjectDefaultFileMode` を通す。 */
+  default_file_mode?: TChatProjectFileMode;
   /** `read_file_ids` のファイルの要約。モードを変えても、ファイルを外すまで残す。 */
   file_summaries?: ProjectFileSummary[];
   hasInstructions?: boolean;

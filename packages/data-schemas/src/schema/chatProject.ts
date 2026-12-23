@@ -61,6 +61,15 @@ const chatProjectSchema: Schema<IChatProjectDocument> = new Schema<IChatProjectD
       type: [String],
       default: undefined,
     },
+    /** `file_ids` のうち、`default_file_mode` に従うもの。 */
+    default_file_ids: {
+      type: [String],
+      default: undefined,
+    },
+    default_file_mode: {
+      type: String,
+      enum: ['context', 'read', 'search'],
+    },
     file_summaries: {
       type: [
         {

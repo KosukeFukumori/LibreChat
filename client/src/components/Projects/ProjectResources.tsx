@@ -47,12 +47,14 @@ import {
   convertStringsToRegex,
   isProjectImage,
   canToolResourceConsume,
+  pickProjectFileMode,
   getProjectFileAccept,
   hasTextExtractionPath,
   canProjectFileUseSearch,
   canProjectFileUseRead,
   canProjectFileUseContext,
   estimateProjectFileTokens,
+  getProjectDefaultFileMode,
   resolveProjectFileDelivery,
   DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS,
 } from 'librechat-data-provider';
@@ -63,6 +65,7 @@ import type {
   TFileUpload,
   TChatProjectFile,
   TChatProjectFileMode,
+  TChatProjectFileChoice,
   TPublicChatProjectsConfig,
   TChatProjectAvailableFile,
 } from 'librechat-data-provider';
@@ -74,6 +77,7 @@ import {
   useProjectFilesQuery,
   useRemoveProjectFileMutation,
   useUpdateProjectFileModesMutation,
+  useUpdateProjectDefaultFileModeMutation,
   useUploadFileMutation,
 } from '~/data-provider';
 import FilePreviewDialog, {
@@ -94,7 +98,12 @@ import { measureImage } from './image';
 
 type ProjectResourcesProps = {
   headingId?: string;
-  project: { _id: string; fileCount?: number; owner?: string };
+  project: {
+    _id: string;
+    fileCount?: number;
+    owner?: string;
+    default_file_mode?: TChatProjectFileMode;
+  };
   /** Whether the person may add and remove files; everybody here may open them. */
   canEdit?: boolean;
 };
@@ -108,8 +117,10 @@ type UploadState = {
   status: 'processing' | 'failed';
   /** Refused by a `projects.files` limit before upload: retrying cannot change that. */
   refused?: boolean;
-  /** 追加するときのモード。`search` のときだけ検索用に登録しながらアップロードする。 */
+  /** 追加したあとのモード。`search` のときだけ検索用に登録しながらアップロードする。 */
   mode: TChatProjectFileMode;
+  /** 追加するときに送る値。ふつうは `default`。 */
+  choice: TChatProjectFileChoice;
 };
 
 /** 確認を待っている「常に渡す」の追加や切り替え。 */
@@ -196,6 +207,10 @@ function modeLabel(
   }
 }
 
+/** ファイルの選択欄に出す、いまの値。 */
+const choiceOf = (file: TChatProjectFile): TChatProjectFileChoice =>
+  file.followsDefault ? 'default' : (file.mode ?? 'search');
+
 /** 「検索」だけは、検索用に登録されていること。 */
 const isEligibleFile = (file: TFile, mode: TChatProjectFileMode) =>
   (mode !== 'search' || file.embedded === true) &&
@@ -244,7 +259,7 @@ const FilesSkeleton = () => (
 );
 
 /** アップロードする前に、ファイルの形式から選べるモードを求める。 */
-const getUploadModes = (file: File, searchAvailable: boolean): TChatProjectFileMode[] => {
+const getUploadModes = (file: File): TChatProjectFileMode[] => {
   const type = inferMimeType(file.name, file.type);
   const modes: TChatProjectFileMode[] = [];
   /* docx などは、検索用に登録しなくてもアップロード時に文字が抽出される。 */
@@ -255,19 +270,26 @@ const getUploadModes = (file: File, searchAvailable: boolean): TChatProjectFileM
   if (extracted || canProjectFileUseRead({ type })) {
     modes.push('read');
   }
-  if (searchAvailable && canProjectFileUseSearch({ type })) {
+  if (canProjectFileUseSearch({ type })) {
     modes.push('search');
   }
   return modes;
 };
 
-const pickMode = (
+/**
+ * 新しいファイルの渡し方。既定に従わせるが、既定が「ファイル検索」なのに検索が使えないときは、
+ * どこにも渡らなくならないように、使えるモードを個別に選んでおく。
+ */
+const pickAddition = (
   modes: readonly TChatProjectFileMode[],
-  preferred: TChatProjectFileMode,
+  defaultMode: TChatProjectFileMode,
   searchAvailable: boolean,
-): TChatProjectFileMode | undefined => {
-  const usable = modes.filter((mode) => mode !== 'search' || searchAvailable);
-  return usable.includes(preferred) ? preferred : usable[0];
+): { mode: TChatProjectFileMode; choice: TChatProjectFileChoice } | undefined => {
+  const mode = pickProjectFileMode(modes, defaultMode, searchAvailable);
+  if (mode == null) {
+    return undefined;
+  }
+  return { mode, choice: mode === pickProjectFileMode(modes, defaultMode) ? 'default' : mode };
 };
 
 export default function ProjectResources({
@@ -300,9 +322,7 @@ export default function ProjectResources({
   /** ファイル検索が使えるか。使えないときは「ファイル検索」を選ばせない。 */
   const searchAvailable =
     startupConfig?.ragEnabled === true && fileSearchEnabled && canUseFileSearch;
-  const [addMode, setAddMode] = useState<TChatProjectFileMode>('context');
-  const preferredMode: TChatProjectFileMode =
-    addMode === 'search' && !searchAvailable ? 'context' : addMode;
+  const defaultMode = getProjectDefaultFileMode(project);
   const confirmTokens = fileLimits?.contextConfirmTokens ?? DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS;
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const { showToast } = useToastContext();
@@ -412,6 +432,7 @@ export default function ProjectResources({
   const addFile = useAddProjectFileMutation();
   const removeFile = useRemoveProjectFileMutation();
   const updateModes = useUpdateProjectFileModesMutation();
+  const updateDefault = useUpdateProjectDefaultFileModeMutation();
   const contextTotal = useMemo(
     () =>
       (projectFiles ?? []).reduce(
@@ -435,6 +456,16 @@ export default function ProjectResources({
     unusedFiles.filter((file) => file.modes?.includes(mode));
   const modeOptions = (modes: readonly TChatProjectFileMode[]) =>
     modes.map((mode) => ({ value: mode, label: modeLabel(localize, mode, searchAvailable) }));
+  /** 「既定」の選択肢。既定を選べない形式のファイルもあるので、このファイルの実際の渡し方を添える。 */
+  const defaultOption = (file: TChatProjectFile) => {
+    const mode = file.followsDefault ? file.mode : pickProjectFileMode(file.modes, defaultMode);
+    return {
+      value: 'default',
+      label: localize('com_ui_project_file_mode_default', {
+        mode: modeLabel(localize, mode ?? defaultMode, searchAvailable),
+      }),
+    };
+  };
   /** 「常に渡す」の合計が確認の目安を超えるときは、確かめてから進める。 */
   const confirmContext = (added: number, run: () => void) => {
     if (added > 0 && contextTotal + added > confirmTokens) {
@@ -496,7 +527,7 @@ export default function ProjectResources({
     setPickerSearch('');
   }, [project._id]);
 
-  const attachExistingFile = async (fileId: string, mode: TChatProjectFileMode) => {
+  const attachExistingFile = async (fileId: string, mode: TChatProjectFileChoice) => {
     try {
       await addFile.mutateAsync({ projectId: project._id, file_id: fileId, mode });
       setIsPickerOpen(false);
@@ -514,8 +545,8 @@ export default function ProjectResources({
     if (file == null) {
       return;
     }
-    const mode = pickMode(file.projectModes ?? [], preferredMode, searchAvailable);
-    if (mode == null) {
+    const addition = pickAddition(file.projectModes ?? [], defaultMode, searchAvailable);
+    if (addition == null) {
       showToast({
         message: localize('com_ui_project_file_mode_unsupported'),
         severity: NotificationSeverity.ERROR,
@@ -523,35 +554,61 @@ export default function ProjectResources({
       });
       return;
     }
-    confirmContext(mode === 'context' ? (file.contextTokens ?? 0) : 0, () => {
-      void attachExistingFile(file.file_id, mode);
+    confirmContext(addition.mode === 'context' ? (file.contextTokens ?? 0) : 0, () => {
+      void attachExistingFile(file.file_id, addition.choice);
     });
   };
 
-  const changeModes = (files: readonly TChatProjectFile[], mode: TChatProjectFileMode) => {
-    const changing = files.filter((file) => file.mode !== mode);
+  const showModeError = (error: unknown) =>
+    showToast({
+      message:
+        getResponseErrorCode(error) === 'CHAT_PROJECT_FILE_MODE'
+          ? localize('com_ui_project_file_mode_error')
+          : localize('com_ui_project_file_mode_change_error'),
+      severity: NotificationSeverity.ERROR,
+      showIcon: true,
+    });
+
+  /** 切り替えたあとに「常に渡す」の合計がいくつ増えるか。減るときは負になる。 */
+  const contextGrowth = (
+    files: readonly TChatProjectFile[],
+    modeAfter: (file: TChatProjectFile) => TChatProjectFileMode | undefined,
+  ) => {
+    const tokensIn = (file: TChatProjectFile, mode?: TChatProjectFileMode) =>
+      mode === 'context' ? (file.contextTokens ?? 0) : 0;
+    return files.reduce(
+      (sum, file) => sum + tokensIn(file, modeAfter(file)) - tokensIn(file, file.mode),
+      0,
+    );
+  };
+
+  const changeModes = (files: readonly TChatProjectFile[], choice: TChatProjectFileChoice) => {
+    const changing = files.filter((file) => choiceOf(file) !== choice);
     if (changing.length === 0) {
       return;
     }
-    const added =
-      mode === 'context' ? changing.reduce((sum, file) => sum + (file.contextTokens ?? 0), 0) : 0;
+    const added = contextGrowth(changing, (file) =>
+      choice === 'default' ? pickProjectFileMode(file.modes, defaultMode) : choice,
+    );
     confirmContext(added, () => {
       updateModes
         .mutateAsync({
           projectId: project._id,
           file_ids: changing.map((file) => file.file_id),
-          mode,
+          mode: choice,
         })
-        .catch((error: unknown) => {
-          showToast({
-            message:
-              getResponseErrorCode(error) === 'CHAT_PROJECT_FILE_MODE'
-                ? localize('com_ui_project_file_mode_error')
-                : localize('com_ui_project_file_mode_change_error'),
-            severity: NotificationSeverity.ERROR,
-            showIcon: true,
-          });
-        });
+        .catch(showModeError);
+    });
+  };
+
+  const changeDefault = (mode: TChatProjectFileMode) => {
+    if (mode === defaultMode) {
+      return;
+    }
+    const following = (projectFiles ?? []).filter((file) => file.followsDefault);
+    const added = contextGrowth(following, (file) => pickProjectFileMode(file.modes, mode));
+    confirmContext(added, () => {
+      updateDefault.mutateAsync({ projectId: project._id, mode }).catch(showModeError);
     });
   };
 
@@ -587,7 +644,7 @@ export default function ProjectResources({
         );
       }
       uploaded = true;
-      await addFile.mutateAsync({ projectId: project._id, file_id: fileId, mode: item.mode });
+      await addFile.mutateAsync({ projectId: project._id, file_id: fileId, mode: item.choice });
       pendingUploadIdsRef.current.delete(item.id);
       optimisticAttachedIdsRef.current.add(fileId);
       setOptimisticAttachedIds(Array.from(optimisticAttachedIdsRef.current));
@@ -630,13 +687,13 @@ export default function ProjectResources({
     const availableCapacity = Math.max(0, projectFileLimit - getEffectiveFileCount());
     /* Refused files never upload, so they take none of the remaining capacity. */
     const refused: UploadState[] = [];
-    const valid: { file: File; mode: TChatProjectFileMode }[] = [];
+    const valid: Pick<UploadState, 'file' | 'mode' | 'choice'>[] = [];
     for (const file of selected) {
-      const mode = pickMode(getUploadModes(file, searchAvailable), preferredMode, searchAvailable);
+      const addition = pickAddition(getUploadModes(file), defaultMode, searchAvailable);
       const errorMessage =
         getFileLimitMessage(file, fileLimits, supportedMimeTypes, localize) ??
-        (mode == null ? localize('com_ui_project_file_mode_unsupported') : undefined);
-      if (errorMessage || mode == null) {
+        (addition == null ? localize('com_ui_project_file_mode_unsupported') : undefined);
+      if (errorMessage || addition == null) {
         refused.push({
           id: v4(),
           filename: file.name,
@@ -644,18 +701,18 @@ export default function ProjectResources({
           errorMessage,
           status: 'failed',
           refused: true,
-          mode: preferredMode,
+          mode: defaultMode,
+          choice: 'default',
         });
       } else {
-        valid.push({ file, mode });
+        valid.push({ file, ...addition });
       }
     }
-    const accepted: UploadState[] = valid.slice(0, availableCapacity).map(({ file, mode }) => ({
+    const accepted: UploadState[] = valid.slice(0, availableCapacity).map((item) => ({
+      ...item,
       id: v4(),
-      filename: file.name,
-      file,
+      filename: item.file.name,
       status: 'processing' as const,
-      mode,
     }));
     if (refused.length) {
       setUploading((current) => [...current, ...refused]);
@@ -762,8 +819,8 @@ export default function ProjectResources({
             text={`${localize(
               searchAvailable ? 'com_ui_project_files_help' : 'com_ui_project_files_help_context',
             )} ${localize('com_ui_project_files_help_read')} ${localize(
-              'com_ui_project_files_retrieval_only',
-            )}`}
+              'com_ui_project_files_help_default',
+            )} ${localize('com_ui_project_files_retrieval_only')}`}
             label={localize('com_ui_project_files_info')}
           />
           {totalShownCount > 0 && (
@@ -821,12 +878,16 @@ export default function ProjectResources({
             {localize('com_ui_project_file_add_as')}
           </span>
           <Dropdown
-            value={preferredMode}
-            onChange={(value) => setAddMode(value as TChatProjectFileMode)}
+            value={defaultMode}
+            onChange={(value) => changeDefault(value as TChatProjectFileMode)}
             ariaLabel={localize('com_ui_project_file_add_as')}
             variant="compact"
+            disabled={updateDefault.isLoading}
             options={modeOptions(
-              searchAvailable ? ['context', 'read', 'search'] : ['context', 'read'],
+              /* いまの既定は、ファイル検索が使えなくなっていても選択肢に残す。 */
+              searchAvailable || defaultMode === 'search'
+                ? ['context', 'read', 'search']
+                : ['context', 'read'],
             )}
           />
         </div>
@@ -1021,7 +1082,7 @@ export default function ProjectResources({
                   <div
                     key={file.file_id}
                     role="listitem"
-                    className="flex min-w-0 flex-wrap items-center gap-x-3 rounded-lg px-2 py-1.5"
+                    className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 rounded-lg px-2 py-1.5"
                   >
                     <FileKindIcon
                       mimeType={file.type}
@@ -1052,27 +1113,6 @@ export default function ProjectResources({
                       <Chip tone="error" size="sm" shape="round">
                         {localize('com_ui_project_file_unavailable')}
                       </Chip>
-                    )}
-                    {canChooseMode && (
-                      <Dropdown
-                        value={mode}
-                        onChange={(value) => changeModes([file], value as TChatProjectFileMode)}
-                        ariaLabel={localize('com_ui_project_file_mode_for', { name: displayName })}
-                        variant="compact"
-                        disabled={updateModes.isLoading}
-                        options={modeOptions(choices)}
-                      />
-                    )}
-                    {!canChooseMode && isReady && (
-                      <span
-                        className={
-                          isUnused
-                            ? 'text-text-destructive shrink-0 text-xs'
-                            : 'text-text-secondary shrink-0 text-xs'
-                        }
-                      >
-                        {modeLabel(localize, mode, searchAvailable)}
-                      </span>
                     )}
                     <div className="flex shrink-0 items-center">
                       {isReady && (
@@ -1116,6 +1156,35 @@ export default function ProjectResources({
                         />
                       )}
                     </div>
+                    {isReady && (
+                      <div className="flex basis-full ps-7">
+                        {canChooseMode && (
+                          <Dropdown
+                            value={choiceOf(file)}
+                            onChange={(value) =>
+                              changeModes([file], value as TChatProjectFileChoice)
+                            }
+                            ariaLabel={localize('com_ui_project_file_mode_for', {
+                              name: displayName,
+                            })}
+                            variant="compact"
+                            disabled={updateModes.isLoading || updateDefault.isLoading}
+                            options={[defaultOption(file), ...modeOptions(choices)]}
+                          />
+                        )}
+                        {!canChooseMode && (
+                          <span
+                            className={
+                              isUnused
+                                ? 'text-text-destructive shrink-0 text-xs'
+                                : 'text-text-secondary shrink-0 text-xs'
+                            }
+                          >
+                            {modeLabel(localize, mode, searchAvailable)}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {isRead && (
                       <div className="flex min-w-0 basis-full items-start gap-1 ps-7">
                         <ProjectSummary file={file} />

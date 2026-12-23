@@ -8,17 +8,24 @@ import {
   canProjectFileUseContext,
   canProjectFileUseRead,
   getProjectFileMode,
+  pickProjectFileMode,
+  getProjectDefaultFileMode,
   MAX_CHAT_PROJECT_FILES,
   MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH,
   MAX_CHAT_PROJECT_NAME_LENGTH,
   MAX_CHAT_PROJECT_DESCRIPTION_LENGTH,
 } from 'librechat-data-provider';
-import type { TChatProjectsConfig, TChatProjectFileMode } from 'librechat-data-provider';
+import type {
+  TChatProjectsConfig,
+  TChatProjectFileMode,
+  TChatProjectFileChoice,
+} from 'librechat-data-provider';
 import type { QueryFilter, Model, SortOrder, Types } from 'mongoose';
 import type {
   IMongoFile,
   IChatProject,
   IConversation,
+  ProjectFileRef,
   ProjectFileSummary,
   IChatProjectDocument,
 } from '~/types';
@@ -133,18 +140,26 @@ export interface ChatProjectMethods {
     fileId: string,
     limits?: Partial<ChatProjectLimits>,
     adder?: string,
-    mode?: TChatProjectFileMode,
+    mode?: TChatProjectFileChoice,
   ): Promise<IChatProject | null>;
   removeChatProjectFile(
     user: string,
     projectId: string,
     fileId: string,
   ): Promise<IChatProject | null>;
-  /** 追加済みファイルのモードをまとめて変える。1 件でも選べないファイルがあれば何も変えない。 */
+  /** `user` のプロジェクトにあるファイルのモードを、追加した人を問わずまとめて変える。1 件でも
+   *  選べないファイルがあれば何も変えない。変えてよい人かどうかは、呼び出し側が確かめる。 */
   setChatProjectFileModes(
     user: string,
     projectId: string,
     fileIds: string[],
+    mode: TChatProjectFileChoice,
+  ): Promise<IChatProject | null>;
+  /** 既定の渡し方を変え、「既定」にしてあるファイルを、追加した人を問わず一緒に切り替える。
+   *  新しい既定を選べない形式のファイルは、選べるモードにする。 */
+  setChatProjectDefaultFileMode(
+    user: string,
+    projectId: string,
     mode: TChatProjectFileMode,
   ): Promise<IChatProject | null>;
   /**
@@ -224,17 +239,37 @@ const supportsMode: Record<
   read: (file) => canProjectFileUseRead(shapeOf(file)),
 };
 
+/** 選べるモード。並びは、既定の渡し方を選べないときに代わりにする順。 */
+function modesOf(file: ModeCandidate): TChatProjectFileMode[] {
+  const modes: TChatProjectFileMode[] = [];
+  if (supportsMode.context(file)) {
+    modes.push('context');
+  }
+  if (supportsMode.read(file)) {
+    modes.push('read');
+  }
+  if (hasSearchDestination(file) || canProjectFileUseSearch(file)) {
+    modes.push('search');
+  }
+  return modes;
+}
+
+/** 既定に従うファイルの書き込みが、同時の変更に負けたときにやり直す回数。 */
+const DEFAULT_MODE_ATTEMPTS = 5;
+
 /** ファイルは `context_file_ids` と `read_file_ids` の片方にだけ入り、検索用ならどちらにも入らない。 */
 function modeChange(mode: TChatProjectFileMode, fileIds: string[]) {
   const ids = { $in: fileIds };
   const added = { $each: fileIds };
+  /** 個別に選んだファイルは、既定に従わなくなる。 */
+  const unfollow = { default_file_ids: ids };
   if (mode === 'context') {
-    return { $addToSet: { context_file_ids: added }, $pull: { read_file_ids: ids } };
+    return { $addToSet: { context_file_ids: added }, $pull: { ...unfollow, read_file_ids: ids } };
   }
   if (mode === 'read') {
-    return { $addToSet: { read_file_ids: added }, $pull: { context_file_ids: ids } };
+    return { $addToSet: { read_file_ids: added }, $pull: { ...unfollow, context_file_ids: ids } };
   }
-  return { $pull: { context_file_ids: ids, read_file_ids: ids } };
+  return { $pull: { ...unfollow, context_file_ids: ids, read_file_ids: ids } };
 }
 
 const DUPLICATE_KEY = 11000;
@@ -730,7 +765,7 @@ export function createChatProjectMethods(
     fileId: string,
     limits?: Partial<ChatProjectLimits>,
     adder = user,
-    mode: TChatProjectFileMode = 'search',
+    choice: TChatProjectFileChoice = 'search',
     attempt = 1,
   ): Promise<IChatProject | null> {
     const { maxFiles } = resolveChatProjectLimits(limits);
@@ -763,18 +798,24 @@ export function createChatProjectMethods(
       tenantId: project.tenantId ?? null,
       context: FileContext.message_attachment,
       $and: [
-        ...(mode === 'search'
+        ...(choice === 'search'
           ? [{ $or: [{ embedded: true }, { 'metadata.searchDestination': true }] }]
           : []),
         { $or: [{ expiredAt: null }, { expiredAt: { $gt: new Date() } }] },
       ],
     })
-      .select('_id file_id expiresAt temp_file_id bytes type text')
+      .select(
+        '_id file_id expiresAt temp_file_id bytes type text embedded metadata.searchDestination',
+      )
       .lean();
     if (!file) {
       throw new Error('Project file unavailable');
     }
-    if (mode !== 'search' && !supportsMode[mode](file)) {
+    const follows = choice === 'default';
+    const mode = follows
+      ? pickProjectFileMode(modesOf(file), getProjectDefaultFileMode(project))
+      : choice;
+    if (mode == null || (mode !== 'search' && !supportsMode[mode](file))) {
       throw projectFileRefusal.mode();
     }
     const fileLimits = limits?.files;
@@ -811,7 +852,11 @@ export function createChatProjectMethods(
 
     const released = await File.updateOne(
       { _id: file._id, file_id: fileId, user: adder, tenantId: project.tenantId ?? null },
-      { $unset: { expiresAt: '', temp_file_id: '' } },
+      {
+        $unset: { expiresAt: '', temp_file_id: '' },
+        ...(mode === 'search' &&
+          !hasSearchDestination(file) && { $set: { 'metadata.searchDestination': true } }),
+      },
       { timestamps: false },
     );
     if (released.matchedCount === 0) {
@@ -850,6 +895,7 @@ export function createChatProjectMethods(
             contributed: { file_id: fileId },
             context_file_ids: fileId,
             read_file_ids: fileId,
+            default_file_ids: fileId,
             file_summaries: { file_id: fileId },
           },
           $inc: { contextRevision: 1 },
@@ -880,12 +926,14 @@ export function createChatProjectMethods(
           file_ids: { $ne: fileId },
           [`file_ids.${maxFiles - 1}`]: { $exists: false },
           ...(capsStorage && { contextRevision: project.contextRevision ?? 0 }),
+          ...(follows && { default_file_mode: project.default_file_mode ?? null }),
         },
         {
           $addToSet: {
             file_ids: fileId,
             ...(mode === 'context' ? { context_file_ids: fileId } : {}),
             ...(mode === 'read' ? { read_file_ids: fileId } : {}),
+            ...(follows ? { default_file_ids: fileId } : {}),
           },
           ...(adder !== user && { $push: { contributed: { file_id: fileId, user: adder } } }),
           $inc: { contextRevision: 1 },
@@ -917,14 +965,25 @@ export function createChatProjectMethods(
       if (heldBy != null) {
         throw new Error('Project file unavailable');
       }
-      if (capsStorage && (current.contextRevision ?? 0) !== (project.contextRevision ?? 0)) {
+      const lostRace =
+        (capsStorage && (current.contextRevision ?? 0) !== (project.contextRevision ?? 0)) ||
+        (follows && current.default_file_mode !== project.default_file_mode);
+      if (lostRace) {
         /* Each lost race means another attach or removal landed, and a project holds at most
          * maxFiles files, so maxFiles + 1 rounds outlast any burst of competing attaches;
          * the bound follows maxFiles rather than adding a setting of its own. */
         if (attempt > maxFiles) {
           throw new Error(CHAT_PROJECT_CONFLICT);
         }
-        return await addChatProjectFile(user, projectId, fileId, limits, adder, mode, attempt + 1);
+        return await addChatProjectFile(
+          user,
+          projectId,
+          fileId,
+          limits,
+          adder,
+          choice,
+          attempt + 1,
+        );
       }
     } catch (error) {
       await restoreTemporaryHold();
@@ -950,6 +1009,7 @@ export function createChatProjectMethods(
           contributed: { file_id: fileId },
           context_file_ids: fileId,
           read_file_ids: fileId,
+          default_file_ids: fileId,
           file_summaries: { file_id: fileId },
         },
         $inc: { contextRevision: 1 },
@@ -959,36 +1019,167 @@ export function createChatProjectMethods(
     return project ?? getOwnedChatProject(user, projectId);
   }
 
+  /** 既定に従うファイルのモードを、形式ごとに決める。見つからないファイルは結果に入らない。 */
+  async function resolveDefaultModes(
+    project: IChatProject,
+    refs: ProjectFileRef[],
+    preferred: TChatProjectFileMode,
+  ): Promise<Map<string, TChatProjectFileMode>> {
+    const placed = new Map<string, TChatProjectFileMode>();
+    if (refs.length === 0) {
+      return placed;
+    }
+    const File = mongoose.models.File as Model<IMongoFile>;
+    const files = await File.find({
+      ...matchProjectFiles(refs),
+      tenantId: project.tenantId ?? null,
+      context: FileContext.message_attachment,
+    })
+      .select('_id file_id type text embedded metadata.searchDestination')
+      .lean<(ModeCandidate & { _id: Types.ObjectId; file_id: string })[]>();
+    const unindexed: Types.ObjectId[] = [];
+    for (const file of files) {
+      const mode = pickProjectFileMode(modesOf(file), preferred);
+      if (mode == null) {
+        continue;
+      }
+      placed.set(file.file_id, mode);
+      if (mode === 'search' && !hasSearchDestination(file)) {
+        unindexed.push(file._id);
+      }
+    }
+    /* 索引への登録は、個別に「検索」へ切り替えたときと同じく、次に検索を使うターンで行う。 */
+    if (unindexed.length > 0) {
+      await File.updateMany(
+        { _id: { $in: unindexed } },
+        { $set: { 'metadata.searchDestination': true } },
+        { timestamps: false },
+      );
+    }
+    return placed;
+  }
+
+  /**
+   * `placed` のファイルを既定に従わせて、決めたモードに移す。読んだときから変わっていれば何も書かずに
+   * `null` を返す。
+   */
+  async function placeByDefault(
+    project: IChatProject,
+    placed: ReadonlyMap<string, TChatProjectFileMode>,
+    defaultMode?: TChatProjectFileMode,
+  ): Promise<IChatProject | null> {
+    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
+    const merge = (ids: string[] | undefined, mode: TChatProjectFileMode): string[] => [
+      ...(ids ?? []).filter((id) => !placed.has(id)),
+      ...[...placed.keys()].filter((id) => placed.get(id) === mode),
+    ];
+    return await ChatProject.findOneAndUpdate(
+      {
+        _id: project._id,
+        user: project.user,
+        contextRevision: project.contextRevision ?? null,
+        /* 従うファイルがないときの既定の変更は、`contextRevision` を進めない。 */
+        default_file_mode: project.default_file_mode ?? null,
+      },
+      {
+        $set: {
+          ...(defaultMode && { default_file_mode: defaultMode }),
+          ...(placed.size > 0 && {
+            context_file_ids: merge(project.context_file_ids, 'context'),
+            read_file_ids: merge(project.read_file_ids, 'read'),
+            default_file_ids: [...new Set([...(project.default_file_ids ?? []), ...placed.keys()])],
+          }),
+        },
+        /* モードが変わらなければ、指示を編集している人の保存と衝突させない。 */
+        ...(placed.size > 0 && { $inc: { contextRevision: 1 } }),
+      },
+      { returnDocument: 'after', runValidators: true },
+    ).lean<IChatProject>();
+  }
+
+  /** `write` が同時の変更に負けたら、プロジェクトを読み直してやり直す。 */
+  async function retryOnChange(
+    user: string,
+    projectId: string,
+    write: (project: IChatProject) => Promise<IChatProject | null>,
+  ): Promise<IChatProject | null> {
+    for (let attempt = 0; attempt < DEFAULT_MODE_ATTEMPTS; attempt++) {
+      const project = await getOwnedChatProject(user, projectId);
+      if (!project) {
+        return null;
+      }
+      const updated = await write(project);
+      if (updated) {
+        return updated;
+      }
+    }
+    throw new Error(CHAT_PROJECT_CONFLICT);
+  }
+
+  async function setChatProjectDefaultFileMode(
+    user: string,
+    projectId: string,
+    mode: TChatProjectFileMode,
+  ): Promise<IChatProject | null> {
+    return await retryOnChange(user, projectId, async (project) => {
+      const following = new Set(project.default_file_ids ?? []);
+      const refs = projectFileRefs(project).filter((ref) => following.has(ref.file_id));
+      return await placeByDefault(project, await resolveDefaultModes(project, refs, mode), mode);
+    });
+  }
+
+  /** 個別に選んだファイルを、既定に従うように戻す。 */
+  async function followDefaultMode(
+    user: string,
+    projectId: string,
+    fileIds: string[],
+  ): Promise<IChatProject | null> {
+    const requested = new Set(fileIds);
+    return await retryOnChange(user, projectId, async (project) => {
+      const refs = projectFileRefs(project).filter((ref) => requested.has(ref.file_id));
+      const placed = await resolveDefaultModes(project, refs, getProjectDefaultFileMode(project));
+      if (placed.size !== requested.size) {
+        throw new Error('Project file unavailable');
+      }
+      return await placeByDefault(project, placed);
+    });
+  }
+
   async function setChatProjectFileModes(
     user: string,
     projectId: string,
     fileIds: string[],
-    mode: TChatProjectFileMode,
+    mode: TChatProjectFileChoice,
   ): Promise<IChatProject | null> {
+    if (mode === 'default') {
+      return await followDefaultMode(user, projectId, fileIds);
+    }
     const project = await getOwnedChatProject(user, projectId);
     if (!project) {
       return null;
     }
-    const attached = new Set(project.file_ids ?? []);
-    const requested = [...new Set(fileIds)];
-    if (requested.some((fileId) => !attached.has(fileId))) {
+    const wanted = new Set(fileIds);
+    const requested = projectFileRefs(project).filter((ref) => wanted.has(ref.file_id));
+    if (requested.length !== wanted.size) {
       throw new Error('Project file unavailable');
     }
-    const changing = requested.filter((fileId) => getProjectFileMode(project, fileId) !== mode);
+    const following = new Set(project.default_file_ids ?? []);
+    const changing = requested.filter(
+      ({ file_id }) => following.has(file_id) || getProjectFileMode(project, file_id) !== mode,
+    );
     if (changing.length === 0) {
       return project;
     }
 
     const File = mongoose.models.File as Model<IMongoFile>;
-    const ownerFilter = {
+    const files = await File.find({
+      ...matchProjectFiles(changing),
       trashedAt: null,
-      user,
       tenantId: project.tenantId ?? null,
       context: FileContext.message_attachment,
-    };
-    const files = await File.find({ ...ownerFilter, file_id: { $in: changing } })
-      .select('file_id type text embedded metadata.searchDestination')
-      .lean<(ModeCandidate & { file_id: string })[]>();
+    })
+      .select('_id type text embedded metadata.searchDestination')
+      .lean<(ModeCandidate & { _id: Types.ObjectId })[]>();
     if (files.length !== changing.length) {
       throw new Error('Project file unavailable');
     }
@@ -1004,7 +1195,7 @@ export function createChatProjectMethods(
       /* 索引への登録は、次にファイル検索を使うターンで既存の遅延登録が行う。 */
       if (unindexed.length > 0) {
         await File.updateMany(
-          { ...ownerFilter, file_id: { $in: unindexed.map((file) => file.file_id) } },
+          { _id: { $in: unindexed.map((file) => file._id) } },
           { $set: { 'metadata.searchDestination': true } },
           { timestamps: false },
         );
@@ -1012,10 +1203,11 @@ export function createChatProjectMethods(
     }
 
     const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
+    const changingIds = changing.map((ref) => ref.file_id);
     const updated = await ChatProject.findOneAndUpdate(
-      { _id: project._id, user, file_ids: { $all: changing } },
+      { _id: project._id, user, file_ids: { $all: changingIds } },
       {
-        ...modeChange(mode, changing),
+        ...modeChange(mode, changingIds),
         $inc: { contextRevision: 1 },
       },
       { returnDocument: 'after' },
@@ -1231,6 +1423,7 @@ export function createChatProjectMethods(
     addChatProjectFile,
     removeChatProjectFile,
     setChatProjectFileModes,
+    setChatProjectDefaultFileMode,
     setChatProjectFileSummary,
     assignConversationToProject,
   };

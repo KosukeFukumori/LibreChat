@@ -7,10 +7,11 @@ import type {
   TChatProject,
   TConversation,
   TChatProjectFile,
-  TChatProjectFileMode,
+  TChatProjectFileChoice,
   TProjectFileSummaryResponse,
   TUpdateProjectFileModesRequest,
   TUpdateProjectFileSummaryRequest,
+  TUpdateProjectDefaultFileModeRequest,
   TCreateProjectFileSummaryRequest,
   TCreateChatProjectRequest,
   TDeleteChatProjectResponse,
@@ -268,8 +269,8 @@ export type ProjectFileMutationVariables = {
 };
 
 export type AddProjectFileMutationVariables = ProjectFileMutationVariables & {
-  /** 省略時はサーバーの既定（`search`）。 */
-  mode?: TChatProjectFileMode;
+  /** 省略時は `search`。 */
+  mode?: TChatProjectFileChoice;
 };
 
 const invalidateProjectFiles = (queryClient: QueryClient, projectId: string): void => {
@@ -310,6 +311,29 @@ export const useUpdateProjectFileModesMutation = (): UseMutationResult<
     (payload: TUpdateProjectFileModesRequest) => dataService.updateProjectFileModes(payload),
     {
       onSuccess: (_project, variables) => invalidateProjectFiles(queryClient, variables.projectId),
+    },
+  );
+};
+
+/** 既定の渡し方を変える。「既定」のファイルも切り替わるので、ファイル一覧も読み直す。 */
+export const useUpdateProjectDefaultFileModeMutation = (): UseMutationResult<
+  TChatProject,
+  unknown,
+  TUpdateProjectDefaultFileModeRequest,
+  unknown
+> => {
+  const queryClient = useQueryClient();
+  return useMutation(
+    (payload: TUpdateProjectDefaultFileModeRequest) =>
+      dataService.updateProjectDefaultFileMode(payload),
+    {
+      onSuccess: ({ default_file_mode }, { projectId }) => {
+        queryClient.setQueryData<TChatProject | undefined>(
+          [QueryKeys.project, projectId],
+          (project) => project && { ...project, default_file_mode },
+        );
+        invalidateProjectFiles(queryClient, projectId);
+      },
     },
   );
 };

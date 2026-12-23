@@ -75,6 +75,8 @@ interface ProjectFilesLookup {
   context_file_ids?: readonly string[];
   /** `files` のうち、エージェントが必要なときに読むもの。モードの判定にだけ使う。 */
   read_file_ids?: readonly string[];
+  /** `files` のうち、既定の渡し方に従うもの。画面に見せる一覧にだけ使う。 */
+  default_file_ids?: readonly string[];
   tenantId?: string;
   getProjectFiles: GetProjectFiles;
 }
@@ -287,6 +289,7 @@ export async function listChatProjectFileViews({
   TChatProjectFile[]
 > {
   const byId = await loadProjectFiles(params);
+  const following = new Set(params.default_file_ids);
   const summaryOf = new Map(summaries?.map((summary) => [summary.file_id, summary]));
   return params.files.map(({ file_id }) => {
     const file = byId.get(file_id);
@@ -310,6 +313,7 @@ export async function listChatProjectFileViews({
         : {}),
       availability: getChatProjectFileAvailability(file, mode),
       mode,
+      ...(following.has(file_id) && { followsDefault: true }),
       ...(file ? getProjectFileModeOptions(file) : { modes: [] }),
       ...(file && summary ? toSummaryView(summary) : {}),
     };

@@ -1,8 +1,10 @@
 import {
   isProjectImage,
   getProjectFileMode,
+  pickProjectFileMode,
   canProjectFileUseRead,
   getProjectFileAccept,
+  getProjectDefaultFileMode,
   resolveProjectFileDelivery,
 } from './projectFiles';
 import { convertStringsToRegex } from './file-config';
@@ -16,6 +18,19 @@ describe('project file modes', () => {
       'search',
     ]);
     expect(getProjectFileMode({}, 'a')).toBe('search');
+  });
+
+  it('takes "context" as the default until one is chosen', () => {
+    expect(getProjectDefaultFileMode({})).toBe('context');
+    expect(getProjectDefaultFileMode({ default_file_mode: 'read' })).toBe('read');
+  });
+
+  it('picks the preferred mode, or the first one the file can use', () => {
+    expect(pickProjectFileMode(['context', 'read', 'search'], 'read')).toBe('read');
+    expect(pickProjectFileMode(['context', 'read'], 'search')).toBe('context');
+    expect(pickProjectFileMode(['search'], 'context')).toBe('search');
+    expect(pickProjectFileMode(['context', 'search'], 'search', false)).toBe('context');
+    expect(pickProjectFileMode(['search'], 'search', false)).toBeUndefined();
   });
 
   it('needs file search for the "search" mode only', () => {
