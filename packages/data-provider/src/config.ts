@@ -8,6 +8,8 @@ import {
   MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH,
   MAX_CHAT_PROJECT_FILES,
   MAX_CHAT_PROJECT_FILES_CEILING,
+  MAX_PROJECT_FILE_SUMMARY_LENGTH,
+  MAX_PROJECT_FILE_SUMMARY_LENGTH_CEILING,
   MAX_SHARED_CHAT_PROJECTS,
   MAX_SHARED_CHAT_PROJECTS_CEILING,
   MAX_CHAT_PROJECTS_PER_USER_CEILING,
@@ -117,6 +119,8 @@ export {
   MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH,
   MAX_CHAT_PROJECT_FILES,
   MAX_CHAT_PROJECT_FILES_CEILING,
+  MAX_PROJECT_FILE_SUMMARY_LENGTH,
+  MAX_PROJECT_FILE_SUMMARY_LENGTH_CEILING,
   MAX_CHAT_PROJECT_DESCRIPTION_LENGTH_CEILING,
   MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH_CEILING,
 } from './limits';
@@ -5717,7 +5721,7 @@ export type TStartupConfig = {
   adminPanelURL?: string;
   customFooter?: string;
   modelSpecs?: TSpecsConfig;
-  projects?: TChatProjectsConfig;
+  projects?: TPublicChatProjectsConfig;
   modelDescriptions?: Record<string, Record<string, string>>;
   sharedLinksEnabled: boolean;
   sessionHandoff?: true;
@@ -6497,6 +6501,51 @@ export const openIdDiscoverySchema = z.object({
 });
 
 export type TOpenIdDiscoveryConfig = z.infer<typeof openIdDiscoverySchema>;
+
+/** 「必要なときに読む」資料を読むときの上限。PDF の処理は別プロセスで行い、時間とメモリも制限する。 */
+export const projectFileReadSchema = z
+  .object({
+    /** 1 回に読めるページ数。テキストは一定の文字数を 1 ページとして数える。 */
+    maxPages: z.number().int().positive().max(50).default(10),
+    /** 1 回に返す文字数。 */
+    maxChars: z.number().int().min(1_000).max(400_000).default(40_000),
+    /** 画像として渡すページや画像ファイルの、長辺のピクセル数。 */
+    imageSize: z.number().int().min(256).max(4_096).default(1_568),
+    timeoutMs: z.number().int().min(1_000).max(120_000).default(30_000),
+    maxMemoryMiB: z.number().int().min(256).max(4_096).default(1_024),
+  })
+  .strict();
+
+export type TProjectFileReadConfig = z.input<typeof projectFileReadSchema>;
+export type TProjectFileReadLimits = z.output<typeof projectFileReadSchema>;
+
+export const projectFileSummarySchema = z
+  .object({
+    /** `false` にすると、モデルの指定を残したまま自動の要約を止める。 */
+    enabled: z.boolean().default(true),
+    /** 使うエンドポイント。`endpoints.custom` の名前も指定できる。 */
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    /** 既定の指示の代わりに使う文。 */
+    prompt: z.string().min(1).optional(),
+    /** 要約のために読む、先頭からのページ数。 */
+    maxPages: z.number().int().positive().max(50).default(10),
+    /** 要約のために読む文字数。 */
+    maxChars: z.number().int().min(1_000).max(400_000).default(30_000),
+    /** 保存する要約の文字数。手で書いた要約にも使う。 */
+    maxLength: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_PROJECT_FILE_SUMMARY_LENGTH_CEILING)
+      .default(MAX_PROJECT_FILE_SUMMARY_LENGTH),
+    timeoutMs: z.number().int().min(1_000).max(600_000).default(90_000),
+  })
+  .strict();
+
+export type TProjectFileSummaryConfig = z.input<typeof projectFileSummarySchema>;
+export type TProjectFileSummaryLimits = z.output<typeof projectFileSummarySchema>;
+
 export const chatProjectsConfigSchema = z
   .object({
     /** Maximum number of reference files attached to one Chat Project. Defaults to 50. `0` turns
@@ -6544,6 +6593,10 @@ export const chatProjectsConfigSchema = z
         /** 「常に渡す」資料の合計が、この概算トークン数を超えるときに画面で確認を求める。
          *  既定は `DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS`。 */
         contextConfirmTokens: z.number().int().positive().optional(),
+        /** 「必要なときに読む」資料を、エージェントが 1 回の呼び出しで読める量。 */
+        read: projectFileReadSchema.optional(),
+        /** 「必要なときに読む」資料の要約を一度だけ作る小型モデル。未設定なら自動では作らない。 */
+        summary: projectFileSummarySchema.optional(),
       })
       .strict()
       .optional(),
@@ -6568,9 +6621,19 @@ export const chatProjectsConfigSchema = z
 
 export type TChatProjectsConfig = z.infer<typeof chatProjectsConfigSchema>;
 
+type ProjectFilesConfig = NonNullable<TChatProjectsConfig['files']>;
+
+/** 画面に渡す設定。モデル名・指示文・処理の上限はサーバーだけが使うので含めない。 */
+export type TPublicChatProjectsConfig = Partial<Omit<TChatProjectsConfig, 'files'>> & {
+  files?: Partial<Omit<ProjectFilesConfig, 'read' | 'summary'>> & {
+    /** 小型モデルによる要約が使えるときだけ付く。 */
+    summary?: Partial<Pick<TProjectFileSummaryLimits, 'maxLength'>>;
+  };
+};
+
 /** Whether Chat Projects take reference files on this deployment (`files.enabled`, `maxFiles`). */
 export function projectFilesEnabled(
-  config: Partial<Pick<TChatProjectsConfig, 'files' | 'maxFiles'>> | undefined,
+  config: { maxFiles?: number; files?: { enabled?: boolean } } | undefined,
 ): boolean {
   return config?.files?.enabled !== false && config?.maxFiles !== 0;
 }

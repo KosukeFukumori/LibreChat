@@ -4,17 +4,23 @@ import {
   FileSources,
   canProjectFileUseContext,
   canProjectFileUseSearch,
+  canProjectFileUseRead,
   estimateProjectFileTokens,
+  getProjectFileMode,
 } from 'librechat-data-provider';
+import type {
+  ProjectFileRecord,
+  ProjectFileRef,
+  ProjectFileSummary,
+} from '@librechat/data-schemas';
 import type { TFile, TChatProjectFile, TChatProjectFileMode } from 'librechat-data-provider';
-import type { ProjectFileRecord, ProjectFileRef } from '@librechat/data-schemas';
 export type { ProjectFileRecord } from '@librechat/data-schemas';
 
 export type CanonicalProjectResource = {
   file_id: string;
   identity: string;
   version: string;
-  /** 保存されているモード。`context` のファイルはファイル検索に渡さない。未設定は `search`。 */
+  /** 保存されているモード。`search` のファイルだけをファイル検索に渡す。未設定は `search`。 */
   mode?: TChatProjectFileMode;
 } & ({ availability: 'ready'; file: TFile } | { availability: 'unavailable' });
 
@@ -30,7 +36,7 @@ export type GetProjectFiles = (options: {
 }) => Promise<ReadonlyArray<ProjectFileRecord> | null>;
 
 /** Project resources are restricted to unscoped message attachments of whoever added them.
- *  検索用（`search`）のファイルは索引の登録が必要で、「常に渡す」（`context`）のファイルは索引を問わない。 */
+ *  検索用（`search`）のファイルだけが索引の登録を必要とし、ほかのモードのファイルは索引を問わない。 */
 export function getChatProjectFileAvailability(
   file:
     | {
@@ -67,13 +73,10 @@ interface ProjectFilesLookup {
   files: readonly ProjectFileRef[];
   /** `files` のうち、全文・画像のまま毎回渡すもの。モードの判定にだけ使う。未設定は空と同じ。 */
   context_file_ids?: readonly string[];
+  /** `files` のうち、エージェントが必要なときに読むもの。モードの判定にだけ使う。 */
+  read_file_ids?: readonly string[];
   tenantId?: string;
   getProjectFiles: GetProjectFiles;
-}
-
-/** `context_file_ids` の有無で決まるモード。未設定は `search` と同じ。 */
-function modeOf(lookup: ProjectFilesLookup, fileId: string): TChatProjectFileMode {
-  return lookup.context_file_ids?.includes(fileId) === true ? 'context' : 'search';
 }
 
 async function loadProjectFiles({
@@ -159,7 +162,7 @@ export async function resolveChatProjectResources(
 ): Promise<CanonicalProjectResource[]> {
   const byId = await loadProjectFiles(params);
   return params.files.map(({ file_id }) => {
-    const mode = modeOf(params, file_id);
+    const mode = getProjectFileMode(params, file_id);
     const file = byId.get(file_id);
     return file == null
       ? { file_id, identity: 'missing', availability: 'unavailable', version: 'missing', mode }
@@ -177,7 +180,7 @@ export async function resolveChatProjectPolicyFiles(
     .filter(
       (file): file is ProjectFileRecord =>
         file != null &&
-        getChatProjectFileAvailability(file, modeOf(params, file.file_id)) === 'ready',
+        getChatProjectFileAvailability(file, getProjectFileMode(params, file.file_id)) === 'ready',
     );
 }
 
@@ -256,7 +259,7 @@ export function toRuntimeFile(file: RuntimeFileSource): TFile {
 /**
  * Resolve resources for Agent runtime file search. Only currently eligible canonical files in
  * `search` mode are returned, deduplicated and with extracted text omitted; `context` files reach
- * the model whole through the project context message instead. Callers must still intersect
+ * the model whole through the project context message, and `read` files through a tool. Callers must still intersect
  * these files with the selected Agent's already-enabled file-search capability.
  */
 export async function resolveChatProjectFiles(
@@ -265,7 +268,7 @@ export async function resolveChatProjectFiles(
   const resources = params.resources ?? (await resolveChatProjectResources(params));
   const files: TFile[] = [];
   for (const resource of resources) {
-    if (resource.availability === 'ready' && resource.mode !== 'context') {
+    if (resource.availability === 'ready' && (resource.mode ?? 'search') === 'search') {
       files.push(resource.file);
     }
   }
@@ -277,10 +280,14 @@ export async function resolveChatProjectFiles(
  * placeholder for every stored ID so deleted, expired, or otherwise ineligible references are
  * visible without disclosing another owner's metadata.
  */
-export async function listChatProjectFileViews(
-  params: ProjectFilesLookup,
-): Promise<TChatProjectFile[]> {
+export async function listChatProjectFileViews({
+  summaries,
+  ...params
+}: ProjectFilesLookup & { summaries?: readonly ProjectFileSummary[] }): Promise<
+  TChatProjectFile[]
+> {
   const byId = await loadProjectFiles(params);
+  const summaryOf = new Map(summaries?.map((summary) => [summary.file_id, summary]));
   return params.files.map(({ file_id }) => {
     const file = byId.get(file_id);
     let createdAt: string | undefined;
@@ -289,7 +296,8 @@ export async function listChatProjectFileViews(
     } else if (typeof file?.createdAt === 'string') {
       createdAt = file.createdAt;
     }
-    const mode = modeOf(params, file_id);
+    const mode = getProjectFileMode(params, file_id);
+    const summary = summaryOf.get(file_id);
     return {
       file_id,
       ...(file
@@ -303,8 +311,25 @@ export async function listChatProjectFileViews(
       availability: getChatProjectFileAvailability(file, mode),
       mode,
       ...(file ? getProjectFileModeOptions(file) : { modes: [] }),
+      ...(file && summary ? toSummaryView(summary) : {}),
     };
   });
+}
+
+/** 作成中のまま動きがなければ、サーバーの再起動などで途切れたとみなす時間。 */
+const SUMMARY_STALE_MS = 15 * 60 * 1000;
+
+/** 画面に渡す要約の形。途切れた作成は失敗として見せ、作り直せるようにする。 */
+export function toSummaryView({
+  text,
+  status,
+  at,
+}: Pick<ProjectFileSummary, 'text' | 'status' | 'at'>): Pick<
+  TChatProjectFile,
+  'summary' | 'summaryStatus'
+> {
+  const stale = status === 'pending' && Date.now() - new Date(at).getTime() > SUMMARY_STALE_MS;
+  return { summary: text, summaryStatus: stale ? 'failed' : status };
 }
 
 /**
@@ -325,6 +350,9 @@ export function getProjectFileModeOptions(
   const context = canProjectFileUseContext(shape);
   if (context) {
     modes.push('context');
+  }
+  if (canProjectFileUseRead(shape)) {
+    modes.push('read');
   }
   if (
     file.embedded === true ||

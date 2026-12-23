@@ -350,7 +350,7 @@ describe('ChatProject resource hydration', () => {
       getProjectFiles,
     });
     /* 抽出済みの文字（'must never be loaded'）の文字数で見積もる。 */
-    const textModes = { mode: 'search', modes: ['context', 'search'], contextTokens: 20 };
+    const textModes = { mode: 'search', modes: ['context', 'read', 'search'], contextTokens: 20 };
     const missing = { availability: 'unavailable', mode: 'search', modes: [] };
     expect(views).toEqual([
       {
@@ -401,10 +401,44 @@ describe('ChatProject resource hydration', () => {
           ['raw', 'unavailable', 'search'],
         ],
       );
-      expect(views[0].modes).toEqual(['context', 'search']);
+      expect(views[0].modes).toEqual(['context', 'read', 'search']);
 
       const files = await resolveChatProjectFiles(params);
       expect(files.map((runtime) => runtime.file_id)).toEqual(['idx']);
+    });
+
+    it('treats an unindexed "read" file as ready and keeps it out of file search', async () => {
+      await File.create([file('read', owner, { embedded: false }), file('idx', owner)]);
+      const params = {
+        files: refs(owner, 'read', 'idx'),
+        read_file_ids: ['read'],
+        getProjectFiles,
+      };
+
+      const [view] = await listChatProjectFileViews(params);
+      const files = await resolveChatProjectFiles(params);
+
+      expect(view).toMatchObject({ file_id: 'read', availability: 'ready', mode: 'read' });
+      expect(files.map((runtime) => runtime.file_id)).toEqual(['idx']);
+    });
+
+    it('shows a summary, and one that was cut off as failed', async () => {
+      await File.create(['a', 'b', 'c'].map((id) => file(id, owner)));
+      const views = await listChatProjectFileViews({
+        files: refs(owner, 'a', 'b', 'c'),
+        summaries: [
+          { file_id: 'a', text: 'About a', status: 'ready', at: new Date(0) },
+          { file_id: 'b', text: 'Old', status: 'pending', at: new Date(0) },
+          { file_id: 'gone', text: 'Gone', status: 'ready', at: new Date(0) },
+        ],
+        getProjectFiles,
+      });
+
+      expect(views.map(({ summary, summaryStatus }) => [summary, summaryStatus])).toEqual([
+        ['About a', 'ready'],
+        ['Old', 'failed'],
+        [undefined, undefined],
+      ]);
     });
 
     it('treats a project without context_file_ids as all "search"', async () => {

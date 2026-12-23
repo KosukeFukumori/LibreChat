@@ -2,6 +2,7 @@ import { Schema } from 'mongoose';
 import {
   MAX_CHAT_PROJECT_DESCRIPTION_LENGTH_CEILING,
   MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH_CEILING,
+  MAX_PROJECT_FILE_SUMMARY_LENGTH_CEILING,
 } from 'librechat-data-provider';
 import type { IChatProjectDocument } from '~/types';
 
@@ -53,6 +54,27 @@ const chatProjectSchema: Schema<IChatProjectDocument> = new Schema<IChatProjectD
     /** `file_ids` のうち、全文・画像のまま毎回渡すもの。ここにないファイルは検索用。 */
     context_file_ids: {
       type: [String],
+      default: undefined,
+    },
+    /** `file_ids` のうち、名前と要約だけを毎回渡し、中身はエージェントが必要なときに読むもの。 */
+    read_file_ids: {
+      type: [String],
+      default: undefined,
+    },
+    file_summaries: {
+      type: [
+        {
+          _id: false,
+          file_id: { type: String, required: true },
+          text: {
+            type: String,
+            default: '',
+            maxlength: MAX_PROJECT_FILE_SUMMARY_LENGTH_CEILING,
+          },
+          status: { type: String, enum: ['pending', 'ready', 'failed'], required: true },
+          at: { type: Date, required: true },
+        },
+      ],
       default: undefined,
     },
     user: {

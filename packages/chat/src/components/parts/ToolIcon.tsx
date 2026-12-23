@@ -104,7 +104,7 @@ export function getToolIconType(name: string): ToolIconType {
   if (name === 'skill') {
     return 'skill';
   }
-  if (name === 'read_file') {
+  if (name === 'read_file' || name === 'read_project_file') {
     return 'read_file';
   }
   if (name === 'create_file' || name === 'edit_file') {

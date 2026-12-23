@@ -23,6 +23,8 @@ const mockCreateProjectHandlers = jest.fn(() => ({
   listAvailableProjectFiles: mockHandler,
   addProjectFile: mockHandler,
   updateProjectFileModes: mockHandler,
+  updateProjectFileSummary: mockHandler,
+  createProjectFileSummary: mockHandler,
   removeProjectFile: mockHandler,
 }));
 const mockRequireJwtAuth = jest.fn((req, _res, next) => {
@@ -69,6 +71,7 @@ jest.mock('@librechat/api', () => ({
     previewFile: mockHandler,
   }),
   createProjectHandlers: mockCreateProjectHandlers,
+  createProjectSummarizer: jest.fn(),
   requireFileViewer: jest.requireActual('@librechat/api').requireFileViewer,
   requireProjectsPermission: jest.requireActual('@librechat/api').requireProjectsPermission,
 }));
@@ -179,6 +182,24 @@ const routeCases = [
     name: 'open project files',
     method: 'get',
     path: '/api/projects/project-id/files/file-id',
+    resolvesConfig: true,
+  },
+  {
+    name: 'change how project files are used',
+    method: 'patch',
+    path: '/api/projects/project-id/files',
+    resolvesConfig: true,
+  },
+  {
+    name: 'write the summary of a project file',
+    method: 'put',
+    path: '/api/projects/project-id/files/file-id/summary',
+    resolvesConfig: true,
+  },
+  {
+    name: 'make the summary of a project file again',
+    method: 'post',
+    path: '/api/projects/project-id/files/file-id/summary',
     resolvesConfig: true,
   },
   {

@@ -27,10 +27,13 @@ export const MAX_CHAT_PROJECT_NAME_LENGTH = 100;
 export const MAX_CHAT_PROJECT_DESCRIPTION_LENGTH = 1000;
 export const MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH = 16000;
 export const MAX_CHAT_PROJECT_FILES = 50;
+/** 「必要なときに読む」資料 1 件の要約の文字数。要約は毎回の送信に入るので短くする。 */
+export const MAX_PROJECT_FILE_SUMMARY_LENGTH = 300;
 /** Hard ceilings an operator cannot raise the configurable limits above. */
 export const MAX_CHAT_PROJECT_DESCRIPTION_LENGTH_CEILING = 10000;
 export const MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH_CEILING = 200000;
 export const MAX_CHAT_PROJECT_FILES_CEILING = 500;
+export const MAX_PROJECT_FILE_SUMMARY_LENGTH_CEILING = 2000;
 export const MAX_CHAT_PROJECTS_PER_USER_CEILING = 10000;
 export const MAX_SHARED_CHAT_PROJECTS = 100;
 export const MAX_SHARED_CHAT_PROJECTS_CEILING = 1000;

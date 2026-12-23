@@ -108,6 +108,7 @@ import { SET_MEMORY_TOOL_NAME, DELETE_MEMORY_TOOL_NAME } from './memory';
 import { ASK_USER_QUESTION_TOOL_NAME } from './hitl/askUserQuestionTool';
 import { ARTIFACT_TOOL_NAMES } from '~/exhibit/tools/names';
 import { normalizeActionToolName } from '~/actions/tools';
+import { READ_PROJECT_FILE } from '~/projects/read/name';
 import { truncateMiddle } from '~/utils';
 
 /** Argument the model sets on a tool call to dispatch it in the background. */
@@ -161,6 +162,8 @@ const EXCLUDED_BACKGROUND_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   DELETE_MEMORY_TOOL_NAME,
   ASK_USER_QUESTION_TOOL_NAME,
   CHECK_BACKGROUND_TASK_NAME,
+  /** Its page images reach the model only through the foreground result. */
+  READ_PROJECT_FILE,
   /** The model has to see what became of a version before it can go on. */
   ...ARTIFACT_TOOL_NAMES,
   /**

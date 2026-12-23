@@ -73,6 +73,9 @@ export const useProjectName = (projectId?: string | null): string | undefined =>
   });
   return project?.name ?? listedName;
 };
+/** 要約ができるのを待つあいだ、ファイル一覧を読み直す間隔。 */
+const SUMMARY_POLL_MS = 4000;
+
 export const useProjectFilesQuery = (
   projectId?: string | null,
   config?: UseQueryOptions<TChatProjectFile[]>,
@@ -83,6 +86,8 @@ export const useProjectFilesQuery = (
     () => dataService.getProjectFiles(projectId ?? ''),
     {
       refetchOnWindowFocus: false,
+      refetchInterval: (files) =>
+        files?.some((file) => file.summaryStatus === 'pending') ? SUMMARY_POLL_MS : false,
       ...config,
       enabled: canUse && Boolean(projectId) && (config?.enabled ?? true),
     },

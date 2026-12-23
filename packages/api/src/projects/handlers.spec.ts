@@ -50,6 +50,8 @@ function setup(overrides: Partial<Parameters<typeof createProjectHandlers>[0]> =
     addChatProjectFile: jest.fn(),
     removeChatProjectFile: jest.fn(),
     setChatProjectFileModes: jest.fn(),
+    setChatProjectFileSummary: jest.fn().mockResolvedValue(true),
+    summarizer: { start: jest.fn().mockResolvedValue([]) },
     releaseLostChats: jest.fn().mockResolvedValue(0),
     listSharedChatProjects: jest.fn().mockResolvedValue({ projects: [], hasMore: false }),
     countChatProjectShares: jest.fn().mockResolvedValue(0),
@@ -417,6 +419,129 @@ describe('ChatProject handlers', () => {
         ['a', 'b'],
         'context',
       );
+    });
+
+    describe('"read"', () => {
+      const project = {
+        _id: projectId,
+        user: 'owner',
+        file_ids: ['a', 'b'],
+        read_file_ids: ['a', 'b'],
+        file_summaries: [],
+      };
+      const config = { projects: { files: { summary: { provider: 'Small', model: 'small' } } } };
+      const refs = (...ids: string[]) => ids.map((file_id) => ({ file_id, user: 'owner' }));
+
+      it('starts the summaries of what was added or switched, even while RAG is off', async () => {
+        const { handlers, deps } = setup({
+          isRagEnabled: () => false,
+          addChatProjectFile: jest.fn().mockResolvedValue(project),
+          setChatProjectFileModes: jest.fn().mockResolvedValue(project),
+        });
+        const added = response();
+        const switched = response();
+
+        await handlers.addProjectFile(
+          request({ params: { projectId }, body: { file_id: 'a', mode: 'read' } }),
+          added.res,
+        );
+        await handlers.updateProjectFileModes(
+          request({ params: { projectId }, body: { file_ids: ['a', 'b'], mode: 'read' } }),
+          switched.res,
+        );
+
+        expect([added.result.statusCode, switched.result.statusCode]).toEqual([200, 200]);
+        expect(switched.result.body).not.toHaveProperty('file_summaries');
+        const start = deps.summarizer.start as jest.Mock;
+        expect(start.mock.calls.map(([, { files, redo }]) => [files, redo])).toEqual([
+          [refs('a'), undefined],
+          [refs('a', 'b'), undefined],
+        ]);
+      });
+
+      it('starts none in the other modes', async () => {
+        const { handlers, deps } = setup({
+          addChatProjectFile: jest.fn().mockResolvedValue(project),
+          setChatProjectFileModes: jest.fn().mockResolvedValue(project),
+        });
+        await handlers.addProjectFile(
+          request({ params: { projectId }, body: { file_id: 'a', mode: 'context' } }),
+          response().res,
+        );
+        await handlers.updateProjectFileModes(
+          request({ params: { projectId }, body: { file_ids: ['a'], mode: 'search' } }),
+          response().res,
+        );
+        expect(deps.summarizer.start).not.toHaveBeenCalled();
+      });
+
+      it('keeps the file when the summary cannot be started', async () => {
+        const { handlers } = setup({
+          addChatProjectFile: jest.fn().mockResolvedValue(project),
+          summarizer: { start: jest.fn().mockRejectedValue(new Error('down')) },
+        });
+        const { res, result } = response();
+        await handlers.addProjectFile(
+          request({ params: { projectId }, body: { file_id: 'a', mode: 'read' } }),
+          res,
+        );
+        expect(result.statusCode).toBe(200);
+      });
+
+      it('makes a summary again on request', async () => {
+        const { handlers, deps } = setup({ getChatProjectGrant: owned(project) });
+        const { res, result } = response();
+        await handlers.createProjectFileSummary(
+          request({ params: { projectId, fileId: 'a' }, config }),
+          res,
+        );
+        expect(result).toEqual({
+          statusCode: 202,
+          body: { file_id: 'a', summaryStatus: 'pending' },
+        });
+        expect(deps.summarizer.start).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ files: refs('a'), redo: true }),
+        );
+      });
+
+      it.each([
+        ['no model is defined', {}, 'a', 409, 'CHAT_PROJECT_SUMMARY_OFF'],
+        ['the file is in another mode', { config }, 'c', 400, 'CHAT_PROJECT_FILE_MODE'],
+        ['the file is not on the project', { config }, 'x', 404, undefined],
+      ])('does not make one when %s', async (_label, extra, fileId, status, code) => {
+        const { handlers, deps } = setup({
+          getChatProjectGrant: owned({ ...project, file_ids: ['a', 'b', 'c'] }),
+        });
+        const { res, result } = response();
+        await handlers.createProjectFileSummary(
+          request({ params: { projectId, fileId }, ...extra }),
+          res,
+        );
+        expect(result.statusCode).toBe(status);
+        expect((result.body as { code?: string }).code).toBe(code);
+        expect(deps.summarizer.start).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['too long', 'x'.repeat(301), undefined],
+        ['longer than the configured length', 'x'.repeat(51), 50],
+        ['not a string', 1, undefined],
+      ])('refuses a written summary that is %s', async (_label, summary, maxLength) => {
+        const { handlers, deps } = setup({ getChatProjectGrant: owned(project) });
+        const { res, result } = response();
+        const files = { summary: { ...config.projects.files.summary, maxLength } };
+        await handlers.updateProjectFileSummary(
+          request({
+            params: { projectId, fileId: 'a' },
+            body: { summary },
+            ...(typeof maxLength === 'number' && { config: { projects: { files } } }),
+          }),
+          res,
+        );
+        expect(result.statusCode).toBe(400);
+        expect(deps.setChatProjectFileSummary).not.toHaveBeenCalled();
+      });
     });
 
     it.each([

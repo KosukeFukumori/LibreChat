@@ -241,10 +241,10 @@ test.describe('project dialogs', () => {
     );
   });
 
-  test('project file upload restricts accepted types and refuses images client-side @scenario:project-upload-refuses-unsupported-image', async ({
+  test('project file upload takes documents and images and refuses other types client-side @scenario:project-upload-refuses-unsupported-type', async ({
     page,
   }) => {
-    const project = await createProject(page, 'E2E Project Image Refusal');
+    const project = await createProject(page, 'E2E Project Type Refusal');
     await enableRag(page);
     let uploadRequests = 0;
     await page.route(
@@ -268,25 +268,23 @@ test.describe('project dialogs', () => {
     const tokens = accept.split(',');
     expect(tokens).toContain('.pdf');
     expect(tokens).toContain('text/*');
-    expect(tokens).not.toContain('image/*');
-    expect(tokens).not.toContain('image/png');
+    expect(tokens).toContain('image/png');
+    expect(tokens).not.toContain('video/mp4');
 
     await input.setInputFiles({
-      name: 'diagram.png',
-      mimeType: 'image/png',
-      buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      name: 'clip.mp4',
+      mimeType: 'video/mp4',
+      buffer: Buffer.from('not a real video'),
     });
 
     await expect(
-      filesSection.getByText(
-        'Project files use File Search, which only supports text and document files.',
-      ),
+      filesSection.getByText('Project files can be PDFs, images, text files and documents.'),
     ).toBeVisible();
     await expect(filesSection.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
     expect(uploadRequests).toBe(0);
 
-    await filesSection.getByRole('button', { name: 'Dismiss diagram.png upload' }).click();
-    await expect(filesSection.getByText('diagram.png')).toHaveCount(0);
+    await filesSection.getByRole('button', { name: 'Dismiss clip.mp4 upload' }).click();
+    await expect(filesSection.getByText('clip.mp4')).toHaveCount(0);
   });
 
   test('a failed later page keeps loaded files and retries @scenario:project-picker-page-failure-keeps-files', async ({

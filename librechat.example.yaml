@@ -100,6 +100,28 @@ projects:
   #   supportedMimeTypes:      # regex patterns, as in fileConfig
   #     - "^application/pdf$"
   #     - "^text/.*$"
+  #   # Files set to "Read when needed": chats get only their names and summaries, and the agent
+  #   # opens the pages it needs with the `read_project_file` tool. Pages without text (scans)
+  #   # and image files are shown to the model as images. These are limits for one call.
+  #   read:
+  #     maxPages: 10           # pages read at once (maximum 50)
+  #     maxChars: 40000        # characters returned at once
+  #     imageSize: 1568        # longest side in pixels of a page or image sent as an image
+  #     timeoutMs: 30000       # time for reading or drawing the pages of a PDF
+  #     maxMemoryMiB: 1024     # memory of the separate process that reads a PDF
+  #   # The small model that summarizes each of those files once, in the background, when it is
+  #   # added or switched to "Read when needed". Without this block no summaries are made: the
+  #   # agent sees file names only, unless somebody writes a summary by hand. Each summary is
+  #   # charged to the person who added the file. Scans and images need a model that takes images.
+  #   summary:
+  #     provider: "anthropic"  # an endpoint, or the name of one under endpoints.custom
+  #     model: "your-small-model"
+  #     # enabled: false       # stops the summaries and keeps the settings
+  #     # prompt: "..."        # replaces the built-in instructions
+  #     maxPages: 10           # pages read from the start of the file (maximum 50)
+  #     maxChars: 30000        # characters read from the start of the file
+  #     maxLength: 300         # characters of a summary, also of one written by hand
+  #     timeoutMs: 90000       # time for one summary
 
 # Tool-call previews: a long conversation's tool outputs, arguments and subagent transcripts
 # can run to megabytes, though their cards render collapsed. The web client asks for bounded

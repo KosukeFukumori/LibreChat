@@ -27,6 +27,7 @@ let File: mongoose.Model<IMongoFile>;
 let ChatProject: mongoose.Model<IChatProject>;
 let db: AllMethods;
 let handlers: ReturnType<typeof createProjectHandlers>;
+const summarizer = { start: jest.fn().mockResolvedValue([]) };
 const stored = jest.fn((_req: unknown, filepath: string) =>
   Promise.resolve(Readable.from([`bytes of ${filepath}`])),
 );
@@ -40,6 +41,7 @@ beforeAll(async () => {
   await mongoose.connect(server.getUri());
   handlers = createProjectHandlers({
     ...db,
+    summarizer,
     serveFile: createFileResponder({
       cleanFileName: (name) => name,
       getContentDisposition: (name, disposition) => `${disposition}; filename="${name}"`,
@@ -178,6 +180,21 @@ describe('opening a project file', () => {
         `bytes of /uploads/${editor}/of-editor`,
       );
     }
+  });
+
+  it('serves files that file search does not index, in the modes that do without it', async () => {
+    await upload(owner, 'always', { embedded: false });
+    await upload(owner, 'demand', { embedded: false });
+    await upload(owner, 'search', { embedded: false });
+    const projectId = await sharedProject({
+      file_ids: ['always', 'demand', 'search'],
+      context_file_ids: ['always'],
+      read_file_ids: ['demand'],
+    });
+
+    expect((await open(viewer, projectId, 'always')).statusCode).toBe(200);
+    expect((await open(viewer, projectId, 'demand')).statusCode).toBe(200);
+    expect((await open(viewer, projectId, 'search')).statusCode).toBe(404);
   });
 
   it('refuses a file that is not on the project, whoever owns it', async () => {
@@ -451,5 +468,39 @@ describe('changing the files of a shared project', () => {
     const refused = await call('listAvailableProjectFiles', viewer, { params });
     expect(refused.statusCode).toBe(403);
     expect((await call('listProjectFiles', stranger, { params })).statusCode).toBe(404);
+  });
+});
+
+describe('the summary of a project file', () => {
+  const write = (user: string, projectId: string, fileId: string, summary: unknown) =>
+    call('updateProjectFileSummary', user, { params: { projectId, fileId }, body: { summary } });
+
+  it('is kept by an editor, shown to members, and sent with no other answer', async () => {
+    await upload(owner, 'plan');
+    const projectId = await sharedProject({ file_ids: ['plan'], read_file_ids: ['plan'] });
+
+    const written = await write(editor, projectId, 'plan', ' The plan. ');
+
+    expect(written.statusCode).toBe(200);
+    expect(written.body).toEqual({
+      file_id: 'plan',
+      summary: 'The plan.',
+      summaryStatus: 'ready',
+    });
+    const listed = await call('listProjectFiles', viewer, { params: { projectId } });
+    expect(listed.body).toMatchObject([{ summary: 'The plan.', summaryStatus: 'ready' }]);
+    const project = await call('getProject', viewer, { params: { projectId } });
+    expect(project.body).toHaveProperty('read_file_ids');
+    expect(project.body).not.toHaveProperty('file_summaries');
+  });
+
+  it('is refused for a member who may not edit, a stranger, and a file that is not there', async () => {
+    await upload(owner, 'plan');
+    const projectId = await sharedProject({ file_ids: ['plan'], read_file_ids: ['plan'] });
+
+    expect((await write(viewer, projectId, 'plan', 'x')).statusCode).toBe(403);
+    expect((await write(stranger, projectId, 'plan', 'x')).statusCode).toBe(404);
+    expect((await write(owner, projectId, 'other', 'x')).statusCode).toBe(404);
+    expect((await ChatProject.findById(projectId).lean())?.file_summaries ?? []).toEqual([]);
   });
 });

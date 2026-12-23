@@ -199,6 +199,11 @@ export function contributeContext(
   agent.additional_instructions = assembleAdditionalInstructions(agent);
 }
 
+/** Adds to an agent's tail part after what it already holds, separated by a blank line. */
+export function extendContext(agent: ContextAgent, key: string, text: string): void {
+  contributeContext(agent, key, joinBlocks([agent.contextParts?.[key] ?? '', text]));
+}
+
 /**
  * Replaces the parts the turn context owns with the segment's anchored block.
  * The runtime context leaves the system prompt too: the block or the messages carry it.

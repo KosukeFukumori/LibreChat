@@ -13,6 +13,9 @@ import type * as ReactModule from 'react';
 import type { ReactNode } from 'react';
 import { installSentinelObserver, reachListEnd } from 'test/sentinel';
 import ProjectResources from './ProjectResources';
+import { measureImage } from './image';
+
+jest.mock('./image', () => ({ measureImage: jest.fn() }));
 
 const mockUploadMutateAsync = jest.fn();
 let mockStartupConfig: unknown = undefined;
@@ -20,6 +23,8 @@ const mockCanUseFileSearch = jest.fn(() => true);
 const mockAddMutateAsync = jest.fn();
 const mockRemoveMutateAsync = jest.fn();
 const mockUpdateModesMutateAsync = jest.fn();
+const mockUpdateSummary = jest.fn();
+const mockCreateSummary = jest.fn();
 const mockRefetch = jest.fn();
 const mockShowToast = jest.fn();
 
@@ -79,6 +84,9 @@ jest.mock('@librechat/client', () => {
       React.createElement('h2', null, children),
     OGDialogDescription: ({ children }: { children: ReactNode }) =>
       React.createElement('p', null, children),
+    OGDialogFooter: ({ children }: { children: ReactNode }) =>
+      React.createElement('div', null, children),
+    OGDialogClose: ({ children }: { children: ReactNode }) => children,
     OGDialogTemplate: ({
       title,
       main,
@@ -110,6 +118,8 @@ jest.mock('~/data-provider', () => ({
     mutateAsync: mockUpdateModesMutateAsync,
     isLoading: false,
   }),
+  useUpdateProjectFileSummaryMutation: () => ({ mutate: mockUpdateSummary, isLoading: false }),
+  useCreateProjectFileSummaryMutation: () => ({ mutate: mockCreateSummary, isLoading: false }),
   useGetStartupConfig: () => ({ data: mockStartupConfig }),
 }));
 
@@ -131,7 +141,7 @@ jest.mock('~/hooks', () => ({
       com_ui_project_files_help: 'Files are searched',
       com_ui_project_files_retrieval_only: 'Retrieval only',
       com_ui_project_file_type_unsupported:
-        'Project files use File Search, which only supports text and document files.',
+        'Project files can be PDFs, images, text files and documents.',
       com_ui_project_upload_file: 'Upload file',
       com_ui_project_choose_file: 'Choose an existing file',
       com_ui_search_files: 'Search files',
@@ -151,7 +161,18 @@ jest.mock('~/hooks', () => ({
       com_ui_load_more: 'Load more',
       com_ui_no_search_results: 'No results match your search',
       com_ui_project_file_mode_context: 'Always include',
+      com_ui_project_file_mode_read: 'Read when needed',
       com_ui_project_file_mode_search: 'Search',
+      com_ui_project_file_add_as: 'Default for new files',
+      com_ui_project_file_mode_for: `How ${options?.name ?? ''} reaches chats`,
+      com_ui_project_summary: 'Summary',
+      com_ui_project_summary_edit_for: `Edit the summary of ${options?.name ?? ''}`,
+      com_ui_project_summary_create: 'Write it again',
+      com_ui_project_summary_pending: 'Summarizing',
+      com_ui_project_summary_failed: 'Could not summarize',
+      com_ui_project_summary_none: 'No summary',
+      com_ui_project_files_use_read: 'Read them when needed',
+      com_ui_save: 'Save',
       com_ui_project_file_mode_unused: 'Not used now',
       com_ui_project_files_unused: '{{count}} search files are not used',
       com_ui_project_files_use_context: 'Always include them',
@@ -266,29 +287,25 @@ describe('ProjectResources', () => {
     expect(screen.queryByText('unsafe internal upload detail')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Dismiss failed.txt upload' })).toBeInTheDocument();
   });
-  it('restricts accepted types to file search and refuses images client-side without Retry', async () => {
+  it('accepts documents and images, and refuses other types without Retry', async () => {
     renderResources();
     const input = screen.getByTestId('project-upload-input');
     const acceptTokens = (input.getAttribute('accept') ?? '').split(',');
     expect(acceptTokens).toContain('.pdf');
     expect(acceptTokens).toContain('text/*');
-    expect(acceptTokens).not.toContain('image/*');
-    expect(acceptTokens).not.toContain('image/png');
+    expect(acceptTokens).toContain('image/png');
+    expect(acceptTokens).not.toContain('video/mp4');
 
     fireEvent.change(input, {
-      target: { files: [new File(['png'], 'screenshot.png', { type: 'image/png' })] },
+      target: { files: [new File(['mp4'], 'clip.mp4', { type: 'video/mp4' })] },
     });
 
     expect(
-      await screen.findByText(
-        'Project files use File Search, which only supports text and document files.',
-      ),
+      await screen.findByText('Project files can be PDFs, images, text files and documents.'),
     ).toBeInTheDocument();
     expect(mockUploadMutateAsync).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
-    expect(
-      screen.getByRole('button', { name: 'Dismiss screenshot.png upload' }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Dismiss clip.mp4 upload' })).toBeInTheDocument();
 
     cleanup();
     mockStartupConfig = {
@@ -298,7 +315,7 @@ describe('ProjectResources', () => {
       renderResources();
       expect(screen.getByTestId('project-upload-input')).toHaveAttribute(
         'accept',
-        '.pdf,application/pdf',
+        '.pdf,application/pdf,image/png',
       );
     } finally {
       mockStartupConfig = undefined;
@@ -812,13 +829,161 @@ describe('ProjectResources', () => {
       data: [searchFile('a'), searchFile('b')],
     };
     renderResources();
-    expect(screen.getAllByText('Not used now')).toHaveLength(2);
+    const modes = screen.getAllByRole('combobox', { name: /reaches chats/ });
+    expect(modes.map((mode) => mode.textContent)).toEqual(['Not used now', 'Not used now']);
     expect(screen.getByText('2 search files are not used')).toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole('button', { name: 'Always include them' }));
     expect(mockUpdateModesMutateAsync).toHaveBeenCalledWith({
       projectId: 'project-1',
       file_ids: ['a', 'b'],
       mode: 'context',
+    });
+  });
+
+  it('uploads an image through the image route, not to be searched', async () => {
+    (measureImage as jest.Mock).mockResolvedValue({ width: 40, height: 30 });
+    mockUploadMutateAsync.mockResolvedValue({
+      ...uploadedFile,
+      type: 'image/png',
+      embedded: false,
+    });
+    renderResources();
+    fireEvent.change(screen.getByTestId('project-upload-input'), {
+      target: { files: [new File(['png'], 'plan.png', { type: 'image/png' })] },
+    });
+
+    await waitFor(() => expect(mockAddMutateAsync).toHaveBeenCalled());
+    const formData = mockUploadMutateAsync.mock.calls[0][0] as FormData;
+    expect([formData.get('width'), formData.get('height')]).toEqual(['40', '30']);
+    expect(formData.get('tool_resource')).toBeNull();
+  });
+
+  it('says so when the browser cannot read an image', async () => {
+    (measureImage as jest.Mock).mockRejectedValue(new Error('broken'));
+    renderResources();
+    fireEvent.change(screen.getByTestId('project-upload-input'), {
+      target: { files: [new File(['?'], 'broken.png', { type: 'image/png' })] },
+    });
+
+    expect(
+      await screen.findByText('An error occurred while uploading the file.'),
+    ).toBeInTheDocument();
+    expect(mockUploadMutateAsync).not.toHaveBeenCalled();
+  });
+
+  describe('files read when needed', () => {
+    const readFile = (extra: Partial<TChatProjectFile> = {}): TChatProjectFile => ({
+      file_id: 'scan',
+      filename: 'scan.pdf',
+      availability: 'ready',
+      mode: 'read',
+      modes: ['context', 'read', 'search'],
+      ...extra,
+    });
+    const show = (...data: TChatProjectFile[]) => {
+      mockProjectQueryState = { ...mockProjectQueryState, data };
+    };
+
+    it('can be the default for new files, with or without File Search', async () => {
+      mockUploadMutateAsync.mockResolvedValue({ ...uploadedFile, embedded: false });
+      renderResources();
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('combobox', { name: 'Default for new files' }));
+      expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
+        'Always include',
+        'Read when needed',
+      ]);
+      await user.click(screen.getByRole('option', { name: 'Read when needed' }));
+      fireEvent.change(screen.getByTestId('project-upload-input'), {
+        target: { files: [new File(['x'], 'scan.pdf', { type: 'application/pdf' })] },
+      });
+
+      await waitFor(() =>
+        expect(mockAddMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ mode: 'read' })),
+      );
+      const formData = mockUploadMutateAsync.mock.calls[0][0] as FormData;
+      expect(formData.get('tool_resource')).toBeNull();
+    });
+
+    it('can be chosen for a file that is already on the project', async () => {
+      show(readFile({ mode: 'context' }));
+      renderResources();
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('combobox', { name: 'How scan.pdf reaches chats' }));
+      await user.click(screen.getByRole('option', { name: 'Read when needed' }));
+      expect(mockUpdateModesMutateAsync).toHaveBeenCalledWith({
+        projectId: 'project-1',
+        file_ids: ['scan'],
+        mode: 'read',
+      });
+    });
+
+    it.each([
+      ['Summarizing', { summaryStatus: 'pending' }],
+      ['Could not summarize', { summaryStatus: 'failed' }],
+      ['No summary', {}],
+      ['The floor plan.', { summary: 'The floor plan.', summaryStatus: 'ready' }],
+    ] as [string, Partial<TChatProjectFile>][])('shows "%s"', (text, extra) => {
+      show(readFile(extra));
+      renderResources();
+      expect(screen.getByText(text)).toBeInTheDocument();
+    });
+
+    it('shows no summary for the other modes', () => {
+      show(readFile({ mode: 'context', summary: 'Kept from before.', summaryStatus: 'ready' }));
+      renderResources();
+      expect(screen.queryByText('Kept from before.')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Edit the summary/ })).not.toBeInTheDocument();
+    });
+
+    it('lets an editor rewrite the summary or have it written again', async () => {
+      mockStartupConfig = { projects: { files: { summary: { maxLength: 40 } } } };
+      show(readFile({ summary: 'Old.', summaryStatus: 'ready' }));
+      renderResources();
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('button', { name: 'Edit the summary of scan.pdf' }));
+      const field = screen.getByRole('textbox', { name: 'Summary' });
+      expect(field).toHaveValue('Old.');
+      expect(field).toHaveAttribute('maxlength', '40');
+
+      await user.clear(field);
+      await user.type(field, ' New. ');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(mockUpdateSummary).toHaveBeenCalledWith(
+        { projectId: 'project-1', file_id: 'scan', summary: 'New.' },
+        expect.anything(),
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Write it again' }));
+      const [request, options] = mockCreateSummary.mock.calls[0];
+      expect(request).toEqual({ projectId: 'project-1', file_id: 'scan' });
+      options.onError();
+      expect(mockShowToast).toHaveBeenCalled();
+      expect(screen.getByRole('textbox', { name: 'Summary' })).toBeInTheDocument();
+    });
+
+    it('offers no rewriting by a model that is not set up, and nothing to a viewer', async () => {
+      show(readFile({ summary: 'Text.', summaryStatus: 'ready' }));
+      renderResources();
+      await userEvent
+        .setup()
+        .click(screen.getByRole('button', { name: 'Edit the summary of scan.pdf' }));
+      expect(screen.queryByRole('button', { name: 'Write it again' })).not.toBeInTheDocument();
+      cleanup();
+
+      render(<ProjectResources project={project} canEdit={false} />, { wrapper: Providers });
+      expect(screen.getByText('Text.')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Edit the summary/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    });
+
+    it('is offered for "Search" files that File Search cannot serve', async () => {
+      show(readFile({ mode: 'search' }));
+      renderResources();
+      await userEvent.setup().click(screen.getByRole('button', { name: 'Read them when needed' }));
+      expect(mockUpdateModesMutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ file_ids: ['scan'], mode: 'read' }),
+      );
     });
   });
 

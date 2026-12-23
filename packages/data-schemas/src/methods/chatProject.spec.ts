@@ -1737,6 +1737,134 @@ describe('project file modes', () => {
     expect(project?.file_ids).toEqual([]);
     expect(project?.context_file_ids).toEqual([]);
   });
+
+  it('attaches an unindexed scan in "read" mode', async () => {
+    const projectId = await newProject();
+    await upload('scan');
+    const project = await methods.addChatProjectFile(
+      owner,
+      projectId,
+      'scan',
+      undefined,
+      undefined,
+      'read',
+    );
+    expect(project?.file_ids).toEqual(['scan']);
+    expect(project?.read_file_ids).toEqual(['scan']);
+    expect(project?.context_file_ids ?? []).toEqual([]);
+  });
+
+  it('refuses "read" for a file with neither pages, pixels nor text', async () => {
+    const projectId = await newProject();
+    await upload('deck', {
+      type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    });
+    await expect(
+      methods.addChatProjectFile(owner, projectId, 'deck', undefined, undefined, 'read'),
+    ).rejects.toMatchObject({ code: 'CHAT_PROJECT_FILE_MODE' });
+  });
+
+  it('keeps a file in at most one mode list while it is switched around', async () => {
+    const projectId = await newProject();
+    await upload('a');
+    await methods.addChatProjectFile(owner, projectId, 'a', undefined, undefined, 'context');
+    const listsIn = async (mode: 'context' | 'read' | 'search') => {
+      const project = await methods.setChatProjectFileModes(owner, projectId, ['a'], mode);
+      return [project?.context_file_ids ?? [], project?.read_file_ids ?? []];
+    };
+    expect(await listsIn('read')).toEqual([[], ['a']]);
+    expect(await listsIn('context')).toEqual([['a'], []]);
+    expect(await listsIn('read')).toEqual([[], ['a']]);
+    expect(await listsIn('search')).toEqual([[], []]);
+  });
+
+  describe('file summaries', () => {
+    const at = (seconds: number) => new Date(1_700_000_000_000 + seconds * 1000);
+
+    async function withFile() {
+      const projectId = await newProject();
+      await upload('a');
+      await methods.addChatProjectFile(owner, projectId, 'a', undefined, undefined, 'read');
+      return projectId;
+    }
+    const read = (projectId: string) => methods.getOwnedChatProject(owner, projectId);
+
+    it('keeps one entry per file and leaves the revision alone', async () => {
+      const projectId = await withFile();
+      const before = (await read(projectId))?.contextRevision;
+      const write = (status: 'pending' | 'ready' | 'failed', seconds: number, text?: string) =>
+        methods.setChatProjectFileSummary(owner, projectId, {
+          file_id: 'a',
+          status,
+          at: at(seconds),
+          text,
+        });
+
+      expect(await write('pending', 1)).toBe(true);
+      expect(await write('ready', 2, 'An invoice')).toBe(true);
+      expect(await write('pending', 3)).toBe(true);
+      const after = await read(projectId);
+      expect(after?.file_summaries).toEqual([
+        { file_id: 'a', text: 'An invoice', status: 'pending', at: at(3) },
+      ]);
+      expect(after?.contextRevision).toBe(before);
+    });
+
+    it('stores one entry when first writes race', async () => {
+      const projectId = await withFile();
+      const written = await Promise.all(
+        [1, 2, 3].map((seconds) =>
+          methods.setChatProjectFileSummary(owner, projectId, {
+            file_id: 'a',
+            status: 'pending',
+            at: at(seconds),
+          }),
+        ),
+      );
+      expect(written).toEqual([true, true, true]);
+      expect((await read(projectId))?.file_summaries).toHaveLength(1);
+    });
+
+    it('does not let a late generated summary replace one written meanwhile', async () => {
+      const projectId = await withFile();
+      await methods.setChatProjectFileSummary(owner, projectId, {
+        file_id: 'a',
+        status: 'pending',
+        at: at(1),
+      });
+      const manual = { file_id: 'a', status: 'ready' as const, at: at(2), text: 'By hand' };
+      await methods.setChatProjectFileSummary(owner, projectId, manual);
+
+      const late = { file_id: 'a', status: 'ready' as const, at: at(3), text: 'Generated' };
+      expect(await methods.setChatProjectFileSummary(owner, projectId, late, at(1))).toBe(false);
+      expect((await read(projectId))?.file_summaries).toEqual([manual]);
+    });
+
+    it('writes nothing for a stranger or for a file outside the project', async () => {
+      const projectId = await withFile();
+      const entry = { status: 'ready' as const, at: at(1), text: 'x' };
+      expect(
+        await methods.setChatProjectFileSummary(other, projectId, { ...entry, file_id: 'a' }),
+      ).toBe(false);
+      expect(
+        await methods.setChatProjectFileSummary(owner, projectId, { ...entry, file_id: 'b' }),
+      ).toBe(false);
+      expect((await read(projectId))?.file_summaries).toBeUndefined();
+    });
+
+    it('drops the summary and the mode with a removed file', async () => {
+      const projectId = await withFile();
+      await methods.setChatProjectFileSummary(owner, projectId, {
+        file_id: 'a',
+        status: 'ready',
+        at: at(1),
+        text: 'x',
+      });
+      const project = await methods.removeChatProjectFile(owner, projectId, 'a');
+      expect(project?.read_file_ids).toEqual([]);
+      expect(project?.file_summaries).toEqual([]);
+    });
+  });
 });
 
 describe('reconciling stale project stats after conversation TTL expiry', () => {

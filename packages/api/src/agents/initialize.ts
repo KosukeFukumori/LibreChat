@@ -155,6 +155,8 @@ import { getGoogleInputTokenLimit, getGoogleOutputReserve } from '~/endpoints/go
 import { createConfiguredContentInspector, inspectContent } from '../protection/runtime';
 import { assertAgentAttachmentLimits, isModelBoundAttachmentFile } from './attachments';
 import { narrowGrantedTools, omittedSignInServers } from '~/agents/authority/execution';
+import { formatProjectCatalog, loadProjectCatalog } from '~/projects/read/catalog';
+import { ContextPartKeys, contributeContext, extendContext } from './systemParts';
 import { registerAgentBuilderTools, resolveAgentBuilderWrites } from './builder';
 import { registerMCPSignInTools, unattendedMCPSignIns } from '~/mcp/signin';
 import { assertModelBoundContent } from '../middleware/modelBoundContent';
@@ -171,10 +173,10 @@ import { hasImageEditResourceTool } from '~/tools/toolkits/mapping';
 import { prepareQueuedFileSearchContext } from '~/files/rag/queued';
 import { applyIntentLabels, sanitizeIntentLabels } from './intent';
 import { prepareQueuedCodeFileContext } from '~/files/code/queued';
-import { ContextPartKeys, contributeContext } from './systemParts';
 import { registerArtifactTools } from '~/exhibit/tools/register';
 import { ContentFilterError } from '../middleware/contentFilter';
 import { resolveToolRoleGrants } from '~/tools/rolePermissions';
+import { registerProjectFileTool } from '~/projects/read/tool';
 import { createRequestAgentExecutionContext } from './runtime';
 import { resolveTurnDeliveryRouting } from './files/delivery';
 import { filterFilesByEndpointRuntimeConfig } from '~/files';
@@ -2773,6 +2775,29 @@ export async function initializeAgent(
     toolDefinitions = artifactResult.toolDefinitions;
     hasArtifactTools = artifactResult.toolNames.length > 0;
     recordCapabilityToolNames(AgentCapabilities.artifact_tools, artifactResult.toolNames);
+  }
+
+  /**
+   * The project's files that are read on demand: their names and summaries join the project part
+   * of the prompt, together with the one tool that opens them. Remote and SDK agents run without
+   * host tools, so they get neither.
+   */
+  if (shouldUseChatProjectContext && a2aTools == null && agent.sdk_runtime == null) {
+    const catalog = await loadProjectCatalog({
+      context: runtime.chatProjectContext,
+      tenantId: user?.tenantId,
+      getProjectFiles: db.getProjectFiles,
+      filters: appConfig?.filters,
+    });
+    if (catalog.length > 0) {
+      const result = registerProjectFileTool({ toolRegistry, toolDefinitions, vision });
+      if (result.registered) {
+        ({ toolRegistry, toolDefinitions } = result);
+        const listing = formatProjectCatalog(catalog);
+        recordConfiguredInstructions(agent, listing);
+        extendContext(agent, ContextPartKeys.project, listing);
+      }
+    }
   }
 
   if (skillAuthoringAvailable) {

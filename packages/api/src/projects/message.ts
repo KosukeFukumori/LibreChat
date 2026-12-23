@@ -72,7 +72,7 @@ const normalizeType = (type?: string | null): string =>
   (type ?? '').split(';', 1)[0].trim().toLowerCase();
 
 /** 形式から渡し方を決める。保存されている `llmDeliveryPath` は検索用の既定（`none`）のことがあるので使わない。 */
-function getKind(file: ProjectFileRecord): Kind | null {
+export function getKind(file: ProjectFileRecord): Kind | null {
   const type = normalizeType(file.type);
   if (IMAGE_TYPES.test(type)) {
     return 'image';
@@ -86,7 +86,10 @@ function getKind(file: ProjectFileRecord): Kind | null {
   return null;
 }
 
-function toContextFile(file: ProjectFileRecord, path: 'provider' | 'text'): ProjectContextFile {
+export function toContextFile(
+  file: ProjectFileRecord,
+  path: 'provider' | 'text',
+): ProjectContextFile {
   return {
     ...file,
     llmDeliveryPath: path,
@@ -116,7 +119,7 @@ export function createProjectContextReader(
   };
 }
 
-async function readText(
+export async function readText(
   file: ProjectFileRecord,
   read: ProjectContextReader | undefined,
 ): Promise<string | null> {

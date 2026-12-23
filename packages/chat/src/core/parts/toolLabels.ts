@@ -58,6 +58,7 @@ export function getToolFriendlyNameKeys(): Readonly<Record<string, ToolFriendlyN
     delete_memory: 'com_ui_tool_name_delete_memory',
     skill: 'com_ui_skill',
     read_file: 'com_ui_tool_name_read_file',
+    read_project_file: 'com_ui_tool_name_read_file',
     create_artifact: 'com_ui_tool_name_create_artifact',
     update_artifact: 'com_ui_tool_name_update_artifact',
     read_artifact: 'com_ui_tool_name_read_artifact',

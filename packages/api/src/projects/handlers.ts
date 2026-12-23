@@ -3,6 +3,8 @@ import {
   ResourceType,
   MAX_CHAT_PROJECT_DESCRIPTION_LENGTH,
   MAX_CHAT_PROJECT_INSTRUCTIONS_LENGTH,
+  MAX_PROJECT_FILE_SUMMARY_LENGTH,
+  getProjectFileMode,
 } from 'librechat-data-provider';
 import {
   DEFAULT_AVAILABLE_PROJECT_FILES_LIMIT,
@@ -29,15 +31,21 @@ import type {
   CreateChatProjectInput,
   UpdateChatProjectInput,
 } from '@librechat/data-schemas';
-import type { TChatProjectAvailableFile, TChatProjectFileMode } from 'librechat-data-provider';
+import type {
+  TChatProjectAvailableFile,
+  TChatProjectFileMode,
+  TProjectFileSummaryResponse,
+} from 'librechat-data-provider';
 import type { Request, Response } from 'express';
 import type { AdminAuditEvent, RecordAuditEntry } from '~/admin/audit';
 import type { AccessibleProject, ProjectAccessDeps } from './access';
+import type { ProjectSummarizer } from './read/summary';
 import type { GetProjectFiles } from './resources';
 import type { ServerRequest } from '~/types/http';
 import type { ServeFile } from '~/files/serve';
 import {
   toRuntimeFile,
+  toSummaryView,
   findChatProjectFile,
   listChatProjectFileViews,
   getProjectFileModeOptions,
@@ -49,6 +57,7 @@ import { isContentFilterError } from '~/middleware/contentFilter';
 import { reportLocatorTraversalFailure } from '~/app/metrics';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { normalizeLimit, queryString } from '~/utils';
+import { getSummaryConfig } from './read/summary';
 
 const CHAT_PROJECT_CONFLICT = 'Project revision conflict';
 const PROJECT_NOT_FOUND = 'Project not found';
@@ -66,7 +75,8 @@ const PROJECT_REFUSAL_STATUS: Record<ChatProjectErrorCode, number> = {
   CHAT_PROJECT_STORAGE_LIMIT: 409,
 };
 
-const PROJECT_FILE_MODES = new Set<TChatProjectFileMode>(['context', 'search']);
+const PROJECT_FILE_MODES = new Set<TChatProjectFileMode>(['context', 'read', 'search']);
+const PROJECT_FILE_MODE_ERROR = 'mode must be "context", "read" or "search"';
 /** 1 回のモード変更で受け付けるファイル数の上限。プロジェクトのファイル数の上限より十分大きい。 */
 const MAX_MODE_FILE_IDS = 1_000;
 
@@ -116,6 +126,7 @@ type ProjectHandlerDependencies = Pick<
   | 'removeChatProjectFile'
   | 'releaseLostChats'
   | 'setChatProjectFileModes'
+  | 'setChatProjectFileSummary'
 > &
   Pick<ChatProjectAccessMethods, 'listSharedChatProjects' | 'countChatProjectShares'> &
   ProjectAccessDeps & {
@@ -124,6 +135,7 @@ type ProjectHandlerDependencies = Pick<
     getUserNames: (ids: string[]) => Promise<Map<string, string>>;
     isRagEnabled?: () => boolean;
     getProjectFiles: GetProjectFiles;
+    summarizer: ProjectSummarizer;
     serveFile: ServeFile;
     getAvailableProjectFiles: (
       options: AvailableProjectFilesOptions,
@@ -146,7 +158,10 @@ const refuse = (res: Response, code: 'not_found' | 'forbidden'): Response =>
     : res.status(404).json({ error: PROJECT_NOT_FOUND });
 
 /** A project as its caller's screens need it. */
-type ProjectAnswer = Omit<AccessibleProject, 'contributed' | 'instructionsBy'> & {
+type ProjectAnswer = Omit<
+  AccessibleProject,
+  'contributed' | 'instructionsBy' | 'file_summaries'
+> & {
   permissions: number;
   /** The owner's name, for everybody else. */
   owner?: string;
@@ -268,6 +283,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
   listAvailableProjectFiles: (req: ProjectRequest, res: Response) => Promise<Response>;
   addProjectFile: (req: ProjectRequest, res: Response) => Promise<Response>;
   updateProjectFileModes: (req: ProjectRequest, res: Response) => Promise<Response>;
+  updateProjectFileSummary: (req: ProjectRequest, res: Response) => Promise<Response>;
+  createProjectFileSummary: (req: ProjectRequest, res: Response) => Promise<Response>;
   removeProjectFile: (req: ProjectRequest, res: Response) => Promise<Response>;
 } {
   const { recordAuditEntry } = deps;
@@ -295,7 +312,12 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     project: AccessibleProject,
     { owner, permissions }: { owner: boolean; permissions: number },
   ): Promise<ProjectAnswer> {
-    const { contributed: _contributed, instructionsBy, ...rest } = project;
+    const {
+      contributed: _contributed,
+      file_summaries: _summaries,
+      instructionsBy,
+      ...rest
+    } = project;
     const editor = owner && instructionsBy === project.user ? undefined : instructionsBy;
     const names = await namesOf([...(owner ? [] : [project.user]), ...(editor ? [editor] : [])]);
     const editorName = editor ? names.get(editor) : undefined;
@@ -547,6 +569,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
         listChatProjectFileViews({
           files: refs,
           context_file_ids: access.project.context_file_ids,
+          read_file_ids: access.project.read_file_ids,
+          summaries: access.project.file_summaries,
           tenantId: access.project.tenantId,
           getProjectFiles: deps.getProjectFiles,
         }),
@@ -583,6 +607,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       const file = await findChatProjectFile({
         fileId,
         files: projectFileRefs(access.project),
+        context_file_ids: access.project.context_file_ids,
+        read_file_ids: access.project.read_file_ids,
         tenantId: access.project.tenantId,
         getProjectFiles: deps.getProjectFiles,
       });
@@ -667,7 +693,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     }
     const mode = req.body?.mode ?? 'search';
     if (!isProjectFileMode(mode)) {
-      return res.status(400).json({ error: 'mode must be "context" or "search"' });
+      return res.status(400).json({ error: PROJECT_FILE_MODE_ERROR });
     }
 
     /* 「常に渡す」はファイル検索に依存しないので、検索が使えなくても追加できる。 */
@@ -690,6 +716,9 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       );
       if (!project) {
         return res.status(404).json({ error: PROJECT_NOT_FOUND });
+      }
+      if (mode === 'read') {
+        await summarize(req, project, [fileId]);
       }
       return res.status(200).json(await answerWrite(project, access));
     } catch (error) {
@@ -731,7 +760,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     }
     const mode: unknown = req.body?.mode;
     if (!isProjectFileMode(mode)) {
-      return res.status(400).json({ error: 'mode must be "context" or "search"' });
+      return res.status(400).json({ error: PROJECT_FILE_MODE_ERROR });
     }
     if (mode === 'search' && deps.isRagEnabled?.() === false) {
       return res.status(409).json({ error: 'Project file search is disabled' });
@@ -748,7 +777,11 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       if (!project) {
         return res.status(404).json({ error: PROJECT_NOT_FOUND });
       }
-      return res.status(200).json(project);
+      if (mode === 'read') {
+        await summarize(req, project, fileIds as string[]);
+      }
+      const { file_summaries: _summaries, ...answer } = project;
+      return res.status(200).json(answer);
     } catch (error) {
       if (error instanceof Error && error.message === PROJECT_FILE_UNAVAILABLE) {
         return res.status(400).json({ error: PROJECT_FILE_UNAVAILABLE });
@@ -766,6 +799,107 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       }
       logger.error('[projects] Error updating project file modes', error);
       return res.status(500).json({ error: 'Error updating project file modes' });
+    }
+  }
+
+  /** 要約がなくてもファイルは使えるので、始められなくても追加やモードの変更は成功のままにする。 */
+  async function summarize(
+    req: ProjectRequest,
+    project: AccessibleProject,
+    fileIds: readonly string[],
+  ): Promise<void> {
+    const wanted = new Set(fileIds);
+    const files = projectFileRefs(project).filter(({ file_id }) => wanted.has(file_id));
+    try {
+      await deps.summarizer.start(req as ServerRequest, { project, files });
+    } catch (error) {
+      logger.warn('[projects] Summaries not started', getSafeErrorMetadata(error));
+    }
+  }
+
+  /** 要約の 2 つの操作に共通する確認。通らなければ、返す応答を先に送って `null` を返す。 */
+  async function openSummary(req: ProjectRequest, res: Response) {
+    const { projectId, fileId } = req.params;
+    if (!isValidObjectIdString(projectId)) {
+      res.status(404).json({ error: PROJECT_NOT_FOUND });
+      return null;
+    }
+    const access = await checkProjectAccess(getViewer(req), projectId, 'edit', deps);
+    if (!access.ok) {
+      refuse(res, access.error.code);
+      return null;
+    }
+    const file = projectFileRefs(access.project).find(({ file_id }) => file_id === fileId);
+    if (!file) {
+      res.status(404).json({ error: PROJECT_FILE_UNAVAILABLE });
+      return null;
+    }
+    return { file, projectId, project: access.project };
+  }
+
+  async function updateProjectFileSummary(req: ProjectRequest, res: Response): Promise<Response> {
+    const summary: unknown = req.body?.summary;
+    const maxLength =
+      getSummaryConfig(req.config)?.maxLength ??
+      req.config?.projects?.files?.summary?.maxLength ??
+      MAX_PROJECT_FILE_SUMMARY_LENGTH;
+    if (typeof summary !== 'string') {
+      return res.status(400).json({ error: 'summary must be a string' });
+    }
+    const text = summary.trim();
+    if ([...text].length > maxLength) {
+      return res.status(400).json({ error: `summary must be at most ${maxLength} characters` });
+    }
+    try {
+      const target = await openSummary(req, res);
+      if (!target) {
+        return res;
+      }
+      const { file, project, projectId } = target;
+      const entry = { file_id: file.file_id, text, status: 'ready' as const, at: new Date() };
+      if (!(await deps.setChatProjectFileSummary(project.user, projectId, entry))) {
+        return res.status(404).json({ error: PROJECT_FILE_UNAVAILABLE });
+      }
+      const answer: TProjectFileSummaryResponse = {
+        file_id: file.file_id,
+        ...toSummaryView(entry),
+      };
+      return res.status(200).json(answer);
+    } catch (error) {
+      logger.error('[projects] Error updating file summary', getSafeErrorMetadata(error));
+      return res.status(500).json({ error: 'Error updating file summary' });
+    }
+  }
+
+  /** 小型モデルに要約を作り直させる。作成は応答のあとに続くので、202 で受け付けたことだけを返す。 */
+  async function createProjectFileSummary(req: ProjectRequest, res: Response): Promise<Response> {
+    if (!getSummaryConfig(req.config)) {
+      return res.status(409).json({
+        error: 'No model is configured for project file summaries',
+        code: 'CHAT_PROJECT_SUMMARY_OFF',
+      });
+    }
+    try {
+      const target = await openSummary(req, res);
+      if (!target) {
+        return res;
+      }
+      const { file, project } = target;
+      if (getProjectFileMode(project, file.file_id) !== 'read') {
+        return res.status(400).json({
+          error: 'Only files read on demand have a summary',
+          code: 'CHAT_PROJECT_FILE_MODE',
+        });
+      }
+      await deps.summarizer.start(req as ServerRequest, { project, files: [file], redo: true });
+      const answer: TProjectFileSummaryResponse = {
+        file_id: file.file_id,
+        summaryStatus: 'pending',
+      };
+      return res.status(202).json(answer);
+    } catch (error) {
+      logger.error('[projects] Error creating file summary', getSafeErrorMetadata(error));
+      return res.status(500).json({ error: 'Error creating file summary' });
     }
   }
 
@@ -838,6 +972,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     listAvailableProjectFiles,
     addProjectFile,
     updateProjectFileModes,
+    updateProjectFileSummary,
+    createProjectFileSummary,
     removeProjectFile,
   };
 }

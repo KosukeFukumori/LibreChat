@@ -18,6 +18,7 @@ export default defineConfig({
     'src/files/documents/emf-guard.ts',
     'src/exhibit/worker.ts',
     'src/files/pdf-parser.cts',
+    'src/files/pdf-reader.cts',
   ],
   format: ['cjs'],
   platform: 'node',

@@ -1,3 +1,4 @@
+import type { TChatProjectFileSummaryStatus } from 'librechat-data-provider';
 import type { Document, Types } from 'mongoose';
 
 /** A file a project refers to, named with the person whose library it is in: `file_id` is not
@@ -5,6 +6,16 @@ import type { Document, Types } from 'mongoose';
 export interface ProjectFileRef {
   file_id: string;
   user: string;
+}
+
+/** 「必要なときに読む」ファイルの一覧に、名前と並べて出す要約。 */
+export interface ProjectFileSummary {
+  file_id: string;
+  /** 作り直しているあいだと失敗したあとは、前の要約が残る。 */
+  text: string;
+  status: TChatProjectFileSummaryStatus;
+  /** 最後に状態が変わった時刻。作成を始めた側が、途中で書き換えられていないかの確認にも使う。 */
+  at: Date;
 }
 
 export interface IChatProject {
@@ -22,6 +33,10 @@ export interface IChatProject {
   contributed?: ProjectFileRef[];
   /** `file_ids` のうち、全文・画像のまま毎回渡すもの。ここにないファイルは検索用。 */
   context_file_ids?: string[];
+  /** `file_ids` のうち、名前と要約だけを毎回渡し、中身はエージェントが必要なときに読むもの。 */
+  read_file_ids?: string[];
+  /** `read_file_ids` のファイルの要約。モードを変えても、ファイルを外すまで残す。 */
+  file_summaries?: ProjectFileSummary[];
   hasInstructions?: boolean;
   fileCount?: number;
   user: string;

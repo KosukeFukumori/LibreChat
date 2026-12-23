@@ -515,6 +515,9 @@ export const projectAvailableFiles = (
 export const projectFile = (projectId: string, fileId: string) =>
   `${projectFiles(projectId)}/${encodeURIComponent(fileId)}`;
 
+export const projectFileSummary = (projectId: string, fileId: string) =>
+  `${projectFile(projectId, fileId)}/summary`;
+
 export const projectConversation = (conversationId: string) =>
   `${projectsRoot}/conversations/${encodeURIComponent(conversationId)}`;
 

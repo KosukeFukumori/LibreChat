@@ -4657,6 +4657,13 @@ describe('File Methods', () => {
         user: userId.toString(),
         name: 'P',
         file_ids: [...ids, 'other'],
+        read_file_ids: [...ids],
+        file_summaries: ids.map((file_id) => ({
+          file_id,
+          text: 'summary',
+          status: 'ready',
+          at: new Date(),
+        })),
         contextRevision: 4,
       });
       const untouched = await ChatProject.create({
@@ -4673,6 +4680,8 @@ describe('File Methods', () => {
       await fileMethods.deleteFile(ids[0]);
       const after = await ChatProject.findById(project._id).lean();
       expect(after?.file_ids).toEqual([ids[1], 'other']);
+      expect(after?.read_file_ids).toEqual([ids[1]]);
+      expect(after?.file_summaries?.map((summary) => summary.file_id)).toEqual([ids[1]]);
       expect(after?.contextRevision).toBe(5);
       const other = await ChatProject.findById(untouched._id).lean();
       expect(other?.file_ids).toEqual([ids[0]]);
@@ -4734,6 +4743,13 @@ describe('File Methods', () => {
             { file_id: same, user: editor },
             { file_id: added, user: editor },
           ],
+          read_file_ids: [own, added],
+          file_summaries: [own, added].map((file_id) => ({
+            file_id,
+            text: 'summary',
+            status: 'ready',
+            at: new Date(),
+          })),
           contextRevision: 4,
         });
         const read = async () => ChatProject.findById(project._id).lean();
@@ -4746,6 +4762,8 @@ describe('File Methods', () => {
         expect(await read()).toMatchObject({
           file_ids: [own, same],
           contributed: [{ file_id: same, user: editor }],
+          read_file_ids: [own],
+          file_summaries: [{ file_id: own }],
           contextRevision: 5,
         });
       });

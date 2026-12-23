@@ -31,6 +31,7 @@ const {
   resolvePullRequestCapabilities,
   eventsCapabilities,
   exhibitCapabilities,
+  getPublicProjectsConfig,
   publicLinkCapabilities,
   resolveMarketplaceStartup,
   resolveAutomationsAvailability,
@@ -345,7 +346,7 @@ router.get('/', async function (req, res) {
       conversationListLimits,
       sharedLinksSnapshotFilesEnabled: sharedLinksEnabled && isFileSnapshotEnabled(appConfig),
       socialLogins: appConfig?.registration?.socialLogins ?? defaultSocialLogins,
-      projects: appConfig?.projects,
+      projects: getPublicProjectsConfig(appConfig),
       interface: withSafePolicyLinks(appConfig?.interfaceConfig),
       ...getUrlPromptCapabilities(appConfig?.interfaceConfig),
       titleGenerationTiming: resolveTitleTiming({
