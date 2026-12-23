@@ -433,6 +433,8 @@ export type TChatProject = {
   instructionsAt?: string;
   /** `file_ids` のうち、検索を通さず全文・画像のまま毎回渡すもの。残りはファイル検索で使う。 */
   context_file_ids?: string[];
+  /** `file_ids` のうち、名前と要約だけを毎回渡し、中身はエージェントが必要なときに読むもの。 */
+  read_file_ids?: string[];
   hasInstructions?: boolean;
   fileCount?: number;
   user?: string;
@@ -456,8 +458,14 @@ export type TUpdateChatProjectRequest = Partial<TCreateChatProjectRequest> & {
   contextRevision?: number;
 };
 
-/** `context`: 全文・画像のまま毎回渡す。`search`: ファイル検索で関連部分だけ渡す。 */
-export type TChatProjectFileMode = 'context' | 'search';
+/**
+ * `context`: 全文・画像のまま毎回渡す。`read`: 名前と要約だけを渡し、中身はエージェントが必要な
+ * ときに読む。`search`: ファイル検索で関連部分だけ渡す。
+ */
+export type TChatProjectFileMode = 'context' | 'read' | 'search';
+
+/** 要約の状態。`pending` は小型モデルが作成中、`failed` は作れなかったことを表す。 */
+export type TChatProjectFileSummaryStatus = 'pending' | 'ready' | 'failed';
 
 /** 実際の渡し方。`unused` は、検索用なのにファイル検索が使えず、渡されない状態。 */
 export type TChatProjectFileDelivery = TChatProjectFileMode | 'unused';
@@ -476,6 +484,10 @@ export type TChatProjectFile = {
   modes: TChatProjectFileMode[];
   /** `context` で渡したときの概算トークン数。 */
   contextTokens?: number;
+  /** `read` のときに名前と並べて渡す要約。 */
+  summary?: string;
+  /** 要約を一度も作っていなければ付かない。 */
+  summaryStatus?: TChatProjectFileSummaryStatus;
 };
 
 /** プロジェクトに追加できるファイルの候補。選べるモードと概算トークン数を添える。 */
@@ -496,6 +508,20 @@ export type TUpdateProjectFileModesRequest = {
   file_ids: string[];
   mode: TChatProjectFileMode;
 };
+
+export type TUpdateProjectFileSummaryRequest = {
+  projectId: string;
+  file_id: string;
+  summary: string;
+};
+
+/** 小型モデルに要約を作り直させる。 */
+export type TCreateProjectFileSummaryRequest = Omit<TUpdateProjectFileSummaryRequest, 'summary'>;
+
+export type TProjectFileSummaryResponse = Pick<
+  TChatProjectFile,
+  'file_id' | 'summary' | 'summaryStatus'
+>;
 
 export type TDeleteChatProjectResponse = {
   deletedCount: number;

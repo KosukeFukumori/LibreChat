@@ -12,6 +12,7 @@ import {
   FileSpreadsheet,
   FileText,
   Link2,
+  PencilLine,
   Plus,
   Upload,
   X,
@@ -44,10 +45,12 @@ import {
   mbToBytes,
   inferMimeType,
   convertStringsToRegex,
+  isProjectImage,
   canToolResourceConsume,
-  getFileSearchAccept,
+  getProjectFileAccept,
   hasTextExtractionPath,
   canProjectFileUseSearch,
+  canProjectFileUseRead,
   canProjectFileUseContext,
   estimateProjectFileTokens,
   resolveProjectFileDelivery,
@@ -59,8 +62,8 @@ import type {
   RegexLike,
   TFileUpload,
   TChatProjectFile,
-  TChatProjectsConfig,
   TChatProjectFileMode,
+  TPublicChatProjectsConfig,
   TChatProjectAvailableFile,
 } from 'librechat-data-provider';
 import type { RefObject } from 'react';
@@ -81,10 +84,13 @@ import { OverflowTooltip, Refresh, ScrollSentinel, useRefresh } from '~/componen
 import { CatalogContent } from '~/components/Chat/Input/Composer/Catalog';
 import { NotificationSeverity, type LocalizeFunction } from '~/common';
 import FileGrid from '~/components/Chat/Input/Composer/Files';
+import ProjectSummaryDialog from './ProjectSummaryDialog';
 import { getResponseErrorCode } from '~/utils/errors';
 import ProjectFileDialog from './ProjectFileDialog';
+import ProjectSummary from './ProjectSummary';
 import { formatProjectCount } from './format';
 import { formatFileSize } from '~/utils';
+import { measureImage } from './image';
 
 type ProjectResourcesProps = {
   headingId?: string;
@@ -121,9 +127,9 @@ const getUploadErrorMessage = (error: unknown, localize: LocalizeFunction): stri
   return localize('com_error_files_upload');
 };
 
-type ProjectFileLimits = NonNullable<TChatProjectsConfig['files']>;
+type ProjectFileLimits = NonNullable<TPublicChatProjectsConfig['files']>;
 
-/** Names the file-search or `projects.files` limit a file breaks, so it is refused before upload. */
+/** Names the file type or `projects.files` limit a file breaks, so it is refused before upload. */
 const getFileLimitMessage = (
   file: File,
   limits: ProjectFileLimits | undefined,
@@ -135,7 +141,10 @@ const getFileLimitMessage = (
   }
   const mimeType = inferMimeType(file.name, file.type);
   const baseMimeType = mimeType.split(';', 1)[0].trim().toLowerCase();
-  if (!canToolResourceConsume(EToolResources.file_search, baseMimeType)) {
+  if (
+    !canToolResourceConsume(EToolResources.file_search, baseMimeType) &&
+    !canProjectFileUseContext({ type: baseMimeType })
+  ) {
     return localize('com_ui_project_file_type_unsupported');
   }
   if (supportedMimeTypes != null && !supportedMimeTypes.some((pattern) => pattern.test(mimeType))) {
@@ -169,13 +178,17 @@ const getAssociationErrorMessage = (
     ? localize('com_ui_project_file_limit', { count: fileLimit })
     : localize('com_ui_project_file_attach_error');
 };
-function statusLabel(localize: LocalizeFunction, file: TChatProjectFile, searchAvailable: boolean) {
-  if (file.availability !== 'ready') {
-    return localize('com_ui_project_file_unavailable');
-  }
-  switch (resolveProjectFileDelivery(file.mode ?? 'search', searchAvailable)) {
+
+function modeLabel(
+  localize: LocalizeFunction,
+  mode: TChatProjectFileMode,
+  searchAvailable: boolean,
+): string {
+  switch (resolveProjectFileDelivery(mode, searchAvailable)) {
     case 'context':
       return localize('com_ui_project_file_mode_context');
+    case 'read':
+      return localize('com_ui_project_file_mode_read');
     case 'search':
       return localize('com_ui_project_file_mode_search');
     default:
@@ -183,9 +196,9 @@ function statusLabel(localize: LocalizeFunction, file: TChatProjectFile, searchA
   }
 }
 
-/** 「常に渡す」は索引を問わない。「検索」は検索用に登録されていること。 */
+/** 「検索」だけは、検索用に登録されていること。 */
 const isEligibleFile = (file: TFile, mode: TChatProjectFileMode) =>
-  (mode === 'context' || file.embedded === true) &&
+  (mode !== 'search' || file.embedded === true) &&
   file.context === FileContext.message_attachment &&
   (!file.expiredAt || new Date(file.expiredAt).getTime() > Date.now());
 
@@ -235,8 +248,12 @@ const getUploadModes = (file: File, searchAvailable: boolean): TChatProjectFileM
   const type = inferMimeType(file.name, file.type);
   const modes: TChatProjectFileMode[] = [];
   /* docx などは、検索用に登録しなくてもアップロード時に文字が抽出される。 */
-  if (canProjectFileUseContext({ type }) || hasTextExtractionPath(type)) {
+  const extracted = hasTextExtractionPath(type);
+  if (extracted || canProjectFileUseContext({ type })) {
     modes.push('context');
+  }
+  if (extracted || canProjectFileUseRead({ type })) {
+    modes.push('read');
   }
   if (searchAvailable && canProjectFileUseSearch({ type })) {
     modes.push('search');
@@ -249,7 +266,7 @@ const pickMode = (
   preferred: TChatProjectFileMode,
   searchAvailable: boolean,
 ): TChatProjectFileMode | undefined => {
-  const usable = modes.filter((mode) => mode === 'context' || searchAvailable);
+  const usable = modes.filter((mode) => mode !== 'search' || searchAvailable);
   return usable.includes(preferred) ? preferred : usable[0];
 };
 
@@ -275,16 +292,17 @@ export default function ProjectResources({
         : undefined,
     [fileLimits?.supportedMimeTypes],
   );
-  const fileAccept = useMemo(() => getFileSearchAccept(supportedMimeTypes), [supportedMimeTypes]);
+  const fileAccept = useMemo(() => getProjectFileAccept(supportedMimeTypes), [supportedMimeTypes]);
   const canUseFileSearch = useHasAccess({
     permissionType: PermissionTypes.FILE_SEARCH,
     permission: Permissions.USE,
   });
-  /** ファイル検索が使えるか。使えないときはモードを選ばせず、すべて「常に渡す」で追加する。 */
+  /** ファイル検索が使えるか。使えないときは「ファイル検索」を選ばせない。 */
   const searchAvailable =
     startupConfig?.ragEnabled === true && fileSearchEnabled && canUseFileSearch;
   const [addMode, setAddMode] = useState<TChatProjectFileMode>('context');
-  const preferredMode: TChatProjectFileMode = searchAvailable ? addMode : 'context';
+  const preferredMode: TChatProjectFileMode =
+    addMode === 'search' && !searchAvailable ? 'context' : addMode;
   const confirmTokens = fileLimits?.contextConfirmTokens ?? DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS;
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const { showToast } = useToastContext();
@@ -308,7 +326,7 @@ export default function ProjectResources({
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const [selection, setSelection] = useState<{
     file: TChatProjectFile;
-    action: 'preview' | 'remove';
+    action: 'preview' | 'summary' | 'remove';
   } | null>(null);
   const [pickerSearch, setPickerSearch] = useState('');
   const deferredPickerSearch = useDeferredValue(pickerSearch);
@@ -412,7 +430,11 @@ export default function ProjectResources({
       ),
     [projectFiles, searchAvailable],
   );
-  const convertibleUnused = unusedFiles.filter((file) => file.modes?.includes('context'));
+  /** まとめて切り替えられる先。どちらも選べるファイルだけを対象にする。 */
+  const convertibleUnused = (mode: 'context' | 'read') =>
+    unusedFiles.filter((file) => file.modes?.includes(mode));
+  const modeOptions = (modes: readonly TChatProjectFileMode[]) =>
+    modes.map((mode) => ({ value: mode, label: modeLabel(localize, mode, searchAvailable) }));
   /** 「常に渡す」の合計が確認の目安を超えるときは、確かめてから進める。 */
   const confirmContext = (added: number, run: () => void) => {
     if (added > 0 && contextTotal + added > confirmTokens) {
@@ -543,9 +565,15 @@ export default function ProjectResources({
         formData.append('file_id', item.id);
         formData.append('endpoint', 'agents');
         formData.append('message_file', 'true');
-        /* 「常に渡す」は検索用に登録しない。embedding は「検索」のときだけ行う。 */
+        /* embedding は「検索」のときだけ行う。ほかのモードは検索用に登録しない。 */
         if (item.mode === 'search') {
           formData.append('tool_resource', EToolResources.file_search);
+        }
+        /* 画像は寸法を付けると、画像用の経路でアップロードされる。 */
+        if (isProjectImage(inferMimeType(item.file.name, item.file.type))) {
+          const { width, height } = await measureImage(item.file);
+          formData.append('width', String(width));
+          formData.append('height', String(height));
         }
         const uploaded = (await uploadFile.mutateAsync(formData)) as TFileUpload;
         if (!uploaded.file_id || !isEligibleFile(uploaded, item.mode)) {
@@ -733,7 +761,9 @@ export default function ProjectResources({
           <InfoHoverCard
             text={`${localize(
               searchAvailable ? 'com_ui_project_files_help' : 'com_ui_project_files_help_context',
-            )} ${localize('com_ui_project_files_retrieval_only')}`}
+            )} ${localize('com_ui_project_files_help_read')} ${localize(
+              'com_ui_project_files_retrieval_only',
+            )}`}
             label={localize('com_ui_project_files_info')}
           />
           {totalShownCount > 0 && (
@@ -785,20 +815,19 @@ export default function ProjectResources({
         )}
       </div>
 
-      {canEdit && searchAvailable && (
+      {canEdit && (
         <div className="flex items-center gap-2">
           <span className="text-text-secondary text-xs" id={`${fileMenuId}-mode`}>
             {localize('com_ui_project_file_add_as')}
           </span>
           <Dropdown
-            value={addMode}
+            value={preferredMode}
             onChange={(value) => setAddMode(value as TChatProjectFileMode)}
             ariaLabel={localize('com_ui_project_file_add_as')}
             variant="compact"
-            options={[
-              { value: 'context', label: localize('com_ui_project_file_mode_context') },
-              { value: 'search', label: localize('com_ui_project_file_mode_search') },
-            ]}
+            options={modeOptions(
+              searchAvailable ? ['context', 'read', 'search'] : ['context', 'read'],
+            )}
           />
         </div>
       )}
@@ -820,17 +849,27 @@ export default function ProjectResources({
         <Alert variant="warning" icon={false} role="note">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>{localize('com_ui_project_files_unused', { count: unusedFiles.length })}</span>
-            {convertibleUnused.length > 0 && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={updateModes.isLoading}
-                onClick={() => changeModes(convertibleUnused, 'context')}
-              >
-                {localize('com_ui_project_files_use_context')}
-              </Button>
-            )}
+            <span className="flex flex-wrap gap-2">
+              {(['read', 'context'] as const).map((mode) => {
+                const files = convertibleUnused(mode);
+                return files.length === 0 ? null : (
+                  <Button
+                    key={mode}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={updateModes.isLoading}
+                    onClick={() => changeModes(files, mode)}
+                  >
+                    {localize(
+                      mode === 'read'
+                        ? 'com_ui_project_files_use_read'
+                        : 'com_ui_project_files_use_context',
+                    )}
+                  </Button>
+                );
+              })}
+            </span>
           </div>
         </Alert>
       )}
@@ -970,14 +1009,19 @@ export default function ProjectResources({
                   : null;
                 const meta = [typeLabel, sizeLabel, adder].filter(Boolean).join(' · ');
                 const isReady = file.availability === 'ready';
-                const canChooseMode = searchAvailable && isReady && (file.modes?.length ?? 0) > 1;
-                const isUnused =
-                  resolveProjectFileDelivery(file.mode ?? 'search', searchAvailable) === 'unused';
+                const mode = file.mode ?? 'search';
+                /* いまのモードは、ファイル検索が使えなくなっていても選択肢に残す。 */
+                const choices = (file.modes ?? []).filter(
+                  (choice) => choice !== 'search' || searchAvailable || mode === 'search',
+                );
+                const canChooseMode = canEdit && isReady && choices.length > 1;
+                const isUnused = resolveProjectFileDelivery(mode, searchAvailable) === 'unused';
+                const isRead = isReady && mode === 'read';
                 return (
                   <div
                     key={file.file_id}
                     role="listitem"
-                    className="flex min-w-0 items-center gap-3 rounded-lg px-2 py-1.5"
+                    className="flex min-w-0 flex-wrap items-center gap-x-3 rounded-lg px-2 py-1.5"
                   >
                     <FileKindIcon
                       mimeType={file.type}
@@ -1011,15 +1055,12 @@ export default function ProjectResources({
                     )}
                     {canChooseMode && (
                       <Dropdown
-                        value={file.mode}
+                        value={mode}
                         onChange={(value) => changeModes([file], value as TChatProjectFileMode)}
                         ariaLabel={localize('com_ui_project_file_mode_for', { name: displayName })}
                         variant="compact"
                         disabled={updateModes.isLoading}
-                        options={[
-                          { value: 'context', label: localize('com_ui_project_file_mode_context') },
-                          { value: 'search', label: localize('com_ui_project_file_mode_search') },
-                        ]}
+                        options={modeOptions(choices)}
                       />
                     )}
                     {!canChooseMode && isReady && (
@@ -1030,7 +1071,7 @@ export default function ProjectResources({
                             : 'text-text-secondary shrink-0 text-xs'
                         }
                       >
-                        {statusLabel(localize, file, searchAvailable)}
+                        {modeLabel(localize, mode, searchAvailable)}
                       </span>
                     )}
                     <div className="flex shrink-0 items-center">
@@ -1075,6 +1116,32 @@ export default function ProjectResources({
                         />
                       )}
                     </div>
+                    {isRead && (
+                      <div className="flex min-w-0 basis-full items-start gap-1 ps-7">
+                        <ProjectSummary file={file} />
+                        {canEdit && (
+                          <TooltipAnchor
+                            description={localize('com_ui_project_summary_edit')}
+                            render={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label={localize('com_ui_project_summary_edit_for', {
+                                  name: displayName,
+                                })}
+                                onClick={(event) => {
+                                  fileTriggerRef.current = event.currentTarget;
+                                  setSelection({ file, action: 'summary' });
+                                }}
+                              >
+                                <PencilLine className="size-4" aria-hidden="true" />
+                              </Button>
+                            }
+                          />
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1095,6 +1162,16 @@ export default function ProjectResources({
           fileSize={activeFile.bytes}
           projectId={project._id}
           triggerRef={fileTriggerRef}
+        />
+      )}
+      {canEdit && selection?.action === 'summary' && activeFile && (
+        <ProjectSummaryDialog
+          file={activeFile}
+          projectId={project._id}
+          limits={fileLimits?.summary}
+          onClose={() => setSelection(null)}
+          triggerRef={fileTriggerRef}
+          fallbackTriggerRef={focusFallback}
         />
       )}
       {canEdit && selection?.action === 'remove' && activeFile && (

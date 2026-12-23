@@ -7,3 +7,5 @@ export * from './context';
 export * from './turn';
 export * from './resume';
 export * from './message';
+export * from './config';
+export * from './read';

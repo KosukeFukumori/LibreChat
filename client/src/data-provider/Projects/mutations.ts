@@ -6,8 +6,12 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type {
   TChatProject,
   TConversation,
+  TChatProjectFile,
   TChatProjectFileMode,
+  TProjectFileSummaryResponse,
   TUpdateProjectFileModesRequest,
+  TUpdateProjectFileSummaryRequest,
+  TCreateProjectFileSummaryRequest,
   TCreateChatProjectRequest,
   TDeleteChatProjectResponse,
   TUpdateChatProjectRequest,
@@ -306,6 +310,55 @@ export const useUpdateProjectFileModesMutation = (): UseMutationResult<
     (payload: TUpdateProjectFileModesRequest) => dataService.updateProjectFileModes(payload),
     {
       onSuccess: (_project, variables) => invalidateProjectFiles(queryClient, variables.projectId),
+    },
+  );
+};
+
+/** 要約はチャットの一覧には出ないので、このプロジェクトのファイル一覧だけを書き換える。 */
+const writeProjectFileSummary = (
+  queryClient: QueryClient,
+  projectId: string,
+  { file_id, summary, summaryStatus }: TProjectFileSummaryResponse,
+): void => {
+  queryClient.setQueryData<TChatProjectFile[] | undefined>(
+    [QueryKeys.projectFiles, projectId],
+    (files) =>
+      files?.map((file) =>
+        file.file_id === file_id
+          ? { ...file, summaryStatus, ...(summary != null && { summary }) }
+          : file,
+      ),
+  );
+  queryClient.invalidateQueries([QueryKeys.projectFiles, projectId]);
+};
+
+export const useUpdateProjectFileSummaryMutation = (): UseMutationResult<
+  TProjectFileSummaryResponse,
+  unknown,
+  TUpdateProjectFileSummaryRequest,
+  unknown
+> => {
+  const queryClient = useQueryClient();
+  return useMutation(
+    (payload: TUpdateProjectFileSummaryRequest) => dataService.updateProjectFileSummary(payload),
+    {
+      onSuccess: (file, { projectId }) => writeProjectFileSummary(queryClient, projectId, file),
+    },
+  );
+};
+
+/** 小型モデルに要約を作り直させる。できあがりは、ファイル一覧の読み直しで届く。 */
+export const useCreateProjectFileSummaryMutation = (): UseMutationResult<
+  TProjectFileSummaryResponse,
+  unknown,
+  TCreateProjectFileSummaryRequest,
+  unknown
+> => {
+  const queryClient = useQueryClient();
+  return useMutation(
+    (payload: TCreateProjectFileSummaryRequest) => dataService.createProjectFileSummary(payload),
+    {
+      onSuccess: (file, { projectId }) => writeProjectFileSummary(queryClient, projectId, file),
     },
   );
 };

@@ -14,6 +14,7 @@ import { isStatefulCodeEnvironmentToolName } from '~/agents/hitl/byom';
 import { AGENT_BUILDER_READ_TOOL_NAMES } from '~/agents/builder';
 import { ARTIFACT_READ_TOOL_NAMES } from '~/exhibit/tools/names';
 import { CHECK_BACKGROUND_TASK_NAME } from '~/agents/background';
+import { READ_PROJECT_FILE } from '~/projects/read/name';
 import { WATCH_TOOLS } from '~/agents/events/controls';
 import { getMCPSignInRunner } from '~/mcp/signin';
 import { RunGrantPolicyError } from './policy';
@@ -168,13 +169,15 @@ export function createRunPolicy(
    * Tools the host or the SDK adds to a run, which no owner selects and no grant lists. The
    * background poll is one: a run that may send work to the background must be able to ask
    * what became of it. Watching is another: the host offers it only when the owner let the
-   * subscription watch, and it acts only on this conversation's own watches.
+   * subscription watch, and it acts only on this conversation's own watches. Opening a project
+   * file is a third: it reads only the files that the conversation's project lists.
    */
   const controls = new Set<string>([
     Constants.SUBAGENT,
     Constants.TOOL_SEARCH,
     ASK_USER_QUESTION_TOOL_NAME,
     CHECK_BACKGROUND_TASK_NAME,
+    READ_PROJECT_FILE,
     ...WATCH_TOOLS,
   ]);
   /**

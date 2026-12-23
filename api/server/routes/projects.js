@@ -3,6 +3,7 @@ const { Permissions } = require('librechat-data-provider');
 const {
   createFileResponder,
   createProjectHandlers,
+  createProjectSummarizer,
   createProjectChatHandlers,
   isRagEnabled,
   requireFileViewer,
@@ -42,6 +43,8 @@ const handlers = createProjectHandlers({
   addChatProjectFile: db.addChatProjectFile,
   removeChatProjectFile: db.removeChatProjectFile,
   setChatProjectFileModes: db.setChatProjectFileModes,
+  setChatProjectFileSummary: db.setChatProjectFileSummary,
+  summarizer: createProjectSummarizer({ ...db, getStrategyFunctions }),
   getProjectFiles: db.getProjectFiles,
   serveFile,
   getAvailableProjectFiles: db.getAvailableProjectFiles,
@@ -116,7 +119,17 @@ router.get('/:projectId/files/available', handlers.listAvailableProjectFiles);
 router.get('/:projectId/files', handlers.listProjectFiles);
 router.post('/:projectId/files', configMiddleware, handlers.addProjectFile);
 router.get('/:projectId/files/:fileId', configMiddleware, handlers.openProjectFile);
-router.patch('/:projectId/files', handlers.updateProjectFileModes);
+router.patch('/:projectId/files', configMiddleware, handlers.updateProjectFileModes);
+router.put(
+  '/:projectId/files/:fileId/summary',
+  configMiddleware,
+  handlers.updateProjectFileSummary,
+);
+router.post(
+  '/:projectId/files/:fileId/summary',
+  configMiddleware,
+  handlers.createProjectFileSummary,
+);
 router.delete('/:projectId/files/:fileId', handlers.removeProjectFile);
 router.get('/:projectId', handlers.getProject);
 router.patch('/:projectId', configMiddleware, handlers.updateProject);

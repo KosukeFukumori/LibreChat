@@ -1,5 +1,7 @@
-import type { TChatProject, TChatProjectFileDelivery, TChatProjectFileMode } from './types';
+import type { TChatProjectFileDelivery, TChatProjectFileMode } from './types';
+import type { RegexLike } from './types/files';
 import {
+  getFileSearchAccept,
   canToolResourceConsume,
   isNativelyReadableText,
   TEXTUAL_APPLICATION_MIME_TYPES,
@@ -15,6 +17,7 @@ import { EToolResources } from './types/tools';
 
 /** 画像エンコーダーが扱える形式。SVG は寸法を持たず送れないため含めない。 */
 const CONTEXT_IMAGE_TYPES = /^image\/(png|jpe?g|gif|webp)$/;
+const UPLOAD_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 
 const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
@@ -60,6 +63,32 @@ export function canProjectFileUseContext(file: ProjectFileShape): boolean {
   );
 }
 
+/**
+ * エージェントが必要なときに読めるか。画像と PDF はページの画像としても読めるので、
+ * 対象は「常に渡す」と同じになる。
+ */
+export const canProjectFileUseRead: (file: ProjectFileShape) => boolean = canProjectFileUseContext;
+
+/** 画像として渡す形式か。画像は文書とは別の経路でアップロードする。 */
+export function isProjectImage(type?: string | null): boolean {
+  return CONTEXT_IMAGE_TYPES.test(normalizeType(type));
+}
+
+/**
+ * ファイル選択の `accept`。ファイル検索で扱える形式に、検索はできないが渡せる画像を足す。
+ * 形式を絞り込めないときは `undefined`（すべて選べるようにして、選んだあとで確かめる）。
+ */
+export function getProjectFileAccept(supportedMimeTypes?: RegexLike[]): string | undefined {
+  const documents = getFileSearchAccept(supportedMimeTypes);
+  if (documents == null) {
+    return undefined;
+  }
+  const images = UPLOAD_IMAGE_TYPES.filter(
+    (type) => supportedMimeTypes?.some((pattern) => pattern.test(type)) ?? true,
+  );
+  return [documents, ...images].join(',');
+}
+
 /** ファイル検索の索引に登録できるか。 */
 export function canProjectFileUseSearch(file: Pick<ProjectFileShape, 'type'>): boolean {
   return canToolResourceConsume(EToolResources.file_search, normalizeType(file.type));
@@ -67,10 +96,16 @@ export function canProjectFileUseSearch(file: Pick<ProjectFileShape, 'type'>): b
 
 /** 保存されているモード。記録のないファイルは、モードができる前に追加された検索用のもの。 */
 export function getProjectFileMode(
-  project: Pick<TChatProject, 'context_file_ids'>,
+  project: {
+    context_file_ids?: readonly string[] | null;
+    read_file_ids?: readonly string[] | null;
+  },
   fileId: string,
 ): TChatProjectFileMode {
-  return project.context_file_ids?.includes(fileId) === true ? 'context' : 'search';
+  if (project.context_file_ids?.includes(fileId) === true) {
+    return 'context';
+  }
+  return project.read_file_ids?.includes(fileId) === true ? 'read' : 'search';
 }
 
 /** モードと、いまファイル検索が使えるかから、実際の渡し方を決める。 */
@@ -78,8 +113,8 @@ export function resolveProjectFileDelivery(
   mode: TChatProjectFileMode,
   searchAvailable: boolean,
 ): TChatProjectFileDelivery {
-  if (mode === 'context') {
-    return 'context';
+  if (mode !== 'search') {
+    return mode;
   }
   return searchAvailable ? 'search' : 'unused';
 }

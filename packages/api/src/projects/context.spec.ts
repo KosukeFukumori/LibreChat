@@ -346,4 +346,24 @@ describe('resolveChatProjectContext', () => {
 
     expect(first).not.toBe(second);
   });
+
+  it('changes its key with the files read on demand, but not with their summaries', () => {
+    const base = {
+      projectId: 'project-a',
+      contextRevision: 1,
+      instructions: '',
+      files: refs('a'),
+      resources: missingResources(['a']),
+    };
+    const summary = { file_id: 'a', text: 'About a', status: 'ready' as const, at: new Date(0) };
+    const plain = getChatProjectContextKey(base);
+    const read = getChatProjectContextKey({ ...base, read_file_ids: ['a'] });
+
+    expect(getChatProjectContextKey({ ...base, read_file_ids: [] })).toBe(plain);
+    expect(read).not.toBe(plain);
+    /* 要約が後からできても、承認待ちの会話を止めない。 */
+    expect(
+      getChatProjectContextKey({ ...base, read_file_ids: ['a'], file_summaries: [summary] }),
+    ).toBe(read);
+  });
 });

@@ -10,6 +10,7 @@ import {
 import { CHECK_BACKGROUND_TASK_NAME, RUN_IN_BACKGROUND_ARG } from '../background';
 import { DELETE_MEMORY_TOOL_NAME, SET_MEMORY_TOOL_NAME } from '../memory';
 import { ASK_USER_QUESTION_TOOL_NAME } from '../hitl/askUserQuestionTool';
+import { READ_PROJECT_FILE } from '~/projects/read/name';
 import { INTENT_ARG } from '../intent';
 
 /**
@@ -38,6 +39,7 @@ const BUILTIN_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
   [ASK_USER_QUESTION_TOOL_NAME, [ASK_USER_QUESTION_TOOL_NAME]],
   ['background', [CHECK_BACKGROUND_TASK_NAME]],
   ['tool_search', [Constants.TOOL_SEARCH]],
+  ['project_files', [READ_PROJECT_FILE]],
 ];
 
 /** File tools the skills capability registers when the agent has no code environment. */

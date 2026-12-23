@@ -861,6 +861,60 @@ describe('initializeAgent: ChatProject context', () => {
     expect(result.additional_instructions).toBe(`Agent dynamic guidance.\n\n${projectText}`);
   });
 
+  describe('files read on demand', () => {
+    const demand = { ...canonicalFile, embedded: false, bytes: 2048 };
+    const initialize = (
+      context: object,
+      { shares = true, tools }: { shares?: boolean; tools?: string[] } = {},
+    ) => {
+      const { agent, loadTools, db } = createMocks();
+      const getProjectFiles = jest.fn().mockResolvedValue([demand]);
+      const runtime = {
+        ...projectRuntime(),
+        chatProjectContext: { ...projectContext, ...context },
+      };
+      return initializeAgent(
+        {
+          runtime,
+          agent: { ...agent, tools: tools ?? [] },
+          loadTools,
+          endpointOption: { endpoint: EModelEndpoint.agents },
+          allowedProviders: new Set([Providers.OPENAI]),
+          useChatProjectContext: shares,
+        },
+        { ...db, getProjectFiles },
+      );
+    };
+    const read = {
+      read_file_ids: [demand.file_id],
+      file_summaries: [{ file_id: demand.file_id, text: 'The plan for 2026.' }],
+    };
+    const names = (result: Awaited<ReturnType<typeof initialize>>) =>
+      result.toolDefinitions?.map(({ name }) => name) ?? [];
+
+    it('lists them after the guidance and adds the tool that opens them', async () => {
+      const result = await initialize(read);
+
+      const text = result.additional_instructions ?? '';
+      expect(text.indexOf('The plan for 2026.')).toBeGreaterThan(
+        text.indexOf(projectContext.instructions),
+      );
+      expect(text).toContain(JSON.stringify(demand.filename));
+      expect(names(result)).toContain('read_project_file');
+      expect(result.toolRegistry?.has('read_project_file')).toBe(true);
+    });
+
+    it.each([
+      ['the project has none', {}, {}],
+      ['the agent runs outside the project', read, { shares: false }],
+    ])('adds nothing when %s', async (_label, context, options) => {
+      const result = await initialize(context, options);
+
+      expect(names(result)).not.toContain('read_project_file');
+      expect(result.additional_instructions ?? '').not.toContain('read_project_file');
+    });
+  });
+
   it('propagates Project guidance and files to a discovered child through real initialization', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.id = 'child-agent';

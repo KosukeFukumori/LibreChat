@@ -1808,6 +1808,23 @@ export function updateProjectFileModes(
   return request.patch(endpoints.projectFiles(projectId), data);
 }
 
+/** 「必要なときに読む」資料の要約を手で書き直す。 */
+export function updateProjectFileSummary({
+  projectId,
+  file_id,
+  summary,
+}: t.TUpdateProjectFileSummaryRequest): Promise<t.TProjectFileSummaryResponse> {
+  return request.put(endpoints.projectFileSummary(projectId, file_id), { summary });
+}
+
+/** 要約を小型モデルに作り直させる。作り終わるのを待たずに返る。 */
+export function createProjectFileSummary({
+  projectId,
+  file_id,
+}: t.TCreateProjectFileSummaryRequest): Promise<t.TProjectFileSummaryResponse> {
+  return request.post(endpoints.projectFileSummary(projectId, file_id));
+}
+
 export function removeProjectFile(payload: {
   projectId: string;
   file_id: string;

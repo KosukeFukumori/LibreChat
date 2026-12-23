@@ -24,6 +24,7 @@ const {
   toUpdatableAgent,
   createAgentBuilderToolResolver,
   createArtifactToolResolver,
+  createProjectFileToolResolver,
   getCodeApiAuthHeaders,
   buildImageToolContext,
   SET_MEMORY_TOOL_NAME,
@@ -92,6 +93,7 @@ const {
   getRoleByName,
   getFormattedMemories,
   recordItemUsage,
+  getProjectFiles,
   getListAgentsByAccess,
 } = require('~/models');
 const { getFileStrategy } = require('~/server/utils/getFileStrategy');
@@ -125,6 +127,11 @@ const resolveArtifactTool = createArtifactToolResolver({
   ...artifactTools,
   getRoleByName,
   checkCapability,
+});
+
+const resolveProjectFileTool = createProjectFileToolResolver({
+  getProjectFiles,
+  getStrategyFunctions,
 });
 
 /** @typedef {typeof import('@librechat/agents/langchain/tools').Tool} ToolConstructor */
@@ -372,6 +379,7 @@ const loadTools = async ({
     const { req, toolRegistry } = options;
     const markerTool =
       resolveAgentBuilderTool({ tool, req, agentId: agent?.id, toolRegistry }) ??
+      resolveProjectFileTool({ tool, req, toolRegistry }) ??
       resolveArtifactTool({
         tool,
         req,

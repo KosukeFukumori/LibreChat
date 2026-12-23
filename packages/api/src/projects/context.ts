@@ -1,7 +1,16 @@
 import { projectFileRefs } from '@librechat/data-schemas';
-import { projectFilesEnabled } from 'librechat-data-provider';
-import type { IChatProject, IConversation, ProjectFileRef } from '@librechat/data-schemas';
-import type { TEndpointOption, TChatProjectsConfig } from 'librechat-data-provider';
+import { getProjectFileMode, projectFilesEnabled } from 'librechat-data-provider';
+import type {
+  IChatProject,
+  IConversation,
+  ProjectFileRef,
+  ProjectFileSummary,
+} from '@librechat/data-schemas';
+import type {
+  TEndpointOption,
+  TChatProjectsConfig,
+  TChatProjectFileMode,
+} from 'librechat-data-provider';
 import type { CanonicalProjectResource, GetProjectFiles } from './resources';
 import { PARTIAL_RESOLVED_CONVERSATION } from '../agents/conversationSymbols';
 import { resolveChatProjectResources } from './resources';
@@ -15,6 +24,11 @@ export interface ResolvedChatProjectContext {
   files: readonly ProjectFileRef[];
   /** `files` のうち、全文・画像のまま毎回渡すもの。並びは `files` に揃える。未設定は空と同じ。 */
   context_file_ids?: string[];
+  /** `files` のうち、名前と要約だけを渡し、中身はエージェントが必要なときに読むもの。 */
+  read_file_ids?: string[];
+  /** ファイルの要約。`getChatProjectContextKey` には含めない。裏で要約ができただけで、承認待ちの
+   *  ターンを再開できなくなるのを避けるため。 */
+  file_summaries?: readonly Pick<ProjectFileSummary, 'file_id' | 'text'>[];
   /** Owner-scoped canonical file metadata, with no extracted content. */
   resources: readonly CanonicalProjectResource[];
 }
@@ -27,7 +41,14 @@ export type ConversationSnapshot = Partial<IConversation> & {
 
 type ProjectSnapshot = Pick<
   IChatProject,
-  'user' | 'instructions' | 'contextRevision' | 'file_ids' | 'contributed' | 'context_file_ids'
+  | 'user'
+  | 'instructions'
+  | 'contextRevision'
+  | 'file_ids'
+  | 'contributed'
+  | 'context_file_ids'
+  | 'read_file_ids'
+  | 'file_summaries'
 > & {
   _id?: { toString(): string } | string;
   tenantId?: string | null;
@@ -112,6 +133,7 @@ export async function hydrateChatProjectContextResources(
     resources: await resolveChatProjectResources({
       files: context.files,
       context_file_ids: context.context_file_ids,
+      read_file_ids: context.read_file_ids,
       tenantId: tenantId ?? undefined,
       getProjectFiles,
     }),
@@ -273,20 +295,17 @@ export async function resolveChatProjectContext(
       ? project._id
       : (project._id?.toString() ?? projectId);
   const files = projectFilesEnabled(deps.projectsConfig) ? projectFileRefs(project) : [];
-  const contextIds = new Set(
-    Array.isArray(project.context_file_ids)
-      ? project.context_file_ids.filter((fileId): fileId is string => typeof fileId === 'string')
-      : [],
-  );
-  const context_file_ids = files
-    .map((file) => file.file_id)
-    .filter((fileId) => contextIds.has(fileId));
+  const idsIn = (mode: TChatProjectFileMode): string[] =>
+    files.map((file) => file.file_id).filter((id) => getProjectFileMode(project, id) === mode);
+  const context_file_ids = idsIn('context');
+  const read_file_ids = idsIn('read');
   const resources =
     includeResources === false
       ? []
       : await resolveChatProjectResources({
           files,
           context_file_ids,
+          read_file_ids,
           tenantId: tenantId ?? undefined,
           getProjectFiles: deps.getProjectFiles,
         });
@@ -302,6 +321,8 @@ export async function resolveChatProjectContext(
         : '',
     files,
     context_file_ids,
+    read_file_ids,
+    ...(read_file_ids.length > 0 && { file_summaries: project.file_summaries ?? [] }),
     resources,
   };
 }
@@ -312,13 +333,15 @@ export function getChatProjectContextKey(
   if (context == null) {
     return NO_CHAT_PROJECT_CONTEXT_KEY;
   }
+  /** 使っていないプロジェクトの鍵は、このモードができる前と同じにする。 */
+  const readKey = context.read_file_ids?.length ? `:${JSON.stringify(context.read_file_ids)}` : '';
   const resourceKey = context.resources.map((resource) => [
     resource.file_id,
     resource.identity,
     resource.availability,
     resource.version,
   ]);
-  return `chat-project:${context.projectId}:${context.contextRevision}:${JSON.stringify(context.files.map((file) => file.file_id))}:${JSON.stringify(context.context_file_ids ?? [])}:${JSON.stringify(resourceKey)}`;
+  return `chat-project:${context.projectId}:${context.contextRevision}:${JSON.stringify(context.files.map((file) => file.file_id))}:${JSON.stringify(context.context_file_ids ?? [])}${readKey}:${JSON.stringify(resourceKey)}`;
 }
 
 export function formatChatProjectInstructions(
