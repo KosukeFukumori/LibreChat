@@ -6093,7 +6093,7 @@
   "com_ui_project_files_use_context": "Always include them",
   "com_ui_project_files_use_read": "Read them when needed",
   "com_ui_project_files_help_default": "Files set to \"Default\" follow the project's default and change with it.",
-  "com_ui_project_files_help_read": "Files set to \"Read when needed\" pass only their names and summaries, and the assistant opens the pages it needs. That also works for scanned PDFs and images.",
+  "com_ui_project_files_help_read": "Files set to \"Read when needed\" pass only their names and summaries. When the assistant needs one, it gets the whole file, as a PDF, an image or text. A file too large for that is read page by page.",
   "com_ui_project_summary": "Summary",
   "com_ui_project_summary_title": "Summary of \"{{name}}\"",
   "com_ui_project_summary_help": "The assistant decides which files to open from their names and summaries.",

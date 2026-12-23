@@ -101,9 +101,13 @@ projects:
   #     - "^application/pdf$"
   #     - "^text/.*$"
   #   # Files set to "Read when needed": chats get only their names and summaries, and the agent
-  #   # opens the pages it needs with the `read_project_file` tool. Pages without text (scans)
-  #   # and image files are shown to the model as images. These are limits for one call.
+  #   # opens one with the `read_project_file` tool. The file is then attached whole, as "Always
+  #   # include" does. A file that is too large, or of a type the model does not take, is read by
+  #   # page instead, and pages without text (scans) are shown to the model as images. Everything
+  #   # below `wholeShare` limits one such call.
   #   read:
+  #     wholeShare: 0.5        # share of the model's context that files attached whole may take in
+  #                            # one reply (maximum 0.9; 0 always reads by page)
   #     maxPages: 10           # pages read at once (maximum 50)
   #     maxChars: 40000        # characters returned at once
   #     imageSize: 1568        # longest side in pixels of a page or image sent as an image

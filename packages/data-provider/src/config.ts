@@ -6502,9 +6502,15 @@ export const openIdDiscoverySchema = z.object({
 
 export type TOpenIdDiscoveryConfig = z.infer<typeof openIdDiscoverySchema>;
 
-/** 「必要なときに読む」資料を読むときの上限。PDF の処理は別プロセスで行い、時間とメモリも制限する。 */
+/**
+ * 「必要なときに読む」資料を開くときの上限。資料はそのまま丸ごと渡し、丸ごと渡せないときだけ
+ * ページに分けて読む。`wholeShare` 以外は、ページに分けて読むときの上限。
+ * PDF の処理は別プロセスで行い、時間とメモリも制限する。
+ */
 export const projectFileReadSchema = z
   .object({
+    /** 1 回の応答で丸ごと渡す資料が、モデルの文脈長のうち使ってよい割合。`0` ならいつもページに分ける。 */
+    wholeShare: z.number().min(0).max(0.9).default(0.5),
     /** 1 回に読めるページ数。テキストは一定の文字数を 1 ページとして数える。 */
     maxPages: z.number().int().positive().max(50).default(10),
     /** 1 回に返す文字数。 */
@@ -6593,7 +6599,7 @@ export const chatProjectsConfigSchema = z
         /** 「常に渡す」資料の合計が、この概算トークン数を超えるときに画面で確認を求める。
          *  既定は `DEFAULT_PROJECT_CONTEXT_CONFIRM_TOKENS`。 */
         contextConfirmTokens: z.number().int().positive().optional(),
-        /** 「必要なときに読む」資料を、エージェントが 1 回の呼び出しで読める量。 */
+        /** 「必要なときに読む」資料を、エージェントが開くときの上限。 */
         read: projectFileReadSchema.optional(),
         /** 「必要なときに読む」資料の要約を一度だけ作る小型モデル。未設定なら自動では作らない。 */
         summary: projectFileSummarySchema.optional(),

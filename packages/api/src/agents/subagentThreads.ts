@@ -97,6 +97,7 @@ import { getSafeErrorMetadata } from '~/utils/errors';
 import { recordPayload } from '~/telemetry/memory';
 import { InMemoryEventTransport } from '~/stream';
 import { aggregateEmittedUsage } from './usage';
+import { omitEnclosures } from './enclosure';
 
 const SCOPE_VERSION = 1;
 const DEFAULT_MAX_THREAD_DEPTH = 1;
@@ -552,7 +553,7 @@ function serializeTranscript(
     return undefined;
   }
   const started = performance.now();
-  const storedResult = mapChatMessagesToStoredMessages(resultMessages);
+  const storedResult = omitEnclosures(mapChatMessagesToStoredMessages(resultMessages));
   const storedResultJson = JSON.stringify(storedResult);
   const resultBytes = Buffer.byteLength(storedResultJson);
   recordPayload('child_transcript_result', resultBytes, performance.now() - started);

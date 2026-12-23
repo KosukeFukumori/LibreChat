@@ -134,6 +134,35 @@ export async function readText(
   return text.length > 0 ? text : null;
 }
 
+/** 丸ごと渡す資料の中身。PDF と画像は `parts`、文字のファイルは `text` に入る。 */
+export interface WholeFile {
+  parts: ProjectContextPart[];
+  text?: string;
+}
+
+/** 資料を、加工せずに丸ごと渡せる形にする。プロバイダーが受け付けない形式や、読めないファイルなら `null`。 */
+export async function readWholeFile(
+  file: ProjectFileRecord,
+  { encode, read }: { encode: ProjectContextEncoder; read?: ProjectContextReader },
+): Promise<WholeFile | null> {
+  const kind = getKind(file);
+  if (kind === 'image' || kind === 'pdf') {
+    const parts = await encode(toContextFile(file, 'provider'));
+    if (parts.length > 0) {
+      return { parts };
+    }
+    /* PDF を受け付けないプロバイダーでも、抽出済みの文字があればそれを渡す。 */
+    if (typeof file.text !== 'string' || file.text.length === 0) {
+      return null;
+    }
+  }
+  if (kind == null) {
+    return null;
+  }
+  const text = await readText(file, read);
+  return text == null ? null : { parts: [], text };
+}
+
 /**
  * 「常に渡す」資料のメッセージを作る。資料がなければ `null`。
  *
@@ -175,29 +204,15 @@ export async function buildProjectContextMessage({
   /* 並びは `file_ids` の順で固定し、毎回同じ内容にしてプロンプトキャッシュを効かせる。 */
   const files = fileIds.map((fileId) => byId.get(fileId));
 
-  type Entry = { file: ProjectFileRecord; parts: ProjectContextPart[]; text?: string };
+  type Entry = WholeFile & { file: ProjectFileRecord };
   const results = await Promise.all(
     files.map(async (file): Promise<Entry | null> => {
       if (file == null || getChatProjectFileAvailability(file, 'context') !== 'ready') {
         return null;
       }
-      const kind = getKind(file);
       try {
-        if (kind === 'image' || kind === 'pdf') {
-          const parts = await encode(toContextFile(file, 'provider'));
-          if (parts.length > 0) {
-            return { file, parts };
-          }
-          /* PDF を受け付けないプロバイダーでも、抽出済みの文字があればそれを渡す。 */
-          if (typeof file.text !== 'string' || file.text.length === 0) {
-            return null;
-          }
-        }
-        if (kind == null) {
-          return null;
-        }
-        const text = await readText(file, read);
-        return text == null ? null : { file, parts: [], text };
+        const content = await readWholeFile(file, { encode, read });
+        return content && { file, ...content };
       } catch (error) {
         logger.warn(
           `[projectContext] Skipped unreadable project file ${file.file_id}`,

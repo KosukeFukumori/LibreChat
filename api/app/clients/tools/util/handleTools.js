@@ -100,6 +100,7 @@ const { getFileStrategy } = require('~/server/utils/getFileStrategy');
 const { determineFileType } = require('~/server/utils/files');
 const { getRetentionExpiry } = require('~/server/services/Files/retention');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
+const { encodeAndFormat } = require('~/server/services/Files/images/encode');
 const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
 const { getEndpointModelsConfig } = require('~/server/controllers/ModelController');
@@ -130,6 +131,7 @@ const resolveArtifactTool = createArtifactToolResolver({
 });
 
 const resolveProjectFileTool = createProjectFileToolResolver({
+  encodeImages: encodeAndFormat,
   getProjectFiles,
   getStrategyFunctions,
 });
@@ -379,7 +381,13 @@ const loadTools = async ({
     const { req, toolRegistry } = options;
     const markerTool =
       resolveAgentBuilderTool({ tool, req, agentId: agent?.id, toolRegistry }) ??
-      resolveProjectFileTool({ tool, req, toolRegistry }) ??
+      resolveProjectFileTool({
+        tool,
+        req,
+        toolRegistry,
+        context: options.provisionContext,
+        contexts: options.provisionContexts,
+      }) ??
       resolveArtifactTool({
         tool,
         req,
