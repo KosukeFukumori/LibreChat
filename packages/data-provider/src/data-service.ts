@@ -1,6 +1,26 @@
 import { isAxiosError } from 'axios';
 import type { AxiosResponse } from 'axios';
 import type {
+  AgentChannel,
+  ActivateAgentChannel,
+  SlackChannelManifest,
+  SlackAppPage,
+  SlackAppRegistration,
+  ConfigureSlackApp,
+  SlackWorkspaceStatus,
+  SlackBotManagers,
+  SlackBotManager,
+  SlackWorkspaceConnect,
+  SlackWorkspaceDetail,
+  SlackWorkspaceRoutePage,
+  SlackWorkspaceRouteStatus,
+  SetSlackWorkspaceRoute,
+  SlackChannelOptions,
+  SlackWorkspaceRoutes,
+  AssignSlackWorkspaceRoute,
+  RemoveSlackWorkspaceRoute,
+} from './types/channels';
+import type {
   ConnectionInstallRequest,
   ConnectionBindRequest,
   ConnectionMarkRequest,
@@ -17,22 +37,6 @@ import type {
   EventSources,
   EventSource,
 } from './types/connections';
-import type {
-  AgentChannel,
-  ActivateAgentChannel,
-  SlackChannelManifest,
-  SlackAppPage,
-  SlackAppRegistration,
-  ConfigureSlackApp,
-  SlackWorkspaceStatus,
-  SlackBotManagers,
-  SlackBotManager,
-  SlackWorkspaceConnect,
-  SlackWorkspaceDetail,
-  SlackWorkspaceRoutePage,
-  SlackWorkspaceRouteStatus,
-  SetSlackWorkspaceRoute,
-} from './types/channels';
 import type {
   SubscriptionCreateInput,
   SubscriptionUpdateInput,
@@ -470,6 +474,44 @@ export function disconnectSlackWorkspace(workspaceId: string, revision: string):
 
 export function removeSlackWorkspace(workspaceId: string, revision: string): Promise<void> {
   return request.post(`${endpoints.slackWorkspaces(workspaceId)}/remove`, { revision });
+}
+
+export function getSlackWorkspaceChannels(
+  workspaceId: string,
+  query?: string,
+): Promise<SlackChannelOptions> {
+  return request.get(
+    `${endpoints.slackWorkspaces(workspaceId)}/channels${query ? `?q=${encodeURIComponent(query)}` : ''}`,
+  );
+}
+
+export function sendSlackWorkspaceTest(workspaceId: string): Promise<void> {
+  return request.post(`${endpoints.slackWorkspaces(workspaceId)}/test`, {});
+}
+
+export function getSlackWorkspaceRoutes(
+  workspaceId: string,
+  cursor?: string,
+): Promise<SlackWorkspaceRoutes> {
+  return request.get(
+    `${endpoints.slackWorkspaces(workspaceId)}/routes${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`,
+  );
+}
+
+export function assignSlackWorkspaceRoute(
+  workspaceId: string,
+  input: AssignSlackWorkspaceRoute,
+): Promise<{ revision: string }> {
+  return request.put(`${endpoints.slackWorkspaces(workspaceId)}/routes`, input);
+}
+
+export function removeSlackWorkspaceRoute(
+  workspaceId: string,
+  input: RemoveSlackWorkspaceRoute,
+): Promise<void> {
+  return request.deleteWithOptions(`${endpoints.slackWorkspaces(workspaceId)}/routes`, {
+    data: input,
+  });
 }
 
 export function cancelSlackWorkspaceInstall(flowId: string): Promise<void> {
@@ -1303,6 +1345,9 @@ export const deleteAgent = ({ agent_id }: m.DeleteAgentBody): Promise<void> => {
 export const getModelSpecHandoffs = (): Promise<ag.ModelSpecHandoffTarget[]> =>
   request.get(endpoints.agents({ path: 'handoff-targets' }));
 
+export const getA2AAgent = (id: string): Promise<ag.A2AAgentSummary> =>
+  request.get(endpoints.agents({ path: `a2a/${encodeURIComponent(id)}` }));
+
 export const listAgents = (params: ag.AgentListParams): Promise<ag.AgentListResponse> => {
   return request.get(
     endpoints.agents({
@@ -1524,6 +1569,18 @@ export const deleteMCPServer = async (serverName: string): Promise<{ success: bo
 export const importConversationsFile = (data: FormData): Promise<t.TImportResponse> => {
   return request.postMultiPart(endpoints.importConversation(), data);
 };
+
+export const inspectConversationExport = (data: FormData): Promise<t.ConversationImportJob> =>
+  request.postMultiPart(endpoints.conversationImportJobs(), data);
+
+export const getConversationImport = (): Promise<{ job: t.ConversationImportJob | null }> =>
+  request.get(endpoints.conversationImportJobs());
+
+export const updateConversationImport = (
+  id: string,
+  action: t.ConversationImportAction,
+): Promise<{ job: t.ConversationImportJob | null }> =>
+  request.post(endpoints.conversationImportJob(id), { action });
 
 export const uploadAvatar = (data: FormData): Promise<f.AvatarUploadResponse> => {
   return request.postMultiPart(endpoints.avatar(), data);
@@ -2467,6 +2524,12 @@ export function uploadSkillFile(skillId: string, formData: FormData): Promise<sk
  * archive, creates the skill from SKILL.md, and persists all additional files.
  * Single HTTP request — no client-side zip processing needed.
  */
+export function importGitHubSkill(
+  input: sk.GitHubSkillSource,
+): Promise<sk.TSkill | sk.GitHubSkillChoices> {
+  return request.post(endpoints.importGitHubSkill(), input);
+}
+
 export function importSkill(formData: FormData): Promise<sk.TSkill> {
   return request.postMultiPart(endpoints.importSkill(), formData);
 }

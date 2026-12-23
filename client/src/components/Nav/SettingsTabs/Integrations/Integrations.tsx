@@ -51,7 +51,6 @@ import { setups } from './setups';
 import Webhooks from './Webhooks';
 import Detail from './Detail';
 import { cn } from '~/utils';
-import './langfuse.css';
 
 type Key =
   | IntegrationDialog
@@ -540,6 +539,7 @@ export default function Integrations() {
       )}
       {canList && access.data != null && (
         <Webhooks
+          viewerId={user?.id}
           open={open === 'webhook'}
           access={access.data}
           onOpenChange={close}

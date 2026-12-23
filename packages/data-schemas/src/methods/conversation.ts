@@ -13,7 +13,7 @@ import type {
   Types,
   UpdateQuery,
 } from 'mongoose';
-import type { CodeApprovalMode } from 'librechat-data-provider';
+import type { CodeApprovalMode, TConversationChannel } from 'librechat-data-provider';
 import type { ClientSession, QueryOptions } from 'mongoose';
 import type { SearchParams } from 'meilisearch';
 import type {
@@ -87,6 +87,8 @@ import { durableWrite } from '~/utils/durability';
 import logger from '~/config/winston';
 
 const CHAT_PUBLICATION_FIELDS = [
+  'importDigest',
+  'importState',
   'chatWriteReservations',
   'chatPublishedTickets',
   'chatMembershipRevision',
@@ -127,6 +129,8 @@ const LANE_PRIVATE_FIELDS = [
   'codeRunGrant',
   'codeRestoreCommit',
   'codeRestoredLane',
+  /* Written once by the channel service through `stampConvoChannel`. */
+  'channel',
 ] as const;
 
 /** Written only by `setConvoContextAnchor`; may hold memory text. */
@@ -441,7 +445,7 @@ type ConversationProjection = {
 };
 
 export interface ConversationMethods extends ReturnType<typeof createChatPublicationMethods> {
-  getConvoFiles(conversationId: string): Promise<string[]>;
+  getConvoFiles(conversationId: string, user?: string): Promise<string[]>;
   searchConversation(
     conversationId: string,
     fieldsToSelect?: string | null,
@@ -523,6 +527,12 @@ export interface ConversationMethods extends ReturnType<typeof createChatPublica
     pinned: boolean,
   ): Promise<IConversation | null>;
   getConvoExcludedFiles(conversationId: string, user?: string): Promise<string[]>;
+  /** Marks the channel thread a conversation came from; false when it carries a mark already. */
+  stampConvoChannel(
+    user: string,
+    conversationId: string,
+    channel: TConversationChannel,
+  ): Promise<boolean>;
   setConvoFileExclusion(
     user: string,
     conversationId: string,
@@ -618,7 +628,10 @@ export interface ConversationMethods extends ReturnType<typeof createChatPublica
       | { codeEnvironmentMode: 'without_attached'; codeWorkspaces?: undefined }
     ),
   ): Promise<IConversation | null>;
-  bulkSaveConvos(conversations: Array<Record<string, unknown>>): Promise<unknown>;
+  bulkSaveConvos(
+    conversations: Array<Record<string, unknown>>,
+    importDigest?: string,
+  ): Promise<unknown>;
   getConvosByCursor(
     user: string,
     options?: {
@@ -2675,13 +2688,16 @@ export function createConversationMethods(
 
   /**
    * Searches for a conversation by conversationId and returns associated file ids.
+   * With `user`, none for a conversation that is not theirs.
    */
-  async function getConvoFiles(conversationId: string): Promise<string[]> {
+  async function getConvoFiles(conversationId: string, user?: string): Promise<string[]> {
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      return (
-        (await Conversation.findOne({ conversationId }, 'files').lean<IConversation>())?.files ?? []
-      );
+      const conversation = await Conversation.findOne(
+        user == null ? { conversationId } : { conversationId, user },
+        'files',
+      ).lean<IConversation>();
+      return conversation?.files ?? [];
     } catch (error) {
       logger.error('[getConvoFiles] Error getting conversation files', error);
       throw new Error('Error getting conversation files');
@@ -3394,6 +3410,7 @@ export function createConversationMethods(
       }
 
       /** Reuse the saved row's chat type when callers omit it, preserving existing deadlines. */
+      let backfilledExpiredAt = false;
       if (
         interfaceConfig?.retentionMode === RetentionMode.ALL &&
         interfaceConfig.generalChatRetention !== undefined &&
@@ -3422,6 +3439,7 @@ export function createConversationMethods(
         );
         if (result.modifiedCount > 0) {
           conversation.expiredAt = deadline;
+          backfilledExpiredAt = true;
         }
       }
 
@@ -3498,6 +3516,8 @@ export function createConversationMethods(
           if (conversation.chatProjectId) {
             const isRetentionVisibilityUpdate =
               typeof update.isTemporary === 'boolean' ||
+              update.expiredAt !== undefined ||
+              backfilledExpiredAt ||
               Object.prototype.hasOwnProperty.call(convo, 'expiredAt') ||
               Object.prototype.hasOwnProperty.call(unsetFields, 'isTemporary') ||
               Object.prototype.hasOwnProperty.call(unsetFields, 'expiredAt');
@@ -3662,6 +3682,24 @@ export function createConversationMethods(
       logger.error('[getConvoExcludedFiles] Error getting excluded files', error);
       throw new Error('Error getting excluded files');
     }
+  }
+
+  /**
+   * Marks the channel thread a conversation came from. Only the first stamp lands, so a later
+   * turn in another thread cannot move it, and `timestamps: false` keeps the sidebar order.
+   */
+  async function stampConvoChannel(
+    user: string,
+    conversationId: string,
+    channel: TConversationChannel,
+  ): Promise<boolean> {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const result = await Conversation.updateOne(
+      { conversationId, user, channel: { $exists: false } },
+      { $set: { channel } },
+      { timestamps: false },
+    );
+    return result.modifiedCount === 1;
   }
 
   /**
@@ -4252,7 +4290,10 @@ export function createConversationMethods(
   /**
    * Saves multiple conversations in bulk.
    */
-  async function bulkSaveConvos(conversations: Array<Record<string, unknown>>) {
+  async function bulkSaveConvos(
+    conversations: Array<Record<string, unknown>>,
+    importDigest?: string,
+  ) {
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
       await holdRows(
@@ -4382,6 +4423,7 @@ export function createConversationMethods(
               $set: meiliStamp ? { ...sanitized, ...meiliStamp } : sanitized,
               $setOnInsert: {
                 initial_agent_id: null,
+                ...(importDigest && { importDigest, importState: 'pending' }),
                 ...(codeEnvironmentMode != null && { codeEnvironmentMode }),
                 ...(codeWorkspaces != null && { codeWorkspaces }),
               },
@@ -4758,7 +4800,7 @@ export function createConversationMethods(
       sortObj._id = sortOrder;
 
       const fields =
-        'conversationId endpoint title expiredAt retentionDeadline titleSetByUser titleRevision createdAt updatedAt archivedAt isArchived user model agent_id spec iconURL chatProjectId pinned lastResponseAt lastResponseMessageId lastResponseIsManual isMarkedUnread lastSeenAt codeEnvironmentMode codeWorkspaces';
+        'conversationId endpoint title expiredAt retentionDeadline titleSetByUser titleRevision createdAt updatedAt archivedAt isArchived user model agent_id spec iconURL chatProjectId pinned lastResponseAt lastResponseMessageId lastResponseIsManual isMarkedUnread lastSeenAt codeEnvironmentMode codeWorkspaces channel';
       let convos: IConversation[];
       if (sharedOnly || hasFiles) {
         // DocumentDB 5.0 cannot correlate a lookup. Stream the sorted candidates and
@@ -5619,6 +5661,7 @@ export function createConversationMethods(
           chatProjectId: 1,
           createdAt: 1,
           updatedAt: 1,
+          expiredAt: 1,
           lastResponseMessageId: 1,
         },
       );
@@ -5667,6 +5710,7 @@ export function createConversationMethods(
     getConvoCodeApprovalMode,
     recordTurnCodeApprovalMode,
     getConvoExcludedFiles,
+    stampConvoChannel,
     setConvoFileExclusion,
     appendConvoMessageReference,
     getConvoCodeEnvironmentDecision,

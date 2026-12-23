@@ -20,8 +20,10 @@ export * from './errors';
 export * from './runSteps';
 /* ui parts */
 export * from './parts';
+export * from './a2a';
 export * from './reasoning';
 export * from './toolTiming';
+export * from './toolDispatch';
 export * from './tracking';
 /* artifacts  */
 export * from './artifacts';
@@ -96,6 +98,8 @@ export {
   loginPage,
   registerPage,
   apiBaseUrl,
+  resolveAppUrl,
+  isAppPagePath,
   chatResume,
   fixedScheduleStream,
   fixedScheduleRunStream,

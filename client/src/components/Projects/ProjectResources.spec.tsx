@@ -137,7 +137,6 @@ jest.mock('~/hooks', () => ({
       com_ui_search_files: 'Search files',
       com_ui_project_file_processing: 'Processing',
       com_ui_project_file_failed: 'Upload failed',
-      com_ui_project_file_ready: 'Ready',
       com_ui_project_file_unavailable: 'Unavailable',
       com_ui_project_file_attach_error: 'Could not add this file',
       com_ui_project_file_remove_error: 'Could not remove this file',
@@ -145,9 +144,7 @@ jest.mock('~/hooks', () => ({
       com_ui_project_file_excess: `Could not add ${options?.count ?? ''} selected file(s)`,
       com_ui_project_files_error: 'Could not load project files',
       com_ui_project_file_usage: `${(options as { used?: string } | undefined)?.used ?? ''} of ${(options as { limit?: string } | undefined)?.limit ?? ''}`,
-      com_ui_project_file_details: `View details for ${options?.name ?? ''}`,
       com_ui_project_no_eligible_files: 'No eligible indexed files',
-      com_ui_project_remove_file: `Remove ${options?.name ?? ''} from project`,
       com_ui_project_dismiss_upload: `Dismiss ${options?.name ?? ''} upload`,
       com_ui_retry: 'Retry',
       com_ui_loading: 'Loading',
@@ -791,8 +788,8 @@ describe('ProjectResources', () => {
     fireEvent.change(screen.getByTestId('project-upload-input'), {
       target: {
         files: [
-          new File(['x'], 'deck.pptx', {
-            type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          new File(['x'], 'deck.potx', {
+            type: 'application/vnd.openxmlformats-officedocument.presentationml.template',
           }),
         ],
       },

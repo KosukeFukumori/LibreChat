@@ -1003,7 +1003,10 @@ class BaseClient {
     const transactionsConfig = getTransactionsConfig(appConfig);
     let completionResult;
     try {
-      if (supportsBalanceCheck[this.options.endpointType ?? this.options.endpoint]) {
+      if (
+        supportsBalanceCheck[this.options.endpointType ?? this.options.endpoint] &&
+        this.isUnbilled?.() !== true
+      ) {
         await balanceReservations.track(
           runBalance.admitTurn({
             req: this.options.req,
@@ -1048,6 +1051,7 @@ class BaseClient {
     const langfuseTraceFields = isAgentResponse
       ? await getLangfuseTraceMessageFields(appConfig, responseMessageId, {
           isTemporary: isTemporaryTurn(this.options.req),
+          agentId: this.options.agent?.id,
         })
       : undefined;
 

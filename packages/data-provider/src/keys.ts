@@ -6,6 +6,8 @@ export enum QueryKeys {
   discordBinding = 'discordBinding',
   discordGuilds = 'discordGuilds',
   slackWorkspaces = 'slackWorkspaces',
+  slackWorkspaceChannels = 'slackWorkspaceChannels',
+  slackWorkspaceRoutes = 'slackWorkspaceRoutes',
   agentChannelWorkspaceRoutes = 'agentChannelWorkspaceRoutes',
   agentChannelWorkspaceTarget = 'agentChannelWorkspaceTarget',
   messages = 'messages',
@@ -18,6 +20,7 @@ export enum QueryKeys {
   sharedMessages = 'sharedMessages',
   sharedStartupConfig = 'sharedStartupConfig',
   sharedLinks = 'sharedLinks',
+  conversationImport = 'conversationImport',
   allConversations = 'allConversations',
   archivedConversations = 'archivedConversations',
   pinnedConversations = 'pinnedConversations',
@@ -99,6 +102,7 @@ export enum QueryKeys {
   randomPrompts = 'randomPrompts',
   agentCategories = 'agentCategories',
   modelSpecHandoffs = 'modelSpecHandoffs',
+  a2aAgent = 'a2aAgent',
   marketplaceAgents = 'marketplaceAgents',
   listings = 'listings',
   listing = 'listing',
@@ -220,6 +224,7 @@ export const DynamicQueryKeys = {
 } as const;
 
 export enum MutationKeys {
+  conversationImport = 'conversationImport',
   publishListing = 'publishListing',
   publishListingVersion = 'publishListingVersion',
   moderateListing = 'moderateListing',
@@ -240,6 +245,8 @@ export enum MutationKeys {
   purgeFile = 'purgeFile',
   slackApps = 'slackApps',
   slackWorkspaces = 'slackWorkspaces',
+  slackWorkspaceTest = 'slackWorkspaceTest',
+  slackWorkspaceRoutes = 'slackWorkspaceRoutes',
   agentChannelWorkspaceRoutes = 'agentChannelWorkspaceRoutes',
   approveCodeSetup = 'approveCodeSetup',
   denyCodeSetup = 'denyCodeSetup',
@@ -342,6 +349,7 @@ export enum MutationKeys {
   labelArtifactVersion = 'labelArtifactVersion',
   /* Skill mutations from the original UI PR — tree/node operations are
    * phase 2 and currently stubbed in the data-service layer. */
+  importGitHubSkill = 'importGitHubSkill',
   createSkillNode = 'createSkillNode',
   updateSkillNode = 'updateSkillNode',
   deleteSkillNode = 'deleteSkillNode',

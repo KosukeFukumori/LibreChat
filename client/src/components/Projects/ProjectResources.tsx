@@ -3,6 +3,8 @@ import { v4 } from 'uuid';
 import * as Ariakit from '@ariakit/react';
 import { useTranslation } from 'react-i18next';
 import {
+  Eye,
+  Trash,
   Folder,
   File as FileGlyph,
   FileImage,
@@ -26,6 +28,7 @@ import {
   InfoHoverCard,
   OGDialog,
   Skeleton,
+  TooltipAnchor,
   labelVariants,
   OGDialogTemplate,
   useToastContext,
@@ -70,9 +73,11 @@ import {
   useUpdateProjectFileModesMutation,
   useUploadFileMutation,
 } from '~/data-provider';
+import FilePreviewDialog, {
+  getDisplayType,
+} from '~/components/Chat/Messages/Content/FilePreviewDialog';
 import { useAgentCapabilities, useGetAgentsConfig, useHasAccess, useLocalize } from '~/hooks';
 import { OverflowTooltip, Refresh, ScrollSentinel, useRefresh } from '~/components/ui';
-import { getDisplayType } from '~/components/Chat/Messages/Content/FilePreviewDialog';
 import { CatalogContent } from '~/components/Chat/Input/Composer/Catalog';
 import { NotificationSeverity, type LocalizeFunction } from '~/common';
 import FileGrid from '~/components/Chat/Input/Composer/Files';
@@ -82,6 +87,7 @@ import { formatProjectCount } from './format';
 import { formatFileSize } from '~/utils';
 
 type ProjectResourcesProps = {
+  headingId?: string;
   project: { _id: string; fileCount?: number; owner?: string };
   /** Whether the person may add and remove files; everybody here may open them. */
   canEdit?: boolean;
@@ -247,7 +253,11 @@ const pickMode = (
   return usable.includes(preferred) ? preferred : usable[0];
 };
 
-export default function ProjectResources({ project, canEdit = true }: ProjectResourcesProps) {
+export default function ProjectResources({
+  project,
+  canEdit = true,
+  headingId = 'project-resources-heading',
+}: ProjectResourcesProps) {
   const localize = useLocalize();
   const { i18n } = useTranslation();
   const locale = i18n?.language || undefined;
@@ -296,7 +306,10 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
   const fileMenuId = useId();
   const [isFileMenuOpen, setIsFileMenuOpen] = useState(false);
   const [isPickerOpen, setIsPickerOpen] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<TChatProjectFile | null>(null);
+  const [selection, setSelection] = useState<{
+    file: TChatProjectFile;
+    action: 'preview' | 'remove';
+  } | null>(null);
   const [pickerSearch, setPickerSearch] = useState('');
   const deferredPickerSearch = useDeferredValue(pickerSearch);
   const [uploading, setUploading] = useState<UploadState[]>([]);
@@ -663,6 +676,7 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
     }
   };
 
+  const selectedFile = selection?.file;
   const activeFile = selectedFile
     ? (projectFiles?.find((candidate) => candidate.file_id === selectedFile.file_id) ??
       selectedFile)
@@ -705,13 +719,13 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
   const totalShownCount = fileCount + uploading.filter((u) => u.status === 'processing').length;
 
   return (
-    <section className="flex min-w-0 flex-col gap-3" aria-labelledby="project-resources-heading">
+    <section className="flex min-w-0 flex-col gap-3" aria-labelledby={headingId}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <h2
             ref={headingRef}
             tabIndex={-1}
-            id="project-resources-heading"
+            id={headingId}
             className={cn(labelVariants({ variant: 'section' }), 'outline-hidden')}
           >
             {localize('com_ui_project_files')}
@@ -745,7 +759,6 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                   ref={addButtonRef}
                   aria-label={localize('com_ui_project_add_files')}
                   disabled={!hasFileCapacity || uploadFile.isLoading || addFile.isLoading}
-                  className="aria-expanded:bg-surface-hover"
                   render={<Button type="button" variant="ghost" size="sm" />}
                 >
                   <Plus className="size-3.5" aria-hidden="true" />
@@ -773,7 +786,7 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
       </div>
 
       {canEdit && searchAvailable && (
-        <div className="mb-3 flex items-center gap-2">
+        <div className="flex items-center gap-2">
           <span className="text-text-secondary text-xs" id={`${fileMenuId}-mode`}>
             {localize('com_ui_project_file_add_as')}
           </span>
@@ -793,8 +806,8 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
         <p
           className={
             contextTotal > confirmTokens
-              ? 'text-text-warning mb-3 text-xs'
-              : 'text-text-secondary mb-3 text-xs'
+              ? 'text-text-warning text-xs'
+              : 'text-text-secondary text-xs'
           }
           role="note"
         >
@@ -804,7 +817,7 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
         </p>
       )}
       {canEdit && unusedFiles.length > 0 && (
-        <Alert variant="warning" icon={false} role="note" className="mb-3">
+        <Alert variant="warning" icon={false} role="note">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>{localize('com_ui_project_files_unused', { count: unusedFiles.length })}</span>
             {convertibleUnused.length > 0 && (
@@ -948,7 +961,7 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                 );
               })}
               {projectFiles?.map((file) => {
-                const displayName = file.filename ?? file.file_id;
+                const displayName = file.filename || localize('com_files_unnamed');
                 const typeLabel = getDisplayType(localize, file.type, file.filename);
                 const sizeLabel =
                   typeof file.bytes === 'number' ? formatFileSize(file.bytes) : null;
@@ -964,52 +977,38 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                   <div
                     key={file.file_id}
                     role="listitem"
-                    className="hover:bg-surface-hover flex items-center gap-2 rounded-lg pe-1 transition-colors"
+                    className="flex min-w-0 items-center gap-3 rounded-lg px-2 py-1.5"
                   >
-                    <Button
-                      type="button"
-                      variant="row-content"
-                      className="h-auto min-w-0 flex-1"
-                      aria-label={localize('com_ui_project_file_details', { name: displayName })}
-                      onClick={(event) => {
-                        fileTriggerRef.current = event.currentTarget;
-                        setSelectedFile(file);
-                      }}
-                    >
-                      <span className="flex w-full min-w-0 items-center gap-3 py-1.5">
-                        <FileKindIcon
-                          mimeType={file.type}
-                          filename={file.filename}
-                          className="text-text-secondary size-4 shrink-0"
-                        />
-                        <span className="min-w-0 flex-1">
-                          <OverflowTooltip
-                            description={displayName}
-                            side="top"
-                            render={
-                              <span
-                                data-overflow-target=""
-                                dir="auto"
-                                className="text-text-primary block truncate text-start text-sm font-normal"
-                              >
-                                {displayName}
-                              </span>
-                            }
-                          />
-                          {meta ? (
-                            <span className="text-text-secondary block truncate text-start text-xs tabular-nums">
-                              {meta}
-                            </span>
-                          ) : null}
+                    <FileKindIcon
+                      mimeType={file.type}
+                      filename={file.filename}
+                      className="text-text-secondary size-4 shrink-0"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <OverflowTooltip
+                        description={displayName}
+                        side="top"
+                        render={
+                          <span
+                            data-overflow-target=""
+                            dir="auto"
+                            className="text-text-primary block truncate text-start text-sm font-normal"
+                          >
+                            {displayName}
+                          </span>
+                        }
+                      />
+                      {meta ? (
+                        <span className="text-text-secondary block truncate text-start text-xs tabular-nums">
+                          {meta}
                         </span>
-                        {!isReady && (
-                          <Chip tone="error" size="sm" shape="round">
-                            {localize('com_ui_project_file_unavailable')}
-                          </Chip>
-                        )}
-                      </span>
-                    </Button>
-                    {/* 行のボタンの中に置くと操作要素が入れ子になるので、モードの切替は行の外に置く。 */}
+                      ) : null}
+                    </span>
+                    {!isReady && (
+                      <Chip tone="error" size="sm" shape="round">
+                        {localize('com_ui_project_file_unavailable')}
+                      </Chip>
+                    )}
                     {canChooseMode && (
                       <Dropdown
                         value={file.mode}
@@ -1034,6 +1033,48 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
                         {statusLabel(localize, file, searchAvailable)}
                       </span>
                     )}
+                    <div className="flex shrink-0 items-center">
+                      {isReady && (
+                        <TooltipAnchor
+                          description={localize('com_ui_preview')}
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={localize('com_ui_composer_preview_file', {
+                                0: displayName,
+                              })}
+                              onClick={(event) => {
+                                fileTriggerRef.current = event.currentTarget;
+                                setSelection({ file, action: 'preview' });
+                              }}
+                            >
+                              <Eye className="size-4" aria-hidden="true" />
+                            </Button>
+                          }
+                        />
+                      )}
+                      {canEdit && (
+                        <TooltipAnchor
+                          description={localize('com_ui_delete')}
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={localize('com_ui_delete_var', { 0: displayName })}
+                              onClick={(event) => {
+                                fileTriggerRef.current = event.currentTarget;
+                                setSelection({ file, action: 'remove' });
+                              }}
+                            >
+                              <Trash className="size-4" aria-hidden="true" />
+                            </Button>
+                          }
+                        />
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -1042,20 +1083,30 @@ export default function ProjectResources({ project, canEdit = true }: ProjectRes
         </>
       )}
 
-      <ProjectFileDialog
-        open={selectedFile != null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) {
-            setSelectedFile(null);
-          }
-        }}
-        projectId={project._id}
-        file={activeFile}
-        onRemove={canEdit ? remove : undefined}
-        isRemoving={removeFile.isLoading}
-        triggerRef={fileTriggerRef}
-        fallbackTriggerRef={focusFallback}
-      />
+      {selection?.action === 'preview' && activeFile?.availability === 'ready' && (
+        <FilePreviewDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setSelection(null);
+          }}
+          fileName={activeFile.filename || localize('com_files_unnamed')}
+          fileId={activeFile.file_id}
+          fileType={activeFile.type}
+          fileSize={activeFile.bytes}
+          projectId={project._id}
+          triggerRef={fileTriggerRef}
+        />
+      )}
+      {canEdit && selection?.action === 'remove' && activeFile && (
+        <ProjectFileDialog
+          onClose={() => setSelection(null)}
+          file={activeFile}
+          onRemove={remove}
+          isRemoving={removeFile.isLoading}
+          triggerRef={fileTriggerRef}
+          fallbackTriggerRef={focusFallback}
+        />
+      )}
 
       <OGDialog
         open={isPickerOpen}

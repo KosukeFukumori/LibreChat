@@ -22,6 +22,7 @@ import type {
 import type { QueryFilter, PipelineStage, SortOrder, Model } from 'mongoose';
 import type {
   IMongoFile,
+  StoredBlobFile,
   RunArtifactFile,
   ResponseArtifactFile,
   ResponseArtifactQuery,
@@ -41,11 +42,11 @@ import { buildCursorPredicate, decodeFileCursor, encodeFileCursor } from './file
 import { matchProjectFiles, projectFileRefs } from '~/utils/projectFiles';
 import { fileContentUpdate, writesFileContent } from './fileContent';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { escapeRegExp, matchStoredURL } from '~/utils/string';
 import { readResponseArtifactCatalog } from './artifacts';
 import { detachPurgedMessageFile } from './messageFiles';
 import { createFileTrashMethods } from './fileTrash';
 import { releaseHeldFiles } from './retentionFiles';
-import { escapeRegExp } from '~/utils/string';
 import logger from '../config/winston';
 
 /** A loaded file record, named by the fields that identify it: `file_id` is not unique alone. */
@@ -598,6 +599,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     limit?: number | null,
     options?: { includeTrashed?: boolean },
   ) => Promise<IMongoFile[] | null>;
+  getAzureFiles: (userId: string, urls: string[]) => Promise<StoredBlobFile[]>;
   getProjectFiles: (options: ProjectFilesOptions) => Promise<ProjectFileRecord[]>;
   getAvailableProjectFiles: (
     options: AvailableProjectFilesOptions,
@@ -884,6 +886,26 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     }
     return await query.sort(sortOptions).lean<IMongoFile[]>();
   }
+
+  /** A user's live Azure files stored at one of these blob URLs, whatever query each was saved with. */
+  async function getAzureFiles(userId: string, urls: string[]): Promise<StoredBlobFile[]> {
+    const files = await getFiles(
+      {
+        user: userId,
+        source: FileSources.azure_blob,
+        filepath: { $in: urls.map(matchStoredURL) },
+      },
+      null,
+      { file_id: 1, user: 1, tenantId: 1, filepath: 1 },
+    );
+    return (files ?? []).map(({ file_id, user, tenantId, filepath }) => ({
+      file_id,
+      user: user.toString(),
+      tenantId,
+      filepath,
+    }));
+  }
+
   async function listCatalogFiles({
     userId,
     tenantId,
@@ -2669,6 +2691,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     readResponseArtifacts: (scope, query) => readResponseArtifactCatalog(mongoose, scope, query),
     findFileById,
     getFiles,
+    getAzureFiles,
     listCatalogFiles,
     listFilesPage,
     getProjectFiles,

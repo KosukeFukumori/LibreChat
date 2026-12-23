@@ -140,6 +140,8 @@ export * from './codeFilesSession';
 export * from './run';
 export * from './loop';
 export * from './fading';
+export * from './contextMeta';
+export * from './a2a';
 export * from './publication';
 export * from './runtime';
 export * from './sdk';
@@ -185,6 +187,7 @@ export * from './toolTiming';
 export * from './remote';
 export * from './queuedTurns';
 export * from './queuedTurnHttp';
+export { createQueuedSessionMiddleware } from './queuedSession';
 export * from './files/index';
 export { captureAuthoredSkills, restoreAuthoredSkills } from './authored';
 

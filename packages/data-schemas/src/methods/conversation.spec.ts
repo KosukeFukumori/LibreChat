@@ -3693,6 +3693,31 @@ describe('Conversation Operations', () => {
     });
   });
 
+  describe('stampConvoChannel', () => {
+    it('keeps the first Slack mark and lists it, past later stamps and ordinary saves', async () => {
+      const { conversationId } = mockConversationData;
+      const first = { provider: 'slack' as const, teamId: 'T1', channelId: 'C1', name: 'general' };
+      await saveConvo(mockCtx, mockConversationData);
+
+      expect(await methods.stampConvoChannel('user123', conversationId, first)).toBe(true);
+      expect(
+        await methods.stampConvoChannel('user123', conversationId, { ...first, channelId: 'C2' }),
+      ).toBe(false);
+      await saveConvo(
+        mockCtx,
+        { ...mockConversationData, channel: { ...first, channelId: 'C3' } } as Parameters<
+          typeof saveConvo
+        >[1],
+        { context: 'client save', unsetFields: { channel: 1 } },
+      );
+
+      const { conversations } = await getConvosByCursor('user123');
+      expect(
+        conversations.find((convo) => convo.conversationId === conversationId)?.channel,
+      ).toEqual(first);
+    });
+  });
+
   describe('stampConvoLastResponse', () => {
     const stampConvoLastResponse = (
       ...args: Parameters<ConversationMethods['stampConvoLastResponse']>
@@ -4251,6 +4276,19 @@ describe('Conversation Operations', () => {
 
       const result = await getConvoFiles(mockConversationData.conversationId);
       expect(result).toEqual([]);
+    });
+
+    it('should return only files of a conversation that is the given user own', async () => {
+      const { conversationId } = mockConversationData;
+      await Conversation.create({
+        conversationId,
+        user: 'user123',
+        endpoint: EModelEndpoint.openAI,
+        files: ['file1'],
+      });
+
+      expect(await getConvoFiles(conversationId, 'user123')).toEqual(['file1']);
+      expect(await getConvoFiles(conversationId, 'other-user')).toEqual([]);
     });
 
     it('should return empty array if conversation not found', async () => {

@@ -24,13 +24,13 @@ import type {
 } from './code/workspace';
 import type { BalanceRefillMode, RefillIntervalUnit } from './balance';
 import type { StatefulCodeEnvironment } from './stateful-code';
+import type { A2AAgentOption, Agent } from './types/agents';
 import type { CodeApprovalMode } from './code/approval';
 import type { EToolResources } from './types/tools';
 import type { SettingDefinition } from './generate';
 import type { TMinimalFeedback } from './feedback';
 import type { ContentTypes } from './types/runs';
 import type { ProviderId } from './providers';
-import type { Agent } from './types/agents';
 import type { TFile } from './types/files';
 
 export * from './schemas';
@@ -821,14 +821,20 @@ export type ResponsesApiRouting = Record<string, ResponsesApiRoute>;
 
 export type TConfig = {
   responsesApiRouting?: ResponsesApiRouting;
+  /** Whether enabling `web_search` without an explicit `useResponsesApi` setting switches this custom endpoint to the Responses API. */
+  webSearchResponsesApi?: boolean;
   /** Azure model name -> the `reasoning_effort` values its deployment declares. */
   modelReasoningEfforts?: Record<string, string[]>;
+  /** Deployment `addParams.web_search` override (boolean for custom endpoints, or Azure model map). */
+  nativeWebSearch?: boolean | Record<string, boolean>;
   order: number;
   type?: EModelEndpoint;
   azure?: boolean;
   availableTools?: [];
   availableRegions?: string[];
   allowedProviders?: (string | EModelEndpoint)[];
+  /** The remote A2A agents that the user's role may pick. */
+  a2aAgents?: A2AAgentOption[];
   plugins?: Record<string, string>;
   name?: string;
   iconURL?: string;
@@ -837,6 +843,8 @@ export type TConfig = {
   version?: string;
   modelDisplayLabel?: string;
   modelLabels?: Record<string, string>;
+  /** The server refuses the address an administrator saved, so the endpoint cannot be used. */
+  addressBlocked?: boolean;
   userProvide?: boolean | null;
   userProvideURL?: boolean | null;
   userProvideAccessKeyId?: boolean;
@@ -1280,7 +1288,17 @@ export type TImportResponse = {
    * The message associated with the response.
    */
   message: string;
+  /**
+   * Number of conversations written to the database.
+   */
+  imported?: number;
+  /**
+   * Number of conversations in the file that could not be read and were skipped.
+   */
+  failed?: number;
 };
+
+export type ConversationExportFormat = 'ChatGPT' | 'Claude' | 'Grok' | 'LibreChat' | 'Chatbot UI';
 
 /** Prompts */
 
@@ -1742,3 +1760,15 @@ export type TLangfusePromptSyncResult = {
    *  possible outcome. */
   complete?: boolean;
 };
+
+export type ConversationImportJob = {
+  id: string;
+  state: 'inspecting' | 'ready' | 'importing' | 'cancelling' | 'cancelled' | 'completed' | 'failed';
+  format?: ConversationExportFormat;
+  total: number;
+  imported: number;
+  skipped: number;
+  error?: 'invalid' | 'limit' | 'blocked' | 'expired' | 'failed';
+};
+
+export type ConversationImportAction = 'confirm' | 'cancel' | 'dismiss';
