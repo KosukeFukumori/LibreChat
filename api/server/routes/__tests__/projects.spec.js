@@ -23,6 +23,7 @@ const mockCreateProjectHandlers = jest.fn(() => ({
   listAvailableProjectFiles: mockHandler,
   addProjectFile: mockHandler,
   updateProjectFileModes: mockHandler,
+  updateProjectDefaultFileMode: mockHandler,
   updateProjectFileSummary: mockHandler,
   createProjectFileSummary: mockHandler,
   removeProjectFile: mockHandler,
@@ -188,6 +189,12 @@ const routeCases = [
     name: 'change how project files are used',
     method: 'patch',
     path: '/api/projects/project-id/files',
+    resolvesConfig: true,
+  },
+  {
+    name: 'change the default for project files',
+    method: 'put',
+    path: '/api/projects/project-id/default-file-mode',
     resolvesConfig: true,
   },
   {

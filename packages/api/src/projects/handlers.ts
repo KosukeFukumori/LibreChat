@@ -34,6 +34,7 @@ import type {
 import type {
   TChatProjectAvailableFile,
   TChatProjectFileMode,
+  TChatProjectFileChoice,
   TProjectFileSummaryResponse,
 } from 'librechat-data-provider';
 import type { Request, Response } from 'express';
@@ -77,11 +78,15 @@ const PROJECT_REFUSAL_STATUS: Record<ChatProjectErrorCode, number> = {
 
 const PROJECT_FILE_MODES = new Set<TChatProjectFileMode>(['context', 'read', 'search']);
 const PROJECT_FILE_MODE_ERROR = 'mode must be "context", "read" or "search"';
+const PROJECT_FILE_CHOICE_ERROR = 'mode must be "default", "context", "read" or "search"';
 /** 1 回のモード変更で受け付けるファイル数の上限。プロジェクトのファイル数の上限より十分大きい。 */
 const MAX_MODE_FILE_IDS = 1_000;
 
 const isProjectFileMode = (value: unknown): value is TChatProjectFileMode =>
   typeof value === 'string' && PROJECT_FILE_MODES.has(value as TChatProjectFileMode);
+
+const isProjectFileChoice = (value: unknown): value is TChatProjectFileChoice =>
+  value === 'default' || isProjectFileMode(value);
 
 const PROJECT_SORT_FIELDS = new Set<ChatProjectSortBy>(['name', 'createdAt', 'lastConversationAt']);
 
@@ -126,6 +131,7 @@ type ProjectHandlerDependencies = Pick<
   | 'removeChatProjectFile'
   | 'releaseLostChats'
   | 'setChatProjectFileModes'
+  | 'setChatProjectDefaultFileMode'
   | 'setChatProjectFileSummary'
 > &
   Pick<ChatProjectAccessMethods, 'listSharedChatProjects' | 'countChatProjectShares'> &
@@ -283,6 +289,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
   listAvailableProjectFiles: (req: ProjectRequest, res: Response) => Promise<Response>;
   addProjectFile: (req: ProjectRequest, res: Response) => Promise<Response>;
   updateProjectFileModes: (req: ProjectRequest, res: Response) => Promise<Response>;
+  updateProjectDefaultFileMode: (req: ProjectRequest, res: Response) => Promise<Response>;
   updateProjectFileSummary: (req: ProjectRequest, res: Response) => Promise<Response>;
   createProjectFileSummary: (req: ProjectRequest, res: Response) => Promise<Response>;
   removeProjectFile: (req: ProjectRequest, res: Response) => Promise<Response>;
@@ -570,6 +577,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
           files: refs,
           context_file_ids: access.project.context_file_ids,
           read_file_ids: access.project.read_file_ids,
+          default_file_ids: access.project.default_file_ids,
           summaries: access.project.file_summaries,
           tenantId: access.project.tenantId,
           getProjectFiles: deps.getProjectFiles,
@@ -692,8 +700,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       return res.status(400).json({ error: 'file_id must be a string' });
     }
     const mode = req.body?.mode ?? 'search';
-    if (!isProjectFileMode(mode)) {
-      return res.status(400).json({ error: PROJECT_FILE_MODE_ERROR });
+    if (!isProjectFileChoice(mode)) {
+      return res.status(400).json({ error: PROJECT_FILE_CHOICE_ERROR });
     }
 
     /* 「常に渡す」はファイル検索に依存しないので、検索が使えなくても追加できる。 */
@@ -717,9 +725,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       if (!project) {
         return res.status(404).json({ error: PROJECT_NOT_FOUND });
       }
-      if (mode === 'read') {
-        await summarize(req, project, [fileId]);
-      }
+      await summarizeRead(req, project, [fileId], mode);
       return res.status(200).json(await answerWrite(project, access));
     } catch (error) {
       if (error instanceof Error && error.message === PROJECT_FILE_UNAVAILABLE) {
@@ -759,8 +765,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       return res.status(400).json({ error: 'file_ids must be a non-empty array of strings' });
     }
     const mode: unknown = req.body?.mode;
-    if (!isProjectFileMode(mode)) {
-      return res.status(400).json({ error: PROJECT_FILE_MODE_ERROR });
+    if (!isProjectFileChoice(mode)) {
+      return res.status(400).json({ error: PROJECT_FILE_CHOICE_ERROR });
     }
     if (mode === 'search' && deps.isRagEnabled?.() === false) {
       return res.status(409).json({ error: 'Project file search is disabled' });
@@ -777,9 +783,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
       if (!project) {
         return res.status(404).json({ error: PROJECT_NOT_FOUND });
       }
-      if (mode === 'read') {
-        await summarize(req, project, fileIds as string[]);
-      }
+      await summarizeRead(req, project, fileIds as string[], mode);
       const { file_summaries: _summaries, ...answer } = project;
       return res.status(200).json(answer);
     } catch (error) {
@@ -802,13 +806,67 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     }
   }
 
-  /** 要約がなくてもファイルは使えるので、始められなくても追加やモードの変更は成功のままにする。 */
-  async function summarize(
+  /** 既定の渡し方を変える。プロジェクト全体の設定なので、ファイルの追加と同じく編集者もできる。 */
+  async function updateProjectDefaultFileMode(
+    req: ProjectRequest,
+    res: Response,
+  ): Promise<Response> {
+    const { projectId } = req.params;
+    if (!isValidObjectIdString(projectId)) {
+      return res.status(404).json({ error: PROJECT_NOT_FOUND });
+    }
+    const mode: unknown = req.body?.mode;
+    if (!isProjectFileMode(mode)) {
+      return res.status(400).json({ error: PROJECT_FILE_MODE_ERROR });
+    }
+    if (mode === 'search' && deps.isRagEnabled?.() === false) {
+      return res.status(409).json({ error: 'Project file search is disabled' });
+    }
+
+    try {
+      const access = await checkProjectAccess(getViewer(req), projectId, 'edit', deps);
+      if (!access.ok) {
+        return refuse(res, access.error.code);
+      }
+      const project = await deps.setChatProjectDefaultFileMode(
+        access.project.user,
+        projectId,
+        mode,
+      );
+      if (!project) {
+        return res.status(404).json({ error: PROJECT_NOT_FOUND });
+      }
+      await summarizeRead(req, project, project.default_file_ids ?? [], 'default');
+      return res.status(200).json(await answerWrite(project, access));
+    } catch (error) {
+      if (error instanceof Error && error.message === CHAT_PROJECT_CONFLICT) {
+        return res.status(409).json({
+          message: 'Project was changed by another session',
+          code: 'CHAT_PROJECT_CONFLICT',
+        });
+      }
+      logger.error('[projects] Error updating default file mode', getSafeErrorMetadata(error));
+      return res.status(500).json({ error: 'Error updating default file mode' });
+    }
+  }
+
+  /**
+   * 選んだ結果「必要なときに読む」になったファイルの要約を作り始める。要約がなくてもファイルは
+   * 使えるので、始められなくても追加やモードの変更は成功のままにする。
+   */
+  async function summarizeRead(
     req: ProjectRequest,
     project: AccessibleProject,
     fileIds: readonly string[],
+    choice: TChatProjectFileChoice,
   ): Promise<void> {
-    const wanted = new Set(fileIds);
+    if (choice !== 'read' && choice !== 'default') {
+      return;
+    }
+    const wanted = new Set(fileIds.filter((id) => getProjectFileMode(project, id) === 'read'));
+    if (wanted.size === 0) {
+      return;
+    }
     const files = projectFileRefs(project).filter(({ file_id }) => wanted.has(file_id));
     try {
       await deps.summarizer.start(req as ServerRequest, { project, files });
@@ -972,6 +1030,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     listAvailableProjectFiles,
     addProjectFile,
     updateProjectFileModes,
+    updateProjectDefaultFileMode,
     updateProjectFileSummary,
     createProjectFileSummary,
     removeProjectFile,

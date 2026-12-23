@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import type {
   TFileUpload,
   TChatProjectFile,
+  TChatProjectFileMode,
   TChatProjectAvailableFile,
 } from 'librechat-data-provider';
 import type * as ClientModule from '@librechat/client';
@@ -23,6 +24,7 @@ const mockCanUseFileSearch = jest.fn(() => true);
 const mockAddMutateAsync = jest.fn();
 const mockRemoveMutateAsync = jest.fn();
 const mockUpdateModesMutateAsync = jest.fn();
+const mockUpdateDefaultMutateAsync = jest.fn();
 const mockUpdateSummary = jest.fn();
 const mockCreateSummary = jest.fn();
 const mockRefetch = jest.fn();
@@ -118,6 +120,10 @@ jest.mock('~/data-provider', () => ({
     mutateAsync: mockUpdateModesMutateAsync,
     isLoading: false,
   }),
+  useUpdateProjectDefaultFileModeMutation: () => ({
+    mutateAsync: mockUpdateDefaultMutateAsync,
+    isLoading: false,
+  }),
   useUpdateProjectFileSummaryMutation: () => ({ mutate: mockUpdateSummary, isLoading: false }),
   useCreateProjectFileSummaryMutation: () => ({ mutate: mockCreateSummary, isLoading: false }),
   useGetStartupConfig: () => ({ data: mockStartupConfig }),
@@ -130,7 +136,7 @@ jest.mock('~/hooks', () => ({
   useAuthContext: () => ({ user: { id: 'user-1' } }),
   useOnline: jest.requireActual('~/hooks/useOnline').default,
   useToolFavorites: () => ({ favoriteKeys: new Set(), toggle: jest.fn() }),
-  useLocalize: () => (key: string, options?: { count?: number; name?: string }) => {
+  useLocalize: () => (key: string, options?: { count?: number; name?: string; mode?: string }) => {
     const translations: Record<string, string> = {
       com_error_files_upload: 'An error occurred while uploading the file.',
       com_error_files_upload_canceled: 'The file upload was canceled.',
@@ -163,7 +169,8 @@ jest.mock('~/hooks', () => ({
       com_ui_project_file_mode_context: 'Always include',
       com_ui_project_file_mode_read: 'Read when needed',
       com_ui_project_file_mode_search: 'Search',
-      com_ui_project_file_add_as: 'Default for new files',
+      com_ui_project_file_add_as: 'Default for files',
+      com_ui_project_file_mode_default: `Default (${options?.mode ?? ''})`,
       com_ui_project_file_mode_for: `How ${options?.name ?? ''} reaches chats`,
       com_ui_project_summary: 'Summary',
       com_ui_project_summary_edit_for: `Edit the summary of ${options?.name ?? ''}`,
@@ -203,8 +210,10 @@ const uploadedFile = {
   type: 'text/plain',
 } as unknown as TFileUpload;
 
-function renderResources() {
-  return render(<ProjectResources project={project} />, { wrapper: Providers });
+function renderResources(default_file_mode?: TChatProjectFileMode) {
+  return render(<ProjectResources project={{ ...project, default_file_mode }} />, {
+    wrapper: Providers,
+  });
 }
 
 describe('ProjectResources', () => {
@@ -231,6 +240,7 @@ describe('ProjectResources', () => {
     mockAddMutateAsync.mockResolvedValue({});
     mockRemoveMutateAsync.mockResolvedValue({});
     mockUpdateModesMutateAsync.mockResolvedValue({});
+    mockUpdateDefaultMutateAsync.mockResolvedValue({});
     mockStartupConfig = undefined;
   });
 
@@ -271,7 +281,7 @@ describe('ProjectResources', () => {
       expect(mockAddMutateAsync).toHaveBeenCalledWith({
         projectId: 'project-1',
         file_id: 'canonical-file-id',
-        mode: 'context',
+        mode: 'default',
       }),
     );
     await waitFor(() => expect(screen.queryByText('Processing')).not.toBeInTheDocument());
@@ -470,7 +480,7 @@ describe('ProjectResources', () => {
     expect(mockAddMutateAsync).toHaveBeenLastCalledWith({
       projectId: 'project-1',
       file_id: 'canonical-file-id',
-      mode: 'context',
+      mode: 'default',
     });
   });
 
@@ -796,7 +806,7 @@ describe('ProjectResources', () => {
     expect(mockAddMutateAsync).toHaveBeenCalledWith({
       projectId: 'project-1',
       file_id: 'ready-id',
-      mode: 'context',
+      mode: 'default',
     });
   });
 
@@ -884,25 +894,19 @@ describe('ProjectResources', () => {
       mockProjectQueryState = { ...mockProjectQueryState, data };
     };
 
-    it('can be the default for new files, with or without File Search', async () => {
-      mockUploadMutateAsync.mockResolvedValue({ ...uploadedFile, embedded: false });
+    it('can be the default, with or without File Search', async () => {
       renderResources();
       const user = userEvent.setup();
-      await user.click(screen.getByRole('combobox', { name: 'Default for new files' }));
+      await user.click(screen.getByRole('combobox', { name: 'Default for files' }));
       expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
         'Always include',
         'Read when needed',
       ]);
       await user.click(screen.getByRole('option', { name: 'Read when needed' }));
-      fireEvent.change(screen.getByTestId('project-upload-input'), {
-        target: { files: [new File(['x'], 'scan.pdf', { type: 'application/pdf' })] },
+      expect(mockUpdateDefaultMutateAsync).toHaveBeenCalledWith({
+        projectId: 'project-1',
+        mode: 'read',
       });
-
-      await waitFor(() =>
-        expect(mockAddMutateAsync).toHaveBeenCalledWith(expect.objectContaining({ mode: 'read' })),
-      );
-      const formData = mockUploadMutateAsync.mock.calls[0][0] as FormData;
-      expect(formData.get('tool_resource')).toBeNull();
     });
 
     it('can be chosen for a file that is already on the project', async () => {
@@ -987,6 +991,125 @@ describe('ProjectResources', () => {
     });
   });
 
+  describe('files that follow the default', () => {
+    const pdf = (extra: Partial<TChatProjectFile> = {}): TChatProjectFile => ({
+      file_id: 'plan',
+      filename: 'plan.pdf',
+      availability: 'ready',
+      mode: 'context',
+      modes: ['context', 'read', 'search'],
+      contextTokens: 1500,
+      ...extra,
+    });
+    const show = (...data: TChatProjectFile[]) => {
+      mockProjectQueryState = { ...mockProjectQueryState, data };
+    };
+    const picker = (name: string) =>
+      screen.getByRole('combobox', { name: `How ${name} reaches chats` });
+    const upload = () =>
+      fireEvent.change(screen.getByTestId('project-upload-input'), {
+        target: { files: [new File(['x'], 'scan.pdf', { type: 'application/pdf' })] },
+      });
+
+    it('name what the default is, next to the files that do not follow it', async () => {
+      show(
+        pdf({ mode: 'read', followsDefault: true }),
+        pdf({ file_id: 'own', filename: 'own.pdf' }),
+      );
+      renderResources('read');
+      expect(picker('plan.pdf')).toHaveTextContent('Default (Read when needed)');
+      expect(picker('own.pdf')).toHaveTextContent('Always include');
+
+      const user = userEvent.setup();
+      await user.click(picker('own.pdf'));
+      expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
+        'Default (Read when needed)',
+        'Always include',
+        'Read when needed',
+      ]);
+      await user.click(screen.getByRole('option', { name: 'Default (Read when needed)' }));
+      expect(mockUpdateModesMutateAsync).toHaveBeenCalledWith({
+        projectId: 'project-1',
+        file_ids: ['own'],
+        mode: 'default',
+      });
+    });
+
+    it('can be pinned to the mode the default happens to be', async () => {
+      show(pdf({ followsDefault: true }));
+      renderResources();
+      const user = userEvent.setup();
+      await user.click(picker('plan.pdf'));
+      await user.click(screen.getByRole('option', { name: 'Always include' }));
+      expect(mockUpdateModesMutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ file_ids: ['plan'], mode: 'context' }),
+      );
+    });
+
+    it('show what a file really does when it cannot use the default', () => {
+      show(pdf({ modes: ['context', 'read'], followsDefault: true }));
+      renderResources('search');
+      expect(picker('plan.pdf')).toHaveTextContent('Default (Always include)');
+    });
+
+    it('are asked about when a new default would pass the configured total', async () => {
+      mockStartupConfig = { projects: { files: { contextConfirmTokens: 2000 } } };
+      show(
+        pdf({ mode: 'read', followsDefault: true }),
+        pdf({ file_id: 'b', filename: 'b.pdf', mode: 'read', followsDefault: true }),
+        pdf({ file_id: 'own', filename: 'own.pdf', mode: 'read' }),
+      );
+      renderResources('read');
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('combobox', { name: 'Default for files' }));
+      await user.click(screen.getByRole('option', { name: 'Always include' }));
+      expect(mockUpdateDefaultMutateAsync).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: 'Confirm' }));
+      expect(mockUpdateDefaultMutateAsync).toHaveBeenCalledWith({
+        projectId: 'project-1',
+        mode: 'context',
+      });
+    });
+
+    it('says so when the default could not be changed', async () => {
+      mockUpdateDefaultMutateAsync.mockRejectedValueOnce(new Error('down'));
+      renderResources();
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('combobox', { name: 'Default for files' }));
+      await user.click(screen.getByRole('option', { name: 'Read when needed' }));
+      await waitFor(() =>
+        expect(mockShowToast).toHaveBeenCalledWith(
+          expect.objectContaining({ message: 'com_ui_project_file_mode_change_error' }),
+        ),
+      );
+    });
+
+    it('are registered for searching while they upload when the default is "Search"', async () => {
+      mockStartupConfig = { ragEnabled: true };
+      mockUploadMutateAsync.mockResolvedValue(uploadedFile);
+      renderResources('search');
+      upload();
+      await waitFor(() =>
+        expect(mockAddMutateAsync).toHaveBeenCalledWith(
+          expect.objectContaining({ mode: 'default' }),
+        ),
+      );
+      const formData = mockUploadMutateAsync.mock.calls[0][0] as FormData;
+      expect(formData.get('tool_resource')).toBe('file_search');
+    });
+
+    it('do not include new files the default could not deliver without File Search', async () => {
+      mockUploadMutateAsync.mockResolvedValue({ ...uploadedFile, embedded: false });
+      renderResources('search');
+      upload();
+      await waitFor(() =>
+        expect(mockAddMutateAsync).toHaveBeenCalledWith(
+          expect.objectContaining({ mode: 'context' }),
+        ),
+      );
+    });
+  });
+
   it('asks before "Always include" files pass the configured total', async () => {
     mockStartupConfig = { projects: { files: { contextConfirmTokens: 2000 } } };
     mockProjectQueryState = {
@@ -1031,7 +1154,7 @@ describe('ProjectResources', () => {
     expect(mockAddMutateAsync).toHaveBeenCalledWith({
       projectId: 'project-1',
       file_id: 'more-id',
-      mode: 'context',
+      mode: 'default',
     });
   });
 });

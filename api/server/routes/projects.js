@@ -43,6 +43,7 @@ const handlers = createProjectHandlers({
   addChatProjectFile: db.addChatProjectFile,
   removeChatProjectFile: db.removeChatProjectFile,
   setChatProjectFileModes: db.setChatProjectFileModes,
+  setChatProjectDefaultFileMode: db.setChatProjectDefaultFileMode,
   setChatProjectFileSummary: db.setChatProjectFileSummary,
   summarizer: createProjectSummarizer({ ...db, getStrategyFunctions }),
   getProjectFiles: db.getProjectFiles,
@@ -120,6 +121,11 @@ router.get('/:projectId/files', handlers.listProjectFiles);
 router.post('/:projectId/files', configMiddleware, handlers.addProjectFile);
 router.get('/:projectId/files/:fileId', configMiddleware, handlers.openProjectFile);
 router.patch('/:projectId/files', configMiddleware, handlers.updateProjectFileModes);
+router.put(
+  '/:projectId/default-file-mode',
+  configMiddleware,
+  handlers.updateProjectDefaultFileMode,
+);
 router.put(
   '/:projectId/files/:fileId/summary',
   configMiddleware,

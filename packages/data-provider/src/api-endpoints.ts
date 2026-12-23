@@ -512,6 +512,10 @@ export const projectAvailableFiles = (
   params: q.ProjectAvailableFilesParams = {},
 ) => `${projectById(projectId)}/files/available${buildQuery(params)}`;
 
+/** The project's default for how its files reach chats. */
+export const projectDefaultFileMode = (projectId: string) =>
+  `${projectById(projectId)}/default-file-mode`;
+
 export const projectFile = (projectId: string, fileId: string) =>
   `${projectFiles(projectId)}/${encodeURIComponent(fileId)}`;
 

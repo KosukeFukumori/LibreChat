@@ -4658,6 +4658,7 @@ describe('File Methods', () => {
         name: 'P',
         file_ids: [...ids, 'other'],
         read_file_ids: [...ids],
+        default_file_ids: [...ids],
         file_summaries: ids.map((file_id) => ({
           file_id,
           text: 'summary',
@@ -4681,6 +4682,7 @@ describe('File Methods', () => {
       const after = await ChatProject.findById(project._id).lean();
       expect(after?.file_ids).toEqual([ids[1], 'other']);
       expect(after?.read_file_ids).toEqual([ids[1]]);
+      expect(after?.default_file_ids).toEqual([ids[1]]);
       expect(after?.file_summaries?.map((summary) => summary.file_id)).toEqual([ids[1]]);
       expect(after?.contextRevision).toBe(5);
       const other = await ChatProject.findById(untouched._id).lean();
@@ -4744,6 +4746,7 @@ describe('File Methods', () => {
             { file_id: added, user: editor },
           ],
           read_file_ids: [own, added],
+          default_file_ids: [own, added],
           file_summaries: [own, added].map((file_id) => ({
             file_id,
             text: 'summary',
@@ -4763,6 +4766,7 @@ describe('File Methods', () => {
           file_ids: [own, same],
           contributed: [{ file_id: same, user: editor }],
           read_file_ids: [own],
+          default_file_ids: [own],
           file_summaries: [{ file_id: own }],
           contextRevision: 5,
         });

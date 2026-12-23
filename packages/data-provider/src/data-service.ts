@@ -1808,6 +1808,14 @@ export function updateProjectFileModes(
   return request.patch(endpoints.projectFiles(projectId), data);
 }
 
+/** 既定の渡し方を変える。「既定」にしてあるファイルも、一緒に切り替わる。 */
+export function updateProjectDefaultFileMode({
+  projectId,
+  mode,
+}: t.TUpdateProjectDefaultFileModeRequest): Promise<t.TChatProject> {
+  return request.put(endpoints.projectDefaultFileMode(projectId), { mode });
+}
+
 /** 「必要なときに読む」資料の要約を手で書き直す。 */
 export function updateProjectFileSummary({
   projectId,

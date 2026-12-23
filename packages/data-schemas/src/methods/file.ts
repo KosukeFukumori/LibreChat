@@ -2277,6 +2277,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
                 contributed: { file_id: { $in: ids } },
                 context_file_ids: { $in: ids },
                 read_file_ids: { $in: ids },
+                default_file_ids: { $in: ids },
                 file_summaries: { file_id: { $in: ids } },
               },
               $inc: { contextRevision: 1 },
@@ -2337,6 +2338,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
                   file_ids: ids,
                   context_file_ids: ids,
                   read_file_ids: ids,
+                  default_file_ids: ids,
                   file_summaries: { file_id: ids },
                 },
                 $inc: { contextRevision: 1 },
@@ -2373,7 +2375,13 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         ChatProject.updateMany(
           { user, 'file_ids.0': { $exists: true }, 'contributed.0': { $exists: false } },
           {
-            $set: { file_ids: [], context_file_ids: [], read_file_ids: [], file_summaries: [] },
+            $set: {
+              file_ids: [],
+              context_file_ids: [],
+              read_file_ids: [],
+              default_file_ids: [],
+              file_summaries: [],
+            },
             $inc: { contextRevision: 1 },
           },
         ),

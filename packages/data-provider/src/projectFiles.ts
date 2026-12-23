@@ -108,6 +108,26 @@ export function getProjectFileMode(
   return project.read_file_ids?.includes(fileId) === true ? 'read' : 'search';
 }
 
+/** プロジェクトの既定の渡し方。選んだことがなければ「常に渡す」。 */
+export function getProjectDefaultFileMode(project: {
+  default_file_mode?: TChatProjectFileMode | null;
+}): TChatProjectFileMode {
+  return project.default_file_mode ?? 'context';
+}
+
+/**
+ * ファイルが選べるモードのうち、希望に合うもの。希望のモードを選べない形式なら `modes` の先頭にし、
+ * どれも使えなければ `undefined` を返す。
+ */
+export function pickProjectFileMode(
+  modes: readonly TChatProjectFileMode[],
+  preferred: TChatProjectFileMode,
+  searchAvailable = true,
+): TChatProjectFileMode | undefined {
+  const usable = searchAvailable ? modes : modes.filter((mode) => mode !== 'search');
+  return usable.includes(preferred) ? preferred : usable[0];
+}
+
 /** モードと、いまファイル検索が使えるかから、実際の渡し方を決める。 */
 export function resolveProjectFileDelivery(
   mode: TChatProjectFileMode,

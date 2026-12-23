@@ -435,6 +435,10 @@ export type TChatProject = {
   context_file_ids?: string[];
   /** `file_ids` のうち、名前と要約だけを毎回渡し、中身はエージェントが必要なときに読むもの。 */
   read_file_ids?: string[];
+  /** `file_ids` のうち、渡し方を個別に選ばず `default_file_mode` に従うもの。 */
+  default_file_ids?: string[];
+  /** プロジェクトの既定の渡し方。省略時は `context`。 */
+  default_file_mode?: TChatProjectFileMode;
   hasInstructions?: boolean;
   fileCount?: number;
   user?: string;
@@ -464,6 +468,9 @@ export type TUpdateChatProjectRequest = Partial<TCreateChatProjectRequest> & {
  */
 export type TChatProjectFileMode = 'context' | 'read' | 'search';
 
+/** ファイルごとに選べる値。`default` は、プロジェクトの既定の渡し方に従う。 */
+export type TChatProjectFileChoice = TChatProjectFileMode | 'default';
+
 /** 要約の状態。`pending` は小型モデルが作成中、`failed` は作れなかったことを表す。 */
 export type TChatProjectFileSummaryStatus = 'pending' | 'ready' | 'failed';
 
@@ -480,6 +487,8 @@ export type TChatProjectFile = {
   /** The name of whoever added it, when that is not the person asking. */
   addedBy?: string;
   mode: TChatProjectFileMode;
+  /** プロジェクトの既定の渡し方に従っているか。`mode` は、その結果のモードになる。 */
+  followsDefault?: boolean;
   /** このファイルが選べるモード。 */
   modes: TChatProjectFileMode[];
   /** `context` で渡したときの概算トークン数。 */
@@ -500,12 +509,17 @@ export type TAddProjectFileRequest = {
   projectId: string;
   file_id: string;
   /** 省略時は `search`。 */
-  mode?: TChatProjectFileMode;
+  mode?: TChatProjectFileChoice;
 };
 
 export type TUpdateProjectFileModesRequest = {
   projectId: string;
   file_ids: string[];
+  mode: TChatProjectFileChoice;
+};
+
+export type TUpdateProjectDefaultFileModeRequest = {
+  projectId: string;
   mode: TChatProjectFileMode;
 };
 

@@ -471,6 +471,37 @@ describe('changing the files of a shared project', () => {
   });
 });
 
+describe('the default for project files', () => {
+  const change = (user: string, projectId: string) =>
+    call('updateProjectDefaultFileMode', user, { params: { projectId }, body: { mode: 'read' } });
+
+  it('is changed by an editor, and members see which files follow it', async () => {
+    await upload(owner, 'plan');
+    await upload(owner, 'fixed');
+    const projectId = await sharedProject({
+      file_ids: ['plan', 'fixed'],
+      context_file_ids: ['plan', 'fixed'],
+      default_file_ids: ['plan'],
+    });
+
+    expect((await change(editor, projectId)).statusCode).toBe(200);
+
+    const listed = await call('listProjectFiles', viewer, { params: { projectId } });
+    expect(listed.body).toMatchObject([
+      { file_id: 'plan', mode: 'read', followsDefault: true },
+      { file_id: 'fixed', mode: 'context' },
+    ]);
+    expect((listed.body as object[])[1]).not.toHaveProperty('followsDefault');
+  });
+
+  it('is refused to a viewer and a stranger', async () => {
+    const projectId = await sharedProject({});
+    expect((await change(viewer, projectId)).statusCode).toBe(403);
+    expect((await change(stranger, projectId)).statusCode).toBe(404);
+    expect((await ChatProject.findById(projectId).lean())?.default_file_mode).toBeUndefined();
+  });
+});
+
 describe('the summary of a project file', () => {
   const write = (user: string, projectId: string, fileId: string, summary: unknown) =>
     call('updateProjectFileSummary', user, { params: { projectId, fileId }, body: { summary } });
