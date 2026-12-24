@@ -13,6 +13,8 @@ export type TArtifact = {
   kind: TArtifactKind;
   author: string;
   currentVersion: number;
+  /** The page of the current version reads live data. */
+  isLive?: true;
   /** Send as `expectedRevision` when changing the title or description. */
   revision: number;
   /** Permission bits the caller holds. `0` for someone who only manages artifacts. */
@@ -38,7 +40,145 @@ export type TArtifactVersionSummary = {
 
 export type TArtifactVersion = TArtifactVersionSummary & {
   files: { path: string; size: number; sha256: string }[];
+  /** For a version whose page makes calls, or, without any, for one that shows a live artifact. */
+  live?: TArtifactLive;
+  embeds?: TArtifactEmbeds;
 };
+
+/** An artifact that a page shows inside itself, to whoever may open it. */
+export type TArtifactEmbed = {
+  artifact: string;
+  /** With `newest`, whoever changes that artifact changes what the page shows. */
+  version: number | 'newest';
+  /** It may read live data there. The whole page is then served as strictly as a live one. */
+  live?: boolean;
+};
+
+/** The artifacts that the page of a version shows, by the name that the page uses for each. */
+export type TArtifactEmbeds = Record<string, TArtifactEmbed>;
+
+/**
+ * What is shown in one of these places. `isShown` is false for every reason there is, so that
+ * nobody learns whether there is such an artifact.
+ */
+export type TArtifactSlot =
+  | { isShown: false }
+  | {
+      isShown: true;
+      title: string;
+      kind: TArtifactKind;
+      url: string;
+      /** The only address that the frame around it may be led to, or with a slash all below it. */
+      scope: string;
+      expiresAt: string;
+      /** The page cannot say that it is there, because it is no page. */
+      isPlain?: true;
+      /** The only addresses that it may ask to open. Without this, any. */
+      links?: string[];
+      /** Only for a signed-in person. */
+      artifactId?: string;
+      version?: number;
+      /** Its calls may be answered here. */
+      isLive?: true;
+    };
+
+/** What a page may fill in when it makes a call. There is no free text on purpose. */
+export type TLiveParam =
+  | { type: 'enum'; values: (string | number)[] }
+  | { type: 'boolean' }
+  /** A day such as `2026-01-31`. Both ends count. */
+  | { type: 'date'; min: string; max: string }
+  | { type: 'integer'; min: number; max: number };
+
+/** One call of an MCP tool that a page may make. */
+export type TLiveCall = {
+  server: string;
+  tool: string;
+  /** Sent as they are. The page cannot see or change them. */
+  arguments: Record<string, unknown>;
+  /** The other arguments, by name. */
+  params: Record<string, TLiveParam>;
+  /** Seconds after which an open page makes the call again. */
+  refresh?: number;
+};
+
+/** The calls that the page of a version may make, by the name that the page uses for each. */
+export type TArtifactLive = { calls: Record<string, TLiveCall> };
+
+/** Why a page gets no result. This is all that it learns. */
+export type TLiveCode =
+  /** Live artifacts are switched off. */
+  | 'off'
+  /** No such call, tool or server for this person, or a rule of the deployment is against it. */
+  | 'not_allowed'
+  /** The person has not agreed to this call. */
+  | 'declined'
+  /** The person has to sign in to the server, or to give it a value. */
+  | 'needs_connection'
+  /** Too many calls. Trying again later helps. */
+  | 'busy'
+  | 'timeout'
+  | 'too_large'
+  | 'invalid_params'
+  | 'failed';
+
+/** What a page gets of a tool's result. */
+export type TLiveResult = {
+  content: { type: 'text'; text: string }[];
+  structuredContent?: Record<string, unknown>;
+};
+
+/** Calls of one page that are sent together. */
+export type TLiveRequest = { calls: { name: string; params?: Record<string, unknown> }[] };
+
+export type TLiveAnswer = { ok: true; result: TLiveResult } | { ok: false; code: TLiveCode };
+
+/**
+ * The answer to a `TLiveRequest`, one JSON text in each line: first whose data it is, then the
+ * answers by their place in the request, in the order in which they are ready.
+ */
+export type TLiveLine = { user: string } | ({ index: number } & TLiveAnswer);
+
+/** One call that a person can agree to, with everything there is to know about it. */
+export type TLiveOffer = Pick<TLiveCall, 'server' | 'tool' | 'arguments' | 'params'> & {
+  /** What the page calls it. */
+  name: string;
+  /** `other`: somebody else can decide what the server does. */
+  owner: 'deployment' | 'viewer' | 'other';
+  /** Who made the server, when it is `other` and somebody else made it. */
+  ownerName?: string;
+  /** The server does not know who asks: all people use it with the same account. */
+  isShared: boolean;
+  /** `silent`: the server does not tell of any of its tools whether it only reads. */
+  kind: 'reads' | 'silent';
+  /** Whether the person has agreed to exactly this before. */
+  isAllowed: boolean;
+};
+
+/** What a person is asked before the page of a version may call anything. */
+export type TLiveQuestion = {
+  /** Who is asked. Another account can have signed in since the page was opened. */
+  user: string;
+  /** Who made the artifact, and who published this version of it. Without a name if unknown. */
+  maker: { id: string; name?: string };
+  publisher: { id: string; name?: string };
+  /** The maker, who is asked, has it from another artifact. Nobody else is told. */
+  isCopy?: true;
+  publishedAt: string;
+  offers: TLiveOffer[];
+  /** Calls that cannot be made now, whatever the person answers. */
+  missing: { name: string; server: string; code: TLiveCode }[];
+  /** Whether nothing is left to ask: the person has answered for this publisher and these calls. */
+  isAnswered: boolean;
+  /** Stands for everything above. An answer to anything else is refused. */
+  stamp: string;
+};
+
+/** The person's answer. `allow` has the names of the calls they agree to. */
+export type TLiveConsent = { stamp: string; allow: string[] };
+
+/** `isForeign`: somebody else is signed in than the request was meant for. Nothing has changed. */
+export type TLiveWithdrawal = { withdrawn: boolean; isForeign?: true };
 
 export type TArtifactFileInput = {
   path: string;
@@ -53,6 +193,8 @@ export type TCreateArtifact = {
   kind: TArtifactKind;
   files: TArtifactFileInput[];
   entry?: string;
+  live?: TArtifactLive;
+  embeds?: TArtifactEmbeds;
 };
 
 export type TPublishArtifact = {
@@ -66,6 +208,10 @@ export type TPublishArtifact = {
   entry?: string;
   label?: string;
   title?: string;
+  /** Null takes the calls away. Left out, they are those of the version this one starts from. */
+  live?: TArtifactLive | null;
+  /** The same for the artifacts that it shows. */
+  embeds?: TArtifactEmbeds | null;
 };
 
 /** Makes an artifact of the person's own from one version of another. */
@@ -236,6 +382,18 @@ export type TArtifactErrorCode =
   | 'build_failed'
   /** This server cannot build now, or not at all. Says nothing about the sources. */
   | 'build_unavailable'
+  /** Live artifacts are switched off, or not for this person. */
+  | 'live_disabled'
+  /** The calls of a live artifact are not written as they should be, or its kind has none. */
+  | 'invalid_live'
+  /** What a person was asked about has changed since. */
+  | 'live_changed'
+  | 'too_many_calls'
+  /** Artifacts inside artifacts are switched off, or not for this person. */
+  | 'embeds_disabled'
+  /** One of them does not exist, or is not written as it should be. */
+  | 'invalid_embeds'
+  | 'too_many_embeds'
   | 'server_error';
 
 /** One reason why the sources of an artifact do not build. Its texts repeat the sources. */
@@ -259,7 +417,9 @@ export type TArtifactError = {
     current?: TArtifactView;
     /** Set on `link_conflict`: the link as it is now, or null when it was withdrawn. */
     link?: TArtifactLink | null;
-    /** Set on `build_failed`. */
+    /** Set on `live_changed`: what there is to answer now. */
+    question?: TLiveQuestion;
+    /** Set on `build_failed`, `invalid_live` and `invalid_embeds`. */
     errors?: TArtifactBuildError[];
     /** Set on `invalid_end`: the most days a link may last. */
     maxDays?: number;

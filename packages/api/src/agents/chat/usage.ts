@@ -15,12 +15,14 @@ import type {
 } from '../usage';
 import type { GenerationJobManager } from '~/stream/GenerationJobManager';
 import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
+import type { BulkWriteDeps, PricingFns } from '../transactions';
 import type { EndpointTokenConfig } from '~/types/tokens';
 import type { sendEvent } from '~/utils/events';
 import type { TurnScope } from '../scope';
 import {
   computeUsageCostUSD,
   hasRecordedPrimaryUsage,
+  buildModelEndUsageEvent,
   resolveAgentTokenConfig,
   hasRecordedProviderUsage,
   recordFallbackTokenUsage,
@@ -102,8 +104,15 @@ export function payer({ user, caller }: Pick<TurnUsage, 'user' | 'caller'>): str
   return user ?? caller.user.id;
 }
 
+/** The database methods and rates that one charge needs. */
+export type ChargeMethods = Pick<RecordUsageDeps, 'spendTokens' | 'spendStructuredTokens'> &
+  PricingFns & {
+    bulkInsertTransactions: BulkWriteDeps['insertMany'];
+    updateBalance: BulkWriteDeps['updateBalance'];
+  };
+
 /** What `recordCollectedUsage` writes with. */
-export function usageDeps(methods: UsageMethods): RecordUsageDeps {
+export function usageDeps(methods: ChargeMethods): RecordUsageDeps {
   return {
     spendTokens: methods.spendTokens,
     spendStructuredTokens: methods.spendStructuredTokens,
@@ -230,27 +239,22 @@ export function createSubagentUsageEmitter(
   let seq = stream.seq;
   return (usage) => {
     seq += 1;
-    const cache_creation =
-      usage.input_token_details?.cache_creation ?? usage.cache_creation_input_tokens;
-    const cache_read = usage.input_token_details?.cache_read ?? usage.cache_read_input_tokens;
-    const data: TTokenUsageEvent = {
-      input_tokens: usage.input_tokens,
-      output_tokens: usage.output_tokens,
-      total_tokens: usage.total_tokens,
-      input_token_details:
-        cache_creation == null && cache_read == null ? undefined : { cache_creation, cache_read },
-      model: usage.model,
-      provider: usage.provider,
-      usage_type: 'subagent',
+    /** Prices the call and stays on the server, as for a call of the main agent. */
+    const { agentId, ...event } = buildModelEndUsageEvent({
+      usage,
       runId: jobCreatedAt != null ? `${responseMessageId}:${jobCreatedAt}` : responseMessageId,
       /** Unique per child call, for dedupe on reconnect and resume. */
       seq,
+    });
+    const data: TTokenUsageEvent = {
+      ...event,
+      usage_type: 'subagent',
       /** Priced with the subagent's own endpoint rates, which may differ from the parent's. */
       cost: includeCost
         ? computeUsageCostUSD(
             usage,
             pricing,
-            resolveAgentTokenConfig({ agentId: usage?.agentId, byAgentId, fallback }),
+            resolveAgentTokenConfig({ agentId, byAgentId, fallback }),
           )
         : undefined,
     };

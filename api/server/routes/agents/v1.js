@@ -49,7 +49,7 @@ router.use('/:agentId/channels', channels);
  * Get all agent categories with counts
  * @route GET /agents/categories
  */
-router.get('/categories', v1.getAgentCategories);
+router.get('/categories', configMiddleware, v1.getAgentCategories);
 router.get('/handoff-targets', checkAgentAccess, strictConfigMiddleware, listModelSpecHandoffs);
 /**
  * Describes a remote A2A agent that the user's role may pick in the builder.
@@ -170,6 +170,7 @@ router.delete(
     requiredPermission: PermissionBits.DELETE,
     resourceIdParam: 'id',
   }),
+  configMiddleware,
   v1.deleteAgent,
 );
 

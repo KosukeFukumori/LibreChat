@@ -515,6 +515,8 @@ export const defaultAgentFormValues = {
   /** Enables runtime skill creation without exposing an existing skill catalog. */
   skill_authoring_enabled: undefined as boolean | undefined,
   text_only: undefined as boolean | undefined,
+  allow_parameter_overrides: undefined as boolean | null | undefined,
+  allow_caller_instructions: undefined as boolean | null | undefined,
   /** Explicit catalog scope. Missing preserves the legacy enabled + empty = all behavior. */
   skills_scope: undefined as SkillsScope | undefined,
   /** `undefined` = feature disabled by default (no subagent tool injected). */
@@ -528,6 +530,7 @@ export const defaultAgentFormValues = {
     | undefined,
   /** Memory partition: 'agent' isolates memories per (user, agent); default shared pool */
   memory_scope: undefined as MemoryScope | undefined,
+  memory_access: undefined as MemoryAccess | null | undefined,
 };
 
 export const ImageVisionTool: FunctionTool = {
@@ -1250,6 +1253,13 @@ export const tMessageSchema = z.object({
   /** Request-scoped reasoning selection that produced this user turn. */
   reasoningOverride: reasoningOverrideSchema.optional(),
 });
+
+/** What an agent does with a person's memories when it has no memory tool. Without a value, the
+ *  entry point of the run decides. */
+export enum MemoryAccess {
+  read = 'read',
+  none = 'none',
+}
 
 /**
  * Which memory partition an agent reads/writes.

@@ -171,6 +171,12 @@ const PARAGRAPHS_REPLY_MARKER = 'E2E_PARAGRAPHS_REPLY';
 const MERMAID_ARTIFACT_REPLY_MARKER = 'E2E_MERMAID_ARTIFACT_REPLY';
 const LARGE_MERMAID_ARTIFACT_REPLY_MARKER = 'E2E_LARGE_MERMAID_ARTIFACT_REPLY';
 const HTML_ARTIFACT_REPLY_MARKER = 'E2E_HTML_ARTIFACT_REPLY';
+/** Replies with one artifact of the `type` and `body` in the JSON that follows, so that sending it
+ *  again with another body is an update of the same artifact. */
+const ARTIFACT_VERSION_MARKER = 'E2E_ARTIFACT_VERSION:';
+/** Slow enough that the pane opens Preview on the closing `:::` well before the text after it
+ *  completes the new version. */
+const ARTIFACT_VERSION_CHUNK_DELAY_MS = 400;
 const TWO_ARTIFACT_REPLY_MARKER = 'E2E_TWO_ARTIFACT_REPLY';
 const BACKGROUND_DISPATCH_MARKER = 'E2E_BACKGROUND_DISPATCH:';
 const BACKGROUND_COLLECT_MARKER = 'E2E_BACKGROUND_COLLECT:';
@@ -852,6 +858,24 @@ function replyResponses(text) {
           ':::artifact{identifier="e2e-html" type="text/html" title="E2E HTML Artifact"}',
           '<h1>HTML sandbox fixture</h1>',
           ':::',
+        ].join('\n'),
+      ],
+    };
+  }
+
+  if (text.includes(ARTIFACT_VERSION_MARKER)) {
+    const { type, body } = JSON.parse(text.split(ARTIFACT_VERSION_MARKER)[1]);
+    return {
+      sleep: ARTIFACT_VERSION_CHUNK_DELAY_MS,
+      responses: [
+        [
+          `:::artifact{identifier="e2e-version" type="${type}" title="E2E Versions"}`,
+          '```',
+          body,
+          '```',
+          ':::',
+          '',
+          'This version is ready.',
         ].join('\n'),
       ],
     };
@@ -2654,6 +2678,26 @@ function subagentResultResponses(text) {
       };
     },
   };
+}
+
+/**
+ * `E2E_SUBAGENT_TASK:<childId>:<task>`: the parent gives the child that task, word for word, and
+ * repeats what came back. The child answers by itself: nothing here speaks for it. Read from the
+ * messages of the call, so that it goes on after a pause.
+ */
+function subagentTaskInvocationResponse(messages) {
+  const [, childId, task] =
+    getLatestUserText(messages).match(/E2E_SUBAGENT_TASK:([^:\s]+):([^\n]+)/) ?? [];
+  if (!task) {
+    return null;
+  }
+  const id = 'call_e2e_subagent_task';
+  const result = findToolMessage(messages, id);
+  if (result) {
+    return { response: `The parent was told: ${getContentText(result.content)}` };
+  }
+  const args = { description: task, subagent_type: childId };
+  return { response: '', toolCalls: [{ id, name: 'subagent', args, type: 'tool_call' }] };
 }
 
 /**
@@ -4975,6 +5019,7 @@ module.exports = function fakeModelHook(run, context) {
         runManager,
       }) ??
       deferredOAuthInvocationResponse(streamMessages) ??
+      subagentTaskInvocationResponse(streamMessages) ??
       signInToolInvocationResponse({
         graph,
         messages: streamMessages,

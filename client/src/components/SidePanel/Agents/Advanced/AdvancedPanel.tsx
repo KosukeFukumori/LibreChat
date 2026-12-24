@@ -5,12 +5,14 @@ import { useWorkspace } from '~/components/Workspace/presentation';
 import Identifier from '~/components/Workspace/Page/Identifier';
 import BackButton from '~/components/SidePanel/BackButton';
 import { useAgentPanelContext } from '~/Providers';
+import useA2ACard from '~/hooks/Agents/useA2ACard';
 import SupportContact from './SupportContact';
 import MaxAgentSteps from './MaxAgentSteps';
 import { groupHeadingClass } from './ui';
 import AgentChain from './AgentChain';
 import { useLocalize } from '~/hooks';
 import { Panel } from '~/common';
+import Callers from './Callers';
 import { cn } from '~/utils';
 
 export default function AdvancedPanel({
@@ -24,6 +26,15 @@ export default function AdvancedPanel({
   const { watch, control } = useFormContext<AgentForm>();
   const currentAgentId = watch('id');
   const chainIds = watch('agent_ids');
+  const card = useA2ACard(watch('agent'));
+  const identifiers = [
+    ...(currentAgentId
+      ? [{ name: 'com_ui_agent_id', value: currentAgentId, copy: 'com_ui_agent_id_copy' } as const]
+      : []),
+    ...(card
+      ? [{ name: 'com_ui_agent_a2a', value: card, copy: 'com_ui_agent_a2a_copy' } as const]
+      : []),
+  ];
 
   const { setActivePanel } = useAgentPanelContext();
 
@@ -66,10 +77,13 @@ export default function AdvancedPanel({
           />
         )}
 
+        {!remote && <Callers />}
+
         <SupportContact />
 
-        {currentAgentId && (
+        {identifiers.map(({ name, value, copy }) => (
           <div
+            key={name}
             className={
               workspace
                 ? 'flex min-h-12 items-center gap-3'
@@ -78,13 +92,13 @@ export default function AdvancedPanel({
           >
             {/* Labelled like the fields above it; the value takes whatever width is left. */}
             <span className={cn(labelVariants(), 'text-1xs w-auto shrink-0 font-medium')}>
-              {localize('com_ui_agent_id')}
+              {localize(name)}
             </span>
             <div className="flex min-w-0 flex-1 justify-end">
-              <Identifier value={currentAgentId} label={localize('com_ui_agent_id_copy')} />
+              <Identifier value={value} label={localize(copy)} />
             </div>
           </div>
-        )}
+        ))}
       </div>
     </div>
   );

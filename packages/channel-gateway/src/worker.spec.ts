@@ -1442,7 +1442,7 @@ describe('several runs at once', () => {
       [403, { error: { code: 'access_denied', message: 'No access' } }, "don't have access"],
       [403, { error: { code: 'terms_not_accepted' } }, 'accept the terms'],
       [403, { error: { code: 'TWO_FACTOR_ENROLLMENT_REQUIRED' } }, 'two-factor'],
-      [404, { error: { code: 'model_not_found' } }, 'no longer exists'],
+      [404, { error: { code: 'model_not_found' } }, 'Ask your administrator, or use another agent'],
       [404, { error: { code: 'response_not_found' } }, 'Start a new thread'],
       [429, { error: { code: 'insufficient_quota' } }, 'balance'],
       [400, { error: { code: 'content_policy_violation' } }, 'moderation'],
@@ -1464,7 +1464,7 @@ describe('several runs at once', () => {
     test.each([
       [403, { error: { code: 'api_key_authority_changed' } }],
       [404, 'Not Found'],
-      [409, { error: { code: 'idempotency_conflict' } }],
+      [409, { error: { code: 'account_deletion_in_progress' } }],
       [429, { error: { code: 'concurrent_runs_exceeded' } }],
       [503, { error: { code: 'access_denied' } }],
     ])('for now (%i %j) is tried again later', async (status, body) => {
@@ -1473,6 +1473,38 @@ describe('several runs at once', () => {
       await c.work(16, () => jest.mocked(c.log.warn).mock.calls.length > 0);
       expect(refusals()).toEqual([undefined]);
       expect(c.texts(1)).toEqual([':hourglass_flowing_sand: Working…']);
+    });
+
+    test('by a server that is still the older version is answered on a later try', async () => {
+      const c = crowd(1);
+      const [f] = c.runs;
+      const refusals = refusedBy(f, 403, { error: { code: 'api_key_authority_changed' } });
+      let again = false;
+      await c.work(16, () => {
+        // Its lease ends, and the next claim reaches a server that knows the request.
+        if (!again && jest.mocked(c.log.warn).mock.calls.length) {
+          delete f.hooks.response;
+          f.lease.fence.epoch++;
+          again = Boolean(c.queue.push(f));
+        }
+        return delivered(c.runs);
+      });
+      expect(refusals()).toEqual([undefined, undefined]);
+      expect(c.texts(1)).toEqual(answered);
+    });
+
+    test('because an earlier start sent other words goes on with the answer to that start', async () => {
+      const c = crowd(1);
+      const [f] = c.runs;
+      const refusals = refusedBy(f, 409, { error: { code: 'idempotency_conflict' } });
+      f.hooks.prepare = () => {
+        if (!f.requests.at(-1)?.body.refused) return f.grant;
+        delete f.hooks.response;
+        return { ...f.grant, responseId: 'resp_test' };
+      };
+      await c.work(16, () => delivered(c.runs) || jest.mocked(c.log.warn).mock.calls.length > 0);
+      expect(refusals()).toEqual([undefined, 'start_refused']);
+      expect(c.texts(1)).toEqual(answered);
     });
 
     test('for want of a sign-in ends once and asks that user privately', async () => {

@@ -23,6 +23,7 @@ import {
   providerEndpointMap,
   normalizeEndpointName,
   mapModelToAzureConfig,
+  isOpenAILikeProvider,
   resolveUseResponsesApi,
   isGpt6Cyber,
   alwaysReasons,
@@ -69,6 +70,7 @@ import type { AppConfig, IAgentFadingTier } from '@librechat/data-schemas';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { Callbacks } from '@langchain/core/callbacks/manager';
 import type { ResolvedToolApprovalHook, ToolApprovalHookContext } from '~/agents/hitl/hooks';
+import type { A2ABinding, A2AChildHost, A2AFileHost, A2AParent, A2ATurn } from './a2a';
 import type { TerminalSteerHook, SteerPreemption } from '~/agents/steering/runtime';
 import type { ModelBoundChatModelCallback } from '~/middleware/modelBoundContent';
 import type { createQueuedCompactionControl } from '~/agents/queuedCompaction';
@@ -96,8 +98,8 @@ import type { SessionSend } from './sessions/contract';
 import type { RunFileSession } from './files/session';
 import type { SessionTools } from './sessions/tools';
 import type { PromptClock } from './contextUpdates';
+import type { GoogleServiceKey } from '~/utils/key';
 import type { SdkAgentRuntimeLoader } from './sdk';
-import type { A2AFileHost, A2ATurn } from './a2a';
 import type { AgentUsage } from '~/insights/runs';
 import type { RunFadingTiers } from './fading';
 import type { ServerRequest } from '~/types';
@@ -163,6 +165,14 @@ import {
   resolveCompactionPolicy,
 } from './overflow';
 import {
+  createA2ARun,
+  canA2AChildAsk,
+  describeA2AChild,
+  collectA2AChildren,
+  wrapSubagentContext,
+  createA2AChildInputs,
+} from './a2a';
+import {
   resolveStreamLimits,
   resolveModelTransportTimeouts,
   resolveSubagentMaxTurns,
@@ -179,10 +189,27 @@ import {
   protectCalculatorHandler,
 } from '~/protection/calculator';
 import {
+  constructAzureURL,
+  getAzureCredentials,
+  isCanonicalAzureURL,
+  constructAzureResponsesURL,
+} from '~/utils/azure';
+import {
   isHITLEnabled,
   resolveToolApprovalPolicy,
   exemptAskUserQuestionFromApproval,
 } from '~/agents/hitl/policy';
+import {
+  getBuiltInBaseURL,
+  hasFixedAzureOrigin,
+  getPromptCacheRetention,
+} from '~/endpoints/openai/initialize';
+import {
+  mergeHeaders,
+  mergeGoogleHeaders,
+  resolveModelHeaders,
+  resolveConfigHeaders,
+} from '~/utils/headers';
 import {
   ASK_USER_QUESTION_TOOL_NAME,
   createAskUserQuestionTool,
@@ -195,13 +222,12 @@ import {
 import { applyCustomHandoffPromptKeyCompatibility } from '~/agents/handoffPromptKeyCompatibility';
 import { buildPromptCacheKey, PROMPT_CACHE_MARKER_FIELDS } from '~/endpoints/openai/promptCache';
 import { getAzureModelConfig, getOpenAIEndpointParameters } from '~/endpoints/openai/parameters';
+import { getSummaryKey, loadSummaryServiceKey, resolveSummaryCredentials } from './summarizer';
 import { stripIntentFromToolRegistry, stripIntentFromToolDefinitions } from '~/agents/intent';
 import { resolveAgentBuilderRunApproval, removeAgentBuilderTools } from '~/agents/builder';
 import { createAgentToolApprovalSession, bindRunToolApprovalSession } from './hitl/modes';
-import { resolveConfigHeaders, resolveModelHeaders, mergeHeaders } from '~/utils/headers';
 import { createSdkAgentRun, resolveSdkAgentBinding, SdkAgentRuntimeError } from './sdk';
 import { interruptToolHandler, supportsRunInterruption } from '~/agents/steering/tools';
-import { getBuiltInBaseURL, hasFixedAzureOrigin } from '~/endpoints/openai/initialize';
 import { ARTIFACT_WRITE_TOOL_NAMES, INSPECT_ARTIFACT } from '~/exhibit/tools/names';
 import { formatRunDateContext, hasConversationDateContext } from './contextUpdates';
 import { getLLMConfig as getAnthropicLLMConfig } from '~/endpoints/anthropic/llm';
@@ -210,9 +236,10 @@ import { hasModelBoundContentProtection } from '../middleware/modelBoundContent'
 import { reportSubagentResolutionFailure } from '~/agents/failures/subagent';
 import { CREATE_FILE_TOOL_NAME, EDIT_FILE_TOOL_NAME } from '~/agents/tools';
 import { SEND_MESSAGE, sessionSendApprovalAsks } from './sessions/contract';
+import { getWithheldCredential, sendsOperatorCredential } from './withheld';
 import { buildAgentInitialToolSessions } from '~/agents/codeFilesSession';
+import { getGoogleReverseProxyUrl } from '~/endpoints/google/initialize';
 import { getDirectDispatcher, getProxyDispatcher } from '~/utils/proxy';
-import { getAzureCredentials, constructAzureURL } from '~/utils/azure';
 import { buildEffectiveToolApprovalPolicy } from '~/agents/hitl/allow';
 import { supportsQueuedCompaction } from '~/agents/queuedCompaction';
 import { prepareQueuedCodeFileContext } from '~/files/code/queued';
@@ -222,6 +249,7 @@ import { shareDeferredDefinitions } from '~/agents/deferral';
 import { buildToolApprovalHooks } from '~/agents/hitl/hooks';
 import { getAgentCheckpointer } from '~/agents/checkpointer';
 import { getReasoningReplayTarget } from './reasoningReplay';
+import { usesVertexAI } from '~/endpoints/anthropic/vertex';
 import { getPluginHookSource } from '~/agents/hooks/source';
 import { getOpenAIConfig } from '~/endpoints/openai/config';
 import { createMCPSignInToolTracker } from './hitl/signin';
@@ -239,9 +267,9 @@ import { getToolDispatch } from './turnContext/tools';
 import { applySessionSpend } from './sessions/budget';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { applyTestRunHook } from '~/agents/testHook';
-import { getWithheldCredential } from './withheld';
 import { frameDynamicInstructions } from './tail';
-import { createA2ARun } from './a2a';
+import { getToolNameAliases } from '~/mcp/alias';
+import { skillPrimeBody } from './skills';
 
 /** Expected shape of JSON tool search results */
 interface ToolSearchJsonResult {
@@ -690,6 +718,8 @@ export type LazySubagentAgent = Pick<
   /** Lightweight graph-member metadata used only by run-wide capability gates. */
   subagentGraphMemberMetadata?: SubagentTreeNode[];
   resolve: (context: SubagentResolveContext) => Promise<RunAgent>;
+  /** The remote agent this child runs on, which takes the place of its model, tools and settings. */
+  a2a?: A2ABinding;
   /**
    * Wraps the whole selection, through the inputs handed to the SDK, so host state the
    * call reserved is kept only when the child is actually exposed.
@@ -712,6 +742,7 @@ type SubagentTreeNode = Pick<
   | 'mcpToolAliases'
 > & {
   model_parameters?: Pick<NonNullable<RunAgent['model_parameters']>, 'model'> | null;
+  a2a?: A2ABinding;
   codeExecutionChoices?: CodeExecutionContext[];
   subagentAgentConfigs?: SubagentTreeNode[];
   lazySubagentConfigs?: SubagentTreeNode[];
@@ -882,6 +913,95 @@ function summarizationReasoningEffort(
     : undefined;
 }
 
+/** What the header templates of a summary request are filled in with. */
+interface SummaryHeaderContext {
+  user?: Partial<t.RequestUser>;
+  tenantId?: string;
+  requestBody?: t.RequestBody;
+  agent?: Partial<Agent>;
+}
+
+/** The headers librechat.yaml gives a built-in endpoint, its own over those of `endpoints.all`. */
+function getEndpointHeaders(
+  appConfig: AppConfig,
+  endpoint: EModelEndpoint.openAI | EModelEndpoint.anthropic | EModelEndpoint.google,
+  { user, tenantId, requestBody, agent }: SummaryHeaderContext,
+): Record<string, string> | undefined {
+  const { endpoints } = appConfig;
+  const headers = mergeHeaders(endpoints?.all?.headers, endpoints?.[endpoint]?.headers);
+  return (
+    headers &&
+    resolveModelHeaders({
+      headers,
+      user: createSafeUser(user),
+      tenantId,
+      body: requestBody,
+      agent,
+    })
+  );
+}
+
+/** The address the operator set for a built-in endpoint in place of the provider's own. */
+function getConfiguredAddress(provider: string, appConfig: AppConfig): string | undefined {
+  const { ANTHROPIC_REVERSE_PROXY, BEDROCK_REVERSE_PROXY } = process.env;
+  const { anthropic, google } = appConfig.endpoints ?? {};
+  switch (provider) {
+    case Providers.ANTHROPIC:
+      return usesVertexAI(anthropic?.vertexConfig) ? undefined : ANTHROPIC_REVERSE_PROXY;
+    case Providers.GOOGLE:
+      return getGoogleReverseProxyUrl(google?.baseURL, process.env);
+    case Providers.BEDROCK:
+      return BEDROCK_REVERSE_PROXY && `https://${BEDROCK_REVERSE_PROXY}`;
+    case Providers.OPENAI:
+      return getBuiltInBaseURL(provider);
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The client options that send a summary to the address the operator set for the endpoint, with
+ * the headers a normal request there carries; `undefined` when the provider's own address stands.
+ * `key` is the one the Google client sends, which `GOOGLE_AUTH_HEADER` repeats as a bearer token.
+ */
+function getProxiedClientOptions(
+  provider: string,
+  model: string,
+  key: unknown,
+  appConfig: AppConfig,
+  headerContext: SummaryHeaderContext,
+): SummarizationClientOverrides | undefined {
+  const address = getConfiguredAddress(provider, appConfig);
+  if (!address) {
+    return undefined;
+  }
+  if (provider === Providers.BEDROCK) {
+    return { endpointHost: process.env.BEDROCK_REVERSE_PROXY };
+  }
+  if (provider === Providers.ANTHROPIC) {
+    /** Only the transport is used, so the key stays the one the client resolves. */
+    const { llmConfig } = getAnthropicLLMConfig('unused', {
+      modelOptions: { model },
+      proxy: process.env.PROXY ?? undefined,
+      reverseProxyUrl: address,
+      headers: getEndpointHeaders(appConfig, EModelEndpoint.anthropic, headerContext),
+    });
+    return { anthropicApiUrl: address, clientOptions: llmConfig.clientOptions };
+  }
+  if (provider === Providers.GOOGLE) {
+    return {
+      baseUrl: address,
+      customHeaders: mergeGoogleHeaders(
+        getEndpointHeaders(appConfig, EModelEndpoint.google, headerContext),
+        key && isEnabled(process.env.GOOGLE_AUTH_HEADER)
+          ? { Authorization: `Bearer ${key}` }
+          : undefined,
+      ),
+    };
+  }
+  return undefined;
+}
+
 /**
  * Builds the model-specific request shaping a built-in provider's client needs,
  * for the cross-provider case where the SDK builds that client from these
@@ -893,55 +1013,62 @@ function summarizationReasoningEffort(
  * defaults its model-specific constraints off without that declaration
  * (LibreChat#15598).
  *
- * Credentials and base URLs are not returned: the SDK still resolves them as
- * before. Cross-provider OpenAI-family clients do receive the Agent transport
- * timeout policy, even when a URL override prevents built-in request shaping.
+ * Credentials are not returned: `resolveSummaryCredentials` decides them, and `key` is
+ * the one it found. The address and headers are, when the operator set an address for
+ * the endpoint. Cross-provider OpenAI-family clients do receive the Agent transport
+ * timeout policy, and the address the parameters name, even when that URL override
+ * prevents built-in request shaping.
  */
 function resolveBuiltInClientOverrides(
   provider: string,
   target: {
     model?: string;
     parameters?: SummarizationConfig['parameters'];
-    agentProvider?: string;
   },
   appConfig: AppConfig,
-  user?: Partial<t.RequestUser>,
+  headerContext: SummaryHeaderContext,
+  key?: unknown,
 ): SummarizationClientOverrides | undefined {
+  const { user } = headerContext;
   const { model, parameters } = target;
-  /**
-   * Mirrors the SDK's own condition: when the summarization provider matches the
-   * agent's, `buildSummarizationClientConfig` spreads the agent's resolved client
-   * options and these parameters layer on top. A custom-endpoint agent is
-   * normalized to the `openAI` provider while keeping its own endpoint name, so
-   * declaring built-in constraints here would claim OpenAI's contract for that
-   * gateway.
-   */
-  if (provider === target.agentProvider) {
-    return undefined;
-  }
   let transportOverrides: SummarizationClientOverrides | undefined;
   if (provider === Providers.OPENAI || provider === Providers.AZURE) {
     const timeouts = resolveModelTransportTimeouts(appConfig.endpoints?.agents);
+    /** The client reads its address here only, not from the `baseURL` of the parameters. */
+    const { baseURL: address } = summarizationTransportOverrides(parameters);
     transportOverrides = {
       configuration: {
+        ...(isNonEmptyString(address) && { baseURL: address }),
         fetchOptions: {
           dispatcher:
             getProxyDispatcher(process.env.PROXY, timeouts) ?? getDirectDispatcher(timeouts),
         },
       },
     };
+  } else if (isNonEmptyString(model) && !setsSummarizationAddress(provider, false, parameters)) {
+    transportOverrides = getProxiedClientOptions(provider, model, key, appConfig, headerContext);
   }
   const baseURL = getBuiltInBaseURL(provider);
   /** URL overrides still get timeouts, but must not inherit first-party request shaping. */
   if (!isNonEmptyString(model) || hasBaseURLOverride(parameters) || isUserProvided(baseURL)) {
     return transportOverrides;
   }
-  const { llmConfig } = getOpenAIConfig(
+  const isProxiedOpenAI = provider === Providers.OPENAI && !!baseURL;
+  const { llmConfig, configOptions } = getOpenAIConfig(
     '',
     {
       requestIdentity: { userId: user?.id, tenantId: user?.tenantId },
       modelOptions: { model, reasoning_effort: summarizationReasoningEffort(parameters) },
       reverseProxyUrl: baseURL,
+      proxy: process.env.PROXY ?? undefined,
+      headers: isProxiedOpenAI
+        ? getEndpointHeaders(appConfig, EModelEndpoint.openAI, headerContext)
+        : undefined,
+      transportTimeouts: resolveModelTransportTimeouts(appConfig.endpoints?.agents),
+      promptCacheRetention:
+        provider === Providers.OPENAI
+          ? getPromptCacheRetention(appConfig, EModelEndpoint.openAI)
+          : undefined,
     },
     provider,
   );
@@ -952,6 +1079,9 @@ function resolveBuiltInClientOverrides(
     streaming: _streaming,
     ...shaping
   } = llmConfig;
+  if (isProxiedOpenAI) {
+    transportOverrides = { configuration: configOptions };
+  }
   return Object.keys(shaping).length > 0
     ? { ...shaping, ...transportOverrides }
     : transportOverrides;
@@ -1122,6 +1252,7 @@ function resolveOpenAISummarization(
         agent: headerContext.agent,
       }),
       transportTimeouts: resolveModelTransportTimeouts(appConfig?.endpoints?.agents),
+      promptCacheRetention: getPromptCacheRetention(appConfig, EModelEndpoint.openAI),
     },
     EModelEndpoint.openAI,
   );
@@ -1134,6 +1265,7 @@ function resolveOpenAISummarization(
       firstPartyEndpoint: llmConfig.firstPartyEndpoint ?? false,
       reasoning: llmConfig.reasoning,
       modelKwargs: llmConfig.modelKwargs ?? {},
+      promptCacheRetention: llmConfig.promptCacheRetention,
       configuration: configOptions,
     },
   };
@@ -1181,6 +1313,14 @@ function resolveAnthropicSummarization(
     clientOverrides: { ...llmConfig, apiKey, maxTokens: undefined, createClient: undefined },
   };
 }
+
+function isSameAddress(left: string, right: string | undefined): boolean {
+  return left.replace(/\/+$/, '') === right?.replace(/\/+$/, '');
+}
+
+/** Why nothing is sent to an address the parameters name without a key that may go there. */
+const NO_SUMMARY_KEY =
+  'the address in "summarization.parameters" needs an API key set with it, or one the server sets for that endpoint.';
 
 type AzureSummarizationTarget = Omit<ReturnType<typeof mapModelToAzureConfig>, 'azureOptions'> & {
   azureOptions: t.AzureOptions;
@@ -1247,9 +1387,41 @@ function azureSummarizationSource(agent: RunAgent): AzureSummarizationTarget {
 }
 
 /**
+ * Whether two base URLs lead to one place for an Azure key: the same Azure resource, whatever the
+ * path, or the same path of a gateway, whichever API of it they name.
+ */
+function isSameAzureAddress(
+  left: string,
+  right: string | undefined,
+  azureOptions: t.AzureOptions,
+): boolean {
+  try {
+    const [a, b] = [left, right].map((url) => constructAzureResponsesURL(url, azureOptions));
+    return (
+      a.origin === b.origin &&
+      (isCanonicalAzureURL(a.origin) || isSameAddress(a.pathname, b.pathname))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `address` is neither the one the target sends to nor its own Azure resource. */
+function leavesAzureTarget(
+  address: string,
+  { baseURL, azureOptions }: AzureSummarizationTarget,
+): boolean {
+  return ![baseURL ?? getSharedAzureBaseURL(), undefined].some((own) =>
+    isSameAzureAddress(address, own, azureOptions),
+  );
+}
+
+/**
  * Resolve the summary model's deployment and transport before the SDK inherits agent options.
  * A same-provider summarizer layers these over the agent's client options, so a summary group
  * without a base path clears the agent's instead of sending its deployment to that resource.
+ * A key a user entered stays with the address it was entered for: at another one the parameters
+ * name, the summary of that user's agent is resolved from the server's own Azure settings.
  * Returns `undefined` when the model cannot be resolved without a per-user lookup.
  */
 function resolveAzureSummarization(
@@ -1264,26 +1436,51 @@ function resolveAzureSummarization(
   },
   summaryModelFromCaller: boolean,
   storedTransport: boolean,
-  source?: RunAgent,
+  isKeyWithheld: boolean,
+  agent?: RunAgent,
 ): { provider: string; clientOverrides: SummarizationClientOverrides } | undefined {
-  const sourceOptions = source?.model_parameters as Partial<t.OAIClientOptions> | undefined;
-  const target = source
-    ? azureSummarizationSource(source)
-    : resolveAzureSummarizationTarget(
-        model,
-        appConfig?.endpoints?.[EModelEndpoint.azureOpenAI],
-        headerContext.tenantId,
-      );
+  const azureConfig = appConfig?.endpoints?.[EModelEndpoint.azureOpenAI];
+  const overrides = summarizationTransportOverrides(parameters);
+  const address = isNonEmptyString(overrides.baseURL) ? overrides.baseURL : undefined;
+  /** The Azure client also reads a key set under its own name for it. */
+  const ownKey = [overrides.apiKey, parameters?.azureOpenAIApiKey].find(isNonEmptyString);
+  const agentUsesUserCredentials =
+    agent != null &&
+    !(agent.model != null && azureConfig?.modelGroupMap[agent.model]) &&
+    (isUserProvided(process.env.AZURE_API_KEY) || isUserProvided(process.env.AZURE_OPENAI_BASEURL));
+  let source = agent;
+  let target = agent && azureSummarizationSource(agent);
+  if (
+    target == null ||
+    (agentUsesUserCredentials &&
+      address != null &&
+      ownKey == null &&
+      leavesAzureTarget(address, target))
+  ) {
+    source = undefined;
+    target = resolveAzureSummarizationTarget(model, azureConfig, headerContext.tenantId);
+  }
   if (!target) {
     return undefined;
   }
   const { baseURL, headers, serverless, group } = target;
-  const overrides = summarizationTransportOverrides(parameters);
+  const sourceOptions = source?.model_parameters as Partial<t.OAIClientOptions> | undefined;
   const overridden = storedTransport && overrides.baseURL != null;
-  const azureOptions: t.AzureOptions = {
-    ...target.azureOptions,
-    azureOpenAIApiKey: overrides.apiKey ?? target.azureOptions.azureOpenAIApiKey,
-  };
+  let apiKey = overrides.apiKey ?? target.azureOptions.azureOpenAIApiKey;
+  if (address != null) {
+    apiKey = getSummaryKey(parameters, ownKey ?? target.azureOptions.azureOpenAIApiKey);
+    if (
+      apiKey == null ||
+      (isKeyWithheld && (ownKey != null || leavesAzureTarget(address, target)))
+    ) {
+      warnUnresolvedSummarization(
+        `Summarization with Azure OpenAI model "${model}" is disabled: ${NO_SUMMARY_KEY}`,
+        headerContext.tenantId,
+      );
+      return undefined;
+    }
+  }
+  const azureOptions: t.AzureOptions = { ...target.azureOptions, azureOpenAIApiKey: apiKey };
   /** An agent's own transport is already resolved, so a user-provided setting adds nothing to it. */
   const sharedBaseURL = source
     ? getSharedAzureBaseURL()
@@ -1313,14 +1510,7 @@ function resolveAzureSummarization(
     : undefined;
   const sourceURL = baseURL ? constructAzureURL({ baseURL, azureOptions }) : undefined;
   const sourceIsGuarded = sourceOptions?.configuration?.fetchOptions?.redirect === 'error';
-  const sourceModelGroup =
-    source?.model == null
-      ? undefined
-      : appConfig?.endpoints?.[EModelEndpoint.azureOpenAI]?.modelGroupMap[source.model];
-  const sourceUsesUserCredentials =
-    source != null &&
-    !sourceModelGroup &&
-    (isUserProvided(process.env.AZURE_API_KEY) || isUserProvided(process.env.AZURE_OPENAI_BASEURL));
+  const sourceUsesUserCredentials = source != null && agentUsesUserCredentials;
   const sameOrigin =
     sourceURL &&
     resolvedTransportURL &&
@@ -1343,7 +1533,6 @@ function resolveAzureSummarization(
   const userSelectedOrigin =
     (sourceIsGuarded && (overrides.baseURL == null || sameOrigin === true)) ||
     (originTemplate != null && !hasFixedAzureOrigin(originTemplate));
-  const azureConfig = appConfig?.endpoints?.[EModelEndpoint.azureOpenAI];
   const groupName = azureConfig?.modelGroupMap[source?.model ?? model]?.group;
   const servedGroup = groupName ? azureConfig?.groupMap[groupName] : undefined;
   const isStoredGroup =
@@ -1423,6 +1612,10 @@ function resolveAzureSummarization(
         source?.model ?? model,
       ).reasoningEfforts,
       transportTimeouts: resolveModelTransportTimeouts(appConfig?.endpoints?.agents),
+      /** A self-summary keeps the value already resolved on the agent's options. */
+      promptCacheRetention: source
+        ? undefined
+        : getPromptCacheRetention(appConfig, EModelEndpoint.azureOpenAI),
     },
     EModelEndpoint.azureOpenAI,
   );
@@ -1450,6 +1643,7 @@ function resolveAzureSummarization(
       useResponsesApi: llmConfig.useResponsesApi ?? false,
       firstPartyEndpoint: llmConfig.firstPartyEndpoint ?? false,
       reasoning: llmConfig.reasoning ?? (preservesApiMode ? sourceOptions?.reasoning : undefined),
+      promptCacheRetention: llmConfig.promptCacheRetention ?? sourceOptions?.promptCacheRetention,
       modelKwargs: {
         ...(preservesApiMode ? sourceKwargs : undefined),
         ...inheritedTokenLimit,
@@ -1461,6 +1655,29 @@ function resolveAzureSummarization(
         : configOptions,
     },
   };
+}
+
+/** Where the OpenAI client sends its requests when no address is set for it. */
+const OPENAI_BASE_URL = 'https://api.openai.com/v1';
+
+/**
+ * On the agent's provider the SDK layers these over the agent's own client options, so a
+ * different endpoint or address replaces the agent's API mode, first-party declaration, reasoning,
+ * request kwargs (an Azure Astra agent's Responses routing, for one) and prompt-cache
+ * identity instead of inheriting them. The cache key in particular names the agent's stable
+ * prefix, which a summarization request does not send.
+ */
+function replaceAgentOptions(
+  overrides: SummarizationClientOverrides,
+): SummarizationClientOverrides {
+  overrides.useResponsesApi ??= false;
+  overrides.firstPartyEndpoint ??= false;
+  overrides.modelKwargs ??= {};
+  overrides.reasoning ??= undefined;
+  overrides.promptCacheKey ??= undefined;
+  overrides.promptCacheRetention ??= undefined;
+  overrides.promptCacheExplicit ??= false;
+  return overrides;
 }
 
 /**
@@ -1485,13 +1702,21 @@ function resolveSummarizationProvider(
     model?: string;
     parameters?: SummarizationConfig['parameters'];
     agentProvider?: string;
+    enabled?: boolean;
+    /** Whether a stored document would send one of the operator's credentials to its own address. */
+    isWithheld?: boolean;
+    /** Whether the parameters name another address than the agent's client sends to. */
+    leavesAgentClient?: boolean;
+    serviceKey?: GoogleServiceKey;
   } = {},
 ): {
   provider: string;
+  /** The name the endpoint gives the model, when it has one of its own. */
+  model?: string;
   clientOverrides?: SummarizationClientOverrides;
-  /** The endpoint's stored address is refused, so nothing is summarized there. */
+  /** The endpoint's address is refused or unusable, so nothing is summarized there. */
   unavailable?: boolean;
-  /** Whether the client is the named custom endpoint's own. */
+  /** Whether the client is the named custom endpoint's own, at the address set for it. */
   isCustom?: boolean;
 } {
   if (!appConfig || !isNonEmptyString(rawProvider)) {
@@ -1502,19 +1727,121 @@ function resolveSummarizationProvider(
       provider: rawProvider,
       appConfig,
     });
+    const { model, parameters, agentProvider } = target;
+    const readsBaseURL = customEndpointConfig
+      ? customEndpointConfig.provider !== EModelEndpoint.anthropic
+      : overrideProvider === Providers.OPENAI;
+    const named = summarizationTransportOverrides(parameters).baseURL;
+    /** The address the parameters name, unless it repeats the custom endpoint's own. */
+    const own =
+      readsBaseURL &&
+      target.enabled !== false &&
+      isNonEmptyString(named) &&
+      !isSameAddress(named, extractEnvVariable(customEndpointConfig?.baseURL ?? ''))
+        ? named
+        : undefined;
+    /**
+     * Mirrors the SDK's own condition: when the summarization provider matches the
+     * agent's, `buildSummarizationClientConfig` spreads the agent's resolved client
+     * options and these parameters layer on top. A custom-endpoint agent is
+     * normalized to the `openAI` provider while keeping its own endpoint name, so
+     * declaring built-in constraints here would claim OpenAI's contract for that
+     * gateway.
+     */
+    const sharesClient = overrideProvider === agentProvider;
+    const keepsClient = sharesClient && (own == null || target.leavesAgentClient !== true);
+    if (!customEndpointConfig && (keepsClient || target.enabled === false)) {
+      return { provider: overrideProvider };
+    }
+    let address = own;
+    if (
+      own == null &&
+      !customEndpointConfig &&
+      !setsSummarizationAddress(overrideProvider, false, parameters)
+    ) {
+      address = getConfiguredAddress(overrideProvider, appConfig);
+    }
+    const refuse = (reason: string) => {
+      warnUnresolvedSummarization(
+        `Summarization with "${rawProvider}" is disabled: ${reason}`,
+        headerContext.tenantId,
+      );
+      return { provider: overrideProvider, unavailable: true };
+    };
+    if (
+      address &&
+      (own != null || !isUserProvided(address)) &&
+      (hasUnresolvedPlaceholder(address) || !isSummarizationURLAvailable(address))
+    ) {
+      return refuse('the address configured for that endpoint is not a valid URL.');
+    }
+    if (own != null && target.isWithheld) {
+      return refuse(
+        'the address saved for it needs an API key saved with it. The keys of librechat.yaml and the environment are only sent to an address set there.',
+      );
+    }
     if (!customEndpointConfig) {
-      return {
+      if (!isNonEmptyString(model)) {
+        return { provider: overrideProvider };
+      }
+      const credentials = resolveSummaryCredentials({
+        env: process.env,
+        model,
+        address,
+        appConfig,
+        parameters,
         provider: overrideProvider,
-        clientOverrides: resolveBuiltInClientOverrides(
-          overrideProvider,
-          target,
-          appConfig,
-          headerContext.user,
-        ),
+        serviceKey: target.serviceKey,
+        headers:
+          overrideProvider === Providers.ANTHROPIC
+            ? getEndpointHeaders(appConfig, EModelEndpoint.anthropic, headerContext)
+            : undefined,
+      });
+      if (!credentials.ok) {
+        return refuse(
+          credentials.error.code === 'user_provided'
+            ? 'each user enters the API key or address of that endpoint, and a summary needs ones the server sets.'
+            : 'the Google service account or model deployment it uses on Vertex AI is not available.',
+        );
+      }
+      const { value } = credentials;
+      const overrides = resolveBuiltInClientOverrides(
+        overrideProvider,
+        target,
+        appConfig,
+        headerContext,
+        value.options?.apiKey,
+      );
+      if (sharesClient) {
+        const apiKey = getSummaryKey(parameters, process.env.OPENAI_API_KEY);
+        if (apiKey == null) {
+          return refuse(NO_SUMMARY_KEY);
+        }
+        return {
+          provider: overrideProvider,
+          clientOverrides: {
+            ...replaceAgentOptions({ ...overrides, apiKey }),
+            /** Not `false`, which would keep a model that needs the Responses API from it. */
+            useResponsesApi: undefined,
+          },
+        };
+      }
+      return {
+        model: value.model,
+        provider: value.provider ?? overrideProvider,
+        clientOverrides:
+          overrides || value.options ? { ...overrides, ...value.options } : undefined,
       };
     }
-    const rawApiKey = customEndpointConfig.apiKey ?? '';
-    const rawBaseURL = customEndpointConfig.baseURL ?? '';
+    let rawApiKey = customEndpointConfig.apiKey ?? '';
+    if (own != null) {
+      const key = getSummaryKey(parameters, extractEnvVariable(rawApiKey));
+      if (key == null) {
+        return refuse(NO_SUMMARY_KEY);
+      }
+      rawApiKey = key;
+    }
+    const rawBaseURL = own ?? customEndpointConfig.baseURL ?? '';
     /**
      * User-provided credentials require an async DB lookup and expiry checks
      * that are out of scope here. Keep the raw provider so the SDK surfaces
@@ -1527,7 +1854,8 @@ function resolveSummarizationProvider(
       return { provider: rawProvider };
     }
     const { allowedAddresses } = appConfig.endpoints ?? {};
-    const isStored = isStoredEndpoint(appConfig, customEndpointConfig);
+    /** An address of the parameters' own is guarded with them (`guardSummarizationOptions`). */
+    const isStored = own == null && isStoredEndpoint(appConfig, customEndpointConfig);
     if (
       isStored &&
       hasInternalAddress(rawProvider, getEndpointURLs(customEndpointConfig), allowedAddresses)
@@ -1555,10 +1883,11 @@ function resolveSummarizationProvider(
      * Resolve templated header values (e.g. `${PORTKEY_API_KEY}`,
      * `{{LIBRECHAT_BODY_PARENTMESSAGEID}}`) before handing them to
      * `getOpenAIConfig`, matching the agent main flow where `resolveHeaders`
-     * runs on `llmConfig.configuration.defaultHeaders`.
+     * runs on `llmConfig.configuration.defaultHeaders`. They belong to the endpoint's address, so
+     * they stay behind when the parameters name another.
      */
     const resolvedHeaders =
-      customEndpointConfig.headers != null
+      own == null && customEndpointConfig.headers != null
         ? resolveModelHeaders({
             headers: customEndpointConfig.headers as Record<string, string>,
             user: createSafeUser(headerContext.user),
@@ -1664,22 +1993,10 @@ function resolveSummarizationProvider(
     if (customEndpointConfig.dropParams?.includes('useResponsesApi')) {
       clientOverrides.useResponsesApi = false;
     }
-    /**
-     * On the agent's provider the SDK layers these over the agent's own client options, so this
-     * different endpoint replaces the agent's API mode, first-party declaration, reasoning,
-     * request kwargs (an Azure Astra agent's Responses routing, for one) and prompt-cache
-     * identity instead of inheriting them. The cache key in particular names the agent's stable
-     * prefix, which a summarization request does not send.
-     */
     if (provider === target.agentProvider) {
-      clientOverrides.useResponsesApi ??= false;
-      clientOverrides.firstPartyEndpoint ??= false;
-      clientOverrides.modelKwargs ??= {};
-      clientOverrides.reasoning ??= undefined;
-      clientOverrides.promptCacheKey ??= undefined;
-      clientOverrides.promptCacheExplicit ??= false;
+      replaceAgentOptions(clientOverrides);
     }
-    return { provider, clientOverrides, isCustom: true };
+    return { provider, clientOverrides, isCustom: own == null };
   } catch (error) {
     logger.warn(
       `[resolveSummarizationProvider] failed to resolve "${rawProvider}"; falling back to raw provider`,
@@ -1708,6 +2025,23 @@ function setsSummarizationAddress(
   return isPlainObject(configuration) && isNonEmptyString(configuration.baseURL);
 }
 
+/** Whether the parameters name another address than the one the agent's OpenAI client sends to. */
+function namesOtherAddress(
+  parameters: SummarizationConfig['parameters'],
+  agent: RunAgent | undefined,
+  agentEndpoint: string | undefined,
+): boolean {
+  const { baseURL } = summarizationTransportOverrides(parameters);
+  if (!isNonEmptyString(baseURL)) {
+    return false;
+  }
+  const inherited = agent?.model_parameters as Record<string, unknown> | undefined;
+  const current =
+    summarizationTransportOverrides(inherited).baseURL ??
+    (agentEndpoint === EModelEndpoint.openAI ? OPENAI_BASE_URL : undefined);
+  return !isSameAddress(extractEnvVariable(baseURL), current);
+}
+
 /** Shapes a SummarizationConfig into the format expected by AgentInputs. */
 function shapeSummarizationConfig(
   config: SummarizationConfig | undefined,
@@ -1722,14 +2056,23 @@ function shapeSummarizationConfig(
     agent?: Partial<Agent>;
   },
   agent?: RunAgent,
+  serviceKey?: GoogleServiceKey,
 ) {
-  const rawProvider = config?.provider ?? fallbackProvider;
+  /** An address of the parameters' own takes the summary off the client of the agent. */
+  const leavesAgentClient =
+    config?.enabled !== false &&
+    agentEndpoint !== EModelEndpoint.azureOpenAI &&
+    isOpenAILikeProvider(fallbackProvider) &&
+    namesOtherAddress(config?.parameters, agent, agentEndpoint);
+  const rawProvider =
+    config?.provider ?? (leavesAgentClient ? agentEndpoint : undefined) ?? fallbackProvider;
   /**
    * When the summarization provider resolves to the same custom endpoint as
    * the main agent, skip client-option overrides. The SDK's self-summarize
    * path will reuse `agentContext.clientOptions` as-is, preserving any
    * request-resolved dynamic headers, fetch/proxy options, and other state
    * that `getOpenAIConfig` produced from raw yaml config does not capture.
+   * None of it belongs at another address, so one the parameters name is resolved like any other.
    */
   const isSameEndpointAsAgent =
     agentEndpoint != null &&
@@ -1743,6 +2086,8 @@ function shapeSummarizationConfig(
   const userParameters = expandSummarizationTransport(config?.parameters, targetsAzure);
   /** Compared before variables are expanded, as librechat.yaml holds them. */
   const storedTransport = isStoredSummarization(appConfig, config?.parameters);
+  const needsOwnKey =
+    storedTransport && appConfig != null && sendsOperatorCredential(appConfig, config?.parameters);
 
   const selfAzureModel =
     agentEndpoint === EModelEndpoint.azureOpenAI &&
@@ -1759,14 +2104,16 @@ function shapeSummarizationConfig(
     (agentEndpoint !== EModelEndpoint.azureOpenAI ||
       model !== fallbackModel ||
       overridesAzureTransport);
+  const isKeyWithheld = needsOwnKey && isNonEmptyString(transportOverrides.baseURL);
   const azureOverrides = selectsAzureDeployment
     ? resolveAzureSummarization(
-        model,
+        selfAzureModel ? (agent?.model ?? model) : model,
         appConfig,
         userParameters,
         headerContext,
         config?.model == null || (selfAzureModel && agent?.model !== model),
         storedTransport,
+        isKeyWithheld,
         selfAzureModel ? agent : undefined,
       )
     : undefined;
@@ -1775,9 +2122,10 @@ function shapeSummarizationConfig(
     config?.provider === EModelEndpoint.openAI &&
     config.enabled !== false &&
     isNonEmptyString(model);
-  const openAIOverrides = selectsOpenAIForAzureAgent
-    ? resolveOpenAISummarization(model, appConfig, userParameters, headerContext, storedTransport)
-    : undefined;
+  const openAIOverrides =
+    selectsOpenAIForAzureAgent && !isKeyWithheld
+      ? resolveOpenAISummarization(model, appConfig, userParameters, headerContext, storedTransport)
+      : undefined;
   if (selectsOpenAIForAzureAgent && openAIOverrides == null) {
     warnUnresolvedSummarization(
       `Summarization with OpenAI model "${model}" is disabled for Azure OpenAI agents: it needs a server-configured OpenAI API key and base URL.`,
@@ -1795,12 +2143,16 @@ function shapeSummarizationConfig(
   const selectedTarget: ReturnType<typeof resolveSummarizationProvider> =
     openAIOverrides ??
     azureOverrides ??
-    (isSameEndpointAsAgent
+    (isSameEndpointAsAgent && !leavesAgentClient
       ? { provider: fallbackProvider }
       : resolveSummarizationProvider(rawProvider, appConfig, headerContext, {
           model,
+          serviceKey,
+          enabled: config?.enabled,
           parameters: userParameters,
           agentProvider: fallbackProvider,
+          leavesAgentClient,
+          isWithheld: needsOwnKey,
         }));
   /** The endpoint whose client the summary uses, unless it has one of its own. */
   let source: string | undefined;
@@ -2181,7 +2533,7 @@ function shapeSummarizationConfig(
     config: {
       trigger,
       provider,
-      model,
+      model: selectedTarget.model ?? model,
       parameters: isWithheld ? undefined : (guardedParameters ?? undefined),
       prompt: config?.prompt,
       updatePrompt: config?.updatePrompt,
@@ -2309,9 +2661,17 @@ function assertSubagentDepth(depth: number, agentId: string): void {
   }
 }
 
+interface AgentInputOptions {
+  isSubagent?: boolean;
+  /** Set for a child that runs remotely, with the signal of its call. */
+  a2a?: { binding: A2ABinding; signal: AbortSignal };
+}
+
+type BuildAgentInput = (agent: RunAgent, opts?: AgentInputOptions) => AgentInputs;
+
 function createLazySubagentConfig(
   child: LazySubagentAgent,
-  toInput: (child: RunAgent, opts?: { isSubagent?: boolean }) => AgentInputs,
+  toInput: BuildAgentInput,
   agentsEConfig: Partial<TAgentsEndpoint> | undefined,
   ancestors: Set<string>,
   depth: number,
@@ -2325,6 +2685,9 @@ function createLazySubagentConfig(
     const resolvedChild = await child.resolve(context);
     if (context.signal.aborted) {
       throw context.signal.reason ?? new Error('Subagent resolution was aborted.');
+    }
+    if (child.a2a != null) {
+      return toInput(resolvedChild, { a2a: { binding: child.a2a, signal: context.signal } });
     }
     onResolvedAgent?.(resolvedChild);
     /** Graph members initialized with the child may run on its per-call machine. */
@@ -2356,8 +2719,10 @@ function createLazySubagentConfig(
     type: child.id,
     name: child.name ?? child.id,
     description:
-      child.description ??
-      `Delegate a subtask to the ${child.name ?? child.id} agent in an isolated context.`,
+      child.a2a != null
+        ? describeA2AChild(child.description)
+        : (child.description ??
+          `Delegate a subtask to the ${child.name ?? child.id} agent in an isolated context.`),
     configId: child.configId,
     allowNested: true,
     maxTurns: resolveSubagentMaxTurns(agentsEConfig, child),
@@ -2508,15 +2873,18 @@ export function agentRequestsAskUserQuestion(agent: {
 
 /**
  * Whether an event actor's run may stop for a person: endpoint tool approval, an agent that can
- * ask the user a question, or a skill learning review.
+ * ask the user a question, itself or through a remote subagent, or a skill learning review.
  */
 export function canEventActorPause(
   req: ServerRequest | undefined,
-  agents: ReadonlyArray<Parameters<typeof agentRequestsAskUserQuestion>[0] & LearningAgent>,
+  agents: ReadonlyArray<
+    Parameters<typeof agentRequestsAskUserQuestion>[0] & LearningAgent & A2AParent
+  >,
 ): boolean {
   return (
     isHITLEnabled(req?.config?.endpoints?.[EModelEndpoint.agents]?.toolApproval) ||
     agents.some(agentRequestsAskUserQuestion) ||
+    canA2AChildAsk(agents, isAskUserQuestionAdminDisabled(req?.config)) ||
     canSkillLearningPause(req, agents)
   );
 }
@@ -2664,10 +3032,7 @@ function outgoingHandoffEdges(edges: readonly GraphEdge[] | undefined, agentId: 
  * explicit eager children and inert lazy descriptors. Returns an empty array
  * when subagents are disabled or no spawn targets are available.
  */
-function buildIsolatedAgentInputs(
-  child: RunAgent,
-  toInput: (agent: RunAgent, opts?: { isSubagent?: boolean }) => AgentInputs,
-): AgentInputs {
+function buildIsolatedAgentInputs(child: RunAgent, toInput: BuildAgentInput): AgentInputs {
   const childInputs = toInput(child, { isSubagent: true });
   if ((child.backgroundToolNames?.length ?? 0) > 0) {
     childInputs.toolDefinitions = stripBackgroundFromToolDefinitions(
@@ -2727,7 +3092,7 @@ function sealSubagentInputs(
 function buildSubagentConfigs(
   agent: RunAgent,
   agentInput: AgentInputs,
-  toInput: (child: RunAgent, opts?: { isSubagent?: boolean }) => AgentInputs,
+  toInput: BuildAgentInput,
   state: SubagentBuildState,
   agentsEConfig: Partial<TAgentsEndpoint> | undefined,
   ancestors: Set<string> = new Set(),
@@ -3642,7 +4007,29 @@ export async function createRun({
           return [{ entry, ...entry.forRun(sessionSendApproval) }];
         })
       : [];
-  const buildAgentInput = (agent: RunAgent, opts: { isSubagent?: boolean } = {}): AgentInputs => {
+  const a2aChildren = collectA2AChildren(agents);
+  /** Read when a call sets its child up, by which time the run knows whether it can wait. */
+  const a2aChildHost: A2AChildHost = {
+    canAsk: false,
+    files: a2aFiles,
+    showSteps: a2aSteps,
+    runId: resolvedRunId,
+    toolInputValidationErrors,
+    toolEnd: customHandlers?.[GraphEvents.TOOL_END],
+    conversationId: conversationId ?? requestBody?.conversationId,
+    onStart: (agentId) => agentUsage?.sdk(agentId, true),
+  };
+  /** Read here, since the agent inputs below are built synchronously. */
+  const summaryServiceKey = await loadSummaryServiceKey({
+    env: process.env,
+    agents,
+    appConfig,
+    summarization: sessionSpend ? undefined : summarizationConfig,
+  });
+  const buildAgentInput: BuildAgentInput = (agent, opts = {}) => {
+    if (opts.a2a != null) {
+      return createA2AChildInputs(agent, opts.a2a.binding, opts.a2a.signal, a2aChildHost);
+    }
     if (agent.id !== agents[0]?.id && agent.sdk_runtime != null) {
       throw new SdkAgentRuntimeError('sdk_runtime_composition_unsupported');
     }
@@ -3704,6 +4091,7 @@ export async function createRun({
       agent.endpoint ?? undefined,
       { user, tenantId, requestBody, agent: safePrimaryAgent },
       agent,
+      summaryServiceKey,
     );
     const budget =
       shapedSummarization.config.reserveRatio != null
@@ -3863,7 +4251,7 @@ export async function createRun({
     }
     if (isSubagent && agent.alwaysApplySkillPrimes?.length) {
       const skillInstructions = agent.alwaysApplySkillPrimes
-        .map((prime) => `# Always-apply skill: ${prime.name}\n${prime.body}`)
+        .map((prime) => `# Always-apply skill: ${prime.name}\n${skillPrimeBody(prime)}`)
         .join('\n\n');
       additionalInstructions = [additionalInstructions, skillInstructions]
         .filter(Boolean)
@@ -4040,6 +4428,8 @@ export async function createRun({
       { provider, model: selfModel },
       { toolDefinitions, toolRegistry },
     );
+    /** The SDK translates these as the response arrives, so hooks see the full name. */
+    const toolNameAliases = getToolNameAliases(modelToolSurface.toolDefinitions);
     const agentInput: AgentInputs = {
       provider,
       endpoint: agent.endpoint ?? provider,
@@ -4085,6 +4475,7 @@ export async function createRun({
       codeSessionKey: agent.codeSessionKey,
       /** Only tools the turn context declared as deferred are reachable through the dispatcher. */
       ...(toolDispatch != null && { toolDispatch }),
+      ...(toolNameAliases != null && { toolNameAliases }),
     } as AgentInputs;
     if (runFilesActive && runFiles != null && (isSubagent || agent.subagents?.enabled === true)) {
       graphTools = [...(graphTools ?? []), ...createRunFileTools(runFiles, agent.id, signal)];
@@ -4552,13 +4943,17 @@ export async function createRun({
     askDecisionSupported: hitl != null,
   });
 
-  if (hitl || asksUserQuestions || eventActorCheckpointing) {
+  /** A remote subagent asks through its own graph, which waits only in a run that can. */
+  const childrenAsk =
+    hitlCapable && pauseGap == null && canA2AChildAsk(agents, askToolAdminDisabled);
+  if (hitl || asksUserQuestions || childrenAsk || eventActorCheckpointing) {
     const checkpointer = await getAgentCheckpointer(
       agentsEndpointConfig?.checkpointer,
       conversationId ?? requestBody?.conversationId,
       hooks?.hasHookFor('Stop', resolvedRunId) || hooks?.hasHookFor('StopFinalize', resolvedRunId),
     );
     graphConfig.compileOptions = { ...graphConfig.compileOptions, checkpointer };
+    a2aChildHost.canAsk = childrenAsk && checkpointer != null;
   }
 
   const streamLimits = resolveStreamLimits(agentsEndpointConfig, appConfig?.exhibits);
@@ -4664,10 +5059,17 @@ export async function createRun({
     subagentTasks: activeSubagentTasks,
     // Without it a subagent that cannot start logs nothing beyond the SDK's fixed `cause`.
     onSubagentResolutionFailure: reportSubagentResolutionFailure,
-    ...(runFilesActive &&
-      runFiles != null && {
-        subagentContext: { prepare: runFiles.prepare, complete: runFiles.complete },
-      }),
+    ...(a2aChildren.size > 0
+      ? {
+          subagentContext: wrapSubagentContext(
+            (agentId) => a2aChildren.has(agentId),
+            runFilesActive ? runFiles : undefined,
+          ),
+        }
+      : runFilesActive &&
+        runFiles != null && {
+          subagentContext: { prepare: runFiles.prepare, complete: runFiles.complete },
+        }),
     // Exclude side-effecting / large-free-form-arg tools from eager execution.
     // Eager speculatively runs a tool mid-stream; for a big streamed arg (a
     // file body, a bash heredoc, a code block) the accumulated args can diverge
@@ -4752,6 +5154,8 @@ export async function createRun({
     // policy: a PostToolBatch-only registry keeps the SDK's eager execution fast paths
     // (it gates on result-altering hooks, not registry presence).
     ...(hitl && { humanInTheLoop: hitl.humanInTheLoop }),
+    /** Keeps the checkpoint of a child. Without a policy hook it asks for no approval. */
+    ...(!hitl && a2aChildHost.canAsk && { humanInTheLoop: { enabled: true } }),
     ...(hooks && { hooks }),
     // Preemption is observation-only like the boundary hooks: the poll never
     // mutates and the SDK refuses to seal unless a PreemptBoundary matcher is

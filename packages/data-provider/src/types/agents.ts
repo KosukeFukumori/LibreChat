@@ -4,6 +4,7 @@ import type {
   TPlugin,
   TAttachment,
   MemoryScope,
+  MemoryAccess,
   SkillsScope,
   AgentProvider,
   TMessageTrigger,
@@ -1181,6 +1182,9 @@ export interface A2AAgentSummary {
 
 export type SdkRuntimeBinding = z.infer<typeof sdkRuntimeBindingSchema>;
 
+/** `a2a` is a remote A2A agent. `other` is every other runtime, also one that is configured no more. */
+export type AgentRuntimeKind = 'a2a' | 'other';
+
 export type Agent = {
   _id?: string;
   id: string;
@@ -1216,6 +1220,11 @@ export type Agent = {
   /** Treats the agent's model as unable to read images, so the run gives it a short text note
    *  in place of each image. Off leaves the decision to librechat.yaml. */
   text_only?: boolean;
+  /** Whether a caller's model parameters count for this agent. Read it with `callerMay`. */
+  allow_parameter_overrides?: boolean | null;
+  /** Whether a caller's or a project's instructions are added after this agent's own. Read it
+   *  with `callerMay`. */
+  allow_caller_instructions?: boolean | null;
   /** Per-agent opt-in for stateful code sessions (requires the app-level capability). */
   stateful_code_sessions?: boolean;
   /** Stateful workspace sharing scope. Defaults to one workspace per user. */
@@ -1269,6 +1278,10 @@ export type Agent = {
   subagents?: AgentSubagentsConfig;
   /** Memory partition: `agent` isolates memories per (user, agent); default shared pool */
   memory_scope?: MemoryScope;
+  /** `read` or `none`; unset leaves it to the entry point. The memory tool adds writing. */
+  memory_access?: MemoryAccess | null;
+  /** In lists only: what the agent runs on, when that is not a model set up here. */
+  runtime?: AgentRuntimeKind;
 };
 
 export type TAgentsMap = Record<string, Agent | undefined>;
@@ -1312,7 +1325,10 @@ export type AgentCreateParams = {
   | 'skills_scope'
   | 'subagents'
   | 'memory_scope'
+  | 'memory_access'
   | 'text_only'
+  | 'allow_parameter_overrides'
+  | 'allow_caller_instructions'
 >;
 
 export type AgentUpdateParams = {
@@ -1355,7 +1371,10 @@ export type AgentUpdateParams = {
   | 'skills_scope'
   | 'subagents'
   | 'memory_scope'
+  | 'memory_access'
   | 'text_only'
+  | 'allow_parameter_overrides'
+  | 'allow_caller_instructions'
 >;
 
 /**

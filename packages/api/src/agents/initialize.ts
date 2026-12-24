@@ -1,6 +1,7 @@
 import { logger } from '@librechat/data-schemas';
 import { BashExecutionToolDefinition, Providers } from '@librechat/agents';
 import {
+  callerMay,
   Tools,
   resolveSubagents,
   Constants,
@@ -86,6 +87,7 @@ import type { TurnUsage } from '~/insights/record';
 import type { MCPSignIn } from '~/mcp/signin';
 import type { TurnSource } from './scope';
 import {
+  hasSelectedSkills,
   injectSkillCatalog,
   resolveSkillCatalog,
   resolveManualSkills,
@@ -149,8 +151,10 @@ import {
 } from './errors';
 import { assertChatProjectInstructions, ChatProjectResourcesChangedError } from '../projects/turn';
 import { AGENT_TEMPORAL_INSTRUCTIONS_KEY, getTemporalAgentInstructions } from './contextUpdates';
+import { registerMemoryTools, memoryToolUsageGuard, agentHasInlineMemoryTools } from './memory';
 import { extractAgentContent, extractSkillContent } from '../protection/adapters/submissions';
 import { selectCodeFileGenerations, planCodeSnapshotMounts } from '~/files/code/destinations';
+import { getPromptTime, isDatedByConversation, isStableContextEnabled } from './promptCache';
 import { getGoogleInputTokenLimit, getGoogleOutputReserve } from '~/endpoints/google/llm';
 import { createConfiguredContentInspector, inspectContent } from '../protection/runtime';
 import { assertAgentAttachmentLimits, isModelBoundAttachmentFile } from './attachments';
@@ -163,10 +167,8 @@ import { assertModelBoundContent } from '../middleware/modelBoundContent';
 import { createRepositoryInstructionPrefetch } from '~/code/instructions';
 import { resolveAttachedWorkspaceReadFileLines } from '~/code/workspace';
 import { workspaceLifecycleDefinitions } from '~/code/worktree-tools';
-import { getPromptTime, isStableContextEnabled } from './promptCache';
 import { isValidInstructionsPromptLink } from './instructions/linked';
 import { PARTIAL_RESOLVED_CONVERSATION } from './conversationSymbols';
-import { registerMemoryTools, memoryToolUsageGuard } from './memory';
 import { isImplicitStatefulCodeRouteAvailable } from '~/code/config';
 import { isEditableImageFile } from '~/tools/toolkits/imageContext';
 import { hasImageEditResourceTool } from '~/tools/toolkits/mapping';
@@ -190,6 +192,7 @@ import { resolveAgentCodeExecution } from '~/code/agent';
 import { hasActiveFileFieldPolicy } from '~/protection';
 import { applyBackgroundToolCalls } from './background';
 import { admitCurrentFileBudget } from './files/budget';
+import { keepsSkillReferences } from '~/skills/codeEnv';
 import { allowsFileResource } from '~/files/consumers';
 import { applyDeferredToolLoading } from './deferral';
 import { shouldGuideSkill } from '~/skills/learning';
@@ -1094,6 +1097,9 @@ export interface InitializeAgentParams {
   isInitialAgent?: boolean;
   /** Enables authoritative ChatProject guidance/resources for conversation graph agents. */
   useChatProjectContext?: boolean;
+  /** `false` when the first agent of the run does not use a project's instructions, which then
+   *  reach none of the others. The project's files stay available. */
+  useProjectInstructions?: boolean;
   /** Accessible skill IDs for this user (pre-computed by the caller via ACL query) */
   accessibleSkillIds?: import('mongoose').Types.ObjectId[];
   /** Whether skill file authoring should be exposed even before a user has viewable skills. */
@@ -1342,13 +1348,20 @@ export async function initializeAgent(
   const skillsGranted =
     narrowGrantedTools(params.req, inputAgent.id, [AgentCapabilities.skills]).length > 0;
   const accessibleSkillIds = skillsGranted ? params.accessibleSkillIds : [];
+  /** Decided here from the agent being set up, so one agent's picks never reach another. */
+  const selectedByAgent = hasSelectedSkills(agent);
   const { user, appConfig } = runtime;
   const requestFileOwnerId = user?.id;
   const requestFileOwnerScope: FileOwnerScope | undefined = requestFileOwnerId
     ? { userId: requestFileOwnerId, tenantId: user?.tenantId }
     : undefined;
 
-  if (shouldUseChatProjectContext && runtime.chatProjectContext?.instructions.trim()) {
+  if (
+    shouldUseChatProjectContext &&
+    params.useProjectInstructions !== false &&
+    callerMay(agent, 'instructions') &&
+    runtime.chatProjectContext?.instructions.trim()
+  ) {
     assertChatProjectInstructions({
       context: runtime.chatProjectContext,
       filters: appConfig?.filters,
@@ -1568,6 +1581,7 @@ export async function initializeAgent(
             userId: user?.id,
             skillStates: params.skillStates,
             defaultActiveOnShare: params.defaultActiveOnShare,
+            selectedByAgent,
           })
         : Promise.resolve<ResolvedManualSkill[] | undefined>(undefined),
       db.listAlwaysApplySkills
@@ -1577,6 +1591,7 @@ export async function initializeAgent(
             userId: user?.id,
             skillStates: params.skillStates,
             defaultActiveOnShare: params.defaultActiveOnShare,
+            selectedByAgent,
           })
         : Promise.resolve<ResolvedAlwaysApplySkill[] | undefined>(undefined),
       hasActivePiiFields(appConfig?.filters?.skills?.pii, ['name', 'description'])
@@ -1586,6 +1601,7 @@ export async function initializeAgent(
             userId: user?.id,
             skillStates: params.skillStates,
             defaultActiveOnShare: params.defaultActiveOnShare,
+            selectedByAgent,
             maxCatalogSkills: skillConfig?.maxCatalogSkills,
           })
         : Promise.resolve<ResolvedSkillCatalog | undefined>(undefined),
@@ -2723,7 +2739,10 @@ export async function initializeAgent(
    * per-agent opt-in. The runtime instances are created in the tool service.
    * A temporary turn never changes stored memories, so it registers neither tool.
    */
-  const agentRequestsMemory = (agent.tools ?? []).includes(Tools.memory);
+  const agentRequestsMemory = agentHasInlineMemoryTools({
+    tools: agent.tools,
+    memory_access: agent.memory_access,
+  });
   const inlineMemoryRegistered =
     params.memoryAvailable === true && agentRequestsMemory && !temporaryTurn;
   if (inlineMemoryRegistered) {
@@ -3000,7 +3019,7 @@ export async function initializeAgent(
       });
       agent.instructions = undefined;
       recordConfiguredInstructions(agent, instructionTemplate);
-      if (isStableContextEnabled(appConfig)) {
+      if (isDatedByConversation(appConfig, runtime)) {
         if (
           hasActivePiiFields(appConfig?.filters?.agentInstructions?.pii, [
             'additional_instructions',
@@ -3089,6 +3108,7 @@ export async function initializeAgent(
       workspaceDetachedCommands: trustedCodeExecutionContext.codeWorkspace?.detachedCommands,
       skillStates: params.skillStates,
       defaultActiveOnShare: params.defaultActiveOnShare,
+      selectedByAgent,
       maxCatalogSkills: skillConfig?.maxCatalogSkills,
       maxCatalogDescriptionChars: skillConfig?.maxCatalogDescriptionChars,
       resolvedCatalog: resolvedSkillCatalog,
@@ -3385,6 +3405,12 @@ export async function initializeAgent(
     skillCodeFileLocation === 'sandbox' || primes == null
       ? primes
       : primes.map((prime) => ({ ...prime, codeFileLocation: skillCodeFileLocation }));
+  const tagStoredReferences = <T extends ResolvedSkillPrime>(
+    primes: T[] | undefined,
+  ): T[] | undefined =>
+    primes?.map((prime) =>
+      keepsSkillReferences(prime, appConfig) ? { ...prime, storedReferences: true } : prime,
+    );
   /** Only the primary agent's primes reach the model, so only those can carry the learning footer. */
   const guided = (prime: ResolvedSkillPrime): boolean =>
     shouldGuideSkill({ req: params.req, skill: prime, authoring: skillAuthoringAvailable });
@@ -3432,8 +3458,10 @@ export async function initializeAgent(
     skillCount,
     accessibleSkillIds: executableSkillIds,
     activeSkillNames,
-    manualSkillPrimes: guidePrimes(tagPrimeLocation(manualSkillPrimes)),
-    alwaysApplySkillPrimes: guidePrimes(tagPrimeLocation(alwaysApplySkillPrimes)),
+    manualSkillPrimes: guidePrimes(tagStoredReferences(tagPrimeLocation(manualSkillPrimes))),
+    alwaysApplySkillPrimes: guidePrimes(
+      tagStoredReferences(tagPrimeLocation(alwaysApplySkillPrimes)),
+    ),
     attachments: compatibilityAttachments,
     requestAttachments,
     currentRequestAttachments,

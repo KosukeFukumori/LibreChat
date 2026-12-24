@@ -28,6 +28,7 @@ export * from './tracking';
 /* artifacts  */
 export * from './artifacts';
 export * from './exhibits';
+export * from './hidden';
 /* schema helpers  */
 export * from './parsers';
 /* custom/dynamic configurations  */
@@ -109,6 +110,8 @@ export {
   fileDownload,
   codeOutputDownload,
   buildLoginRedirectUrl,
+  a2aAgent,
+  a2aAgentCard,
 } from './api-endpoints';
 export { default as request } from './request';
 export { dataService };
@@ -159,6 +162,7 @@ export * from './subagentGraphs';
 export * from './codeSetup';
 
 export * from './agents/references';
+export * from './agents/callers';
 
 export * from './compactionHistory';
 export * from './playground';

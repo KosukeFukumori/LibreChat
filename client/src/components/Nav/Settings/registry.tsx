@@ -24,11 +24,13 @@ import {
 } from '../SettingsTabs/Speech/STT';
 import { EngineSTTSetting, EngineTTSSetting, SpeechInputPresetSetting } from './SpeechControls';
 import EnableTwoFactorItem from '../SettingsTabs/Account/TwoFactorAuthentication';
+import NotificationPosition from '../SettingsTabs/General/NotificationPosition';
 import ClockFormatSelector from '../SettingsTabs/General/ClockFormatSelector';
 import ImportConversations from '../SettingsTabs/Data/ImportConversations';
 import AnalyticsConsentToggle from '../SettingsTabs/Data/AnalyticsConsent';
 import WeekStartSelector from '../SettingsTabs/General/WeekStartSelector';
 import SavedMemories from '~/components/SidePanel/Memories/SavedMemories';
+import { autoScrollAtom, followResponseAtom } from '~/store/autoScroll';
 import { ArchiveAllChats } from '../SettingsTabs/Data/ArchiveAllChats';
 import { toggleControl, ThemeSetting, LangSetting } from './controls';
 import BackupCodesItem from '../SettingsTabs/Account/BackupCodesItem';
@@ -60,7 +62,6 @@ import { showThinkingAtom } from '~/store/showThinking';
 import ProviderKeys from '../SettingsTabs/ProviderKeys';
 import { STTEndpoints, TTSEndpoints } from '~/common';
 import { showLiaAtom } from '~/components/Lia/store';
-import { autoScrollAtom } from '~/store/autoScroll';
 import Avatar from '../SettingsTabs/Account/Avatar';
 import CodeEnvironments from './CodeEnvironments';
 import About from '../SettingsTabs/About/About';
@@ -288,6 +289,14 @@ export const registry: SettingEntry[] = [
       },
     }),
   },
+  {
+    id: 'notificationPosition',
+    tab: GENERAL,
+    section: 'notifications',
+    labelKey: 'com_nav_notification_position',
+    keywords: ['toast', 'corner', 'placement'],
+    Component: NotificationPosition,
+  },
   // General · Accessibility
   {
     id: 'keepScreenAwake',
@@ -507,6 +516,17 @@ export const registry: SettingEntry[] = [
       stateAtom: autoScrollAtom,
       localizationKey: 'com_nav_auto_scroll',
       switchId: 'autoScroll',
+    }),
+  },
+  {
+    id: 'followResponse',
+    tab: CHAT,
+    section: 'conversations',
+    labelKey: 'com_nav_follow_response',
+    Component: toggleControl({
+      stateAtom: followResponseAtom,
+      localizationKey: 'com_nav_follow_response',
+      switchId: 'followResponse',
     }),
   },
   {

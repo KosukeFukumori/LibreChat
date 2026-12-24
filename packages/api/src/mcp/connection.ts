@@ -1,8 +1,8 @@
 import { isIP } from 'node:net';
 import { EventEmitter } from 'events';
 import { logger } from '@librechat/data-schemas';
+import { fetch as undiciFetch, Agent } from 'undici';
 import { MCP_UI_EXTENSION_ID } from 'librechat-data-provider';
-import { fetch as undiciFetch, Agent, ProxyAgent } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -26,6 +26,7 @@ import type { TMCPAppOperationLimits } from 'librechat-data-provider';
 import type { MCPClientCapabilityProfile } from './capabilities';
 import type { MCPRequestScopeRunner } from './signal';
 import type { MCPOAuthTokens } from './oauth/types';
+import type { MCPServerProxy } from './proxy';
 import type { CycleState } from './cycles';
 import type * as t from './types';
 import {
@@ -41,6 +42,15 @@ import {
   markSseOpenRejection,
   isSseOpenFailure,
 } from './errors';
+import {
+  getServerProxy,
+  getProxyConnect,
+  isUncheckedName,
+  createProxyAgent,
+  assertProxyAllowed,
+  usesCheckedAddress,
+  reportUnresolvedTarget,
+} from './proxy';
 import {
   withMCPRequestSignal,
   getMCPDispatchSignal,
@@ -62,11 +72,10 @@ import {
 } from './apps/budget';
 import { MCP_APPS_CAPABILITY_PROFILE, STANDARD_MCP_CAPABILITY_PROFILE } from './capabilities';
 import { projectMCPAppRuntimeTarget, type MCPAppRuntimeTarget } from './apps/binding';
-import { isHttpProxy, reportUnresolvedTarget, usesCheckedAddress } from './proxy';
-import { isOAuthServer, isToolAllowed, isUserSourced } from './utils';
 import { assertToolApprovalTransportEpoch } from '~/tools/approval';
 import { reserveMCPToolsChangedRevision } from './toolsChanged';
 import { DispatchedWebSocketTransport } from './websocket';
+import { isOAuthServer, isToolAllowed } from './utils';
 import { runOutsideTracing } from '~/utils/tracing';
 import { MCPRequestQuiescedError } from './request';
 import { countCycle, releaseCycle } from './cycles';
@@ -80,7 +89,7 @@ import { RESOURCE_MIME_TYPE } from './apps';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
-type ManagedDispatcher = Agent | ProxyAgent;
+type ManagedDispatcher = Agent | ReturnType<typeof createProxyAgent>;
 type ParsedIP = { version: 4 | 6; bits: 32 | 128; value: bigint };
 type MCPTool = MCPListToolsResult['tools'][number];
 
@@ -114,14 +123,10 @@ function getToolsListBudgetExceededReason(
 }
 
 type MCPProxyConfig =
-  | {
-      type: 'explicit';
-      proxyUrl: string;
-      /** librechat.yaml does not set this proxy, so its address must be public or exempt. */
-      checked?: boolean;
-    }
+  | ({ type: 'explicit' } & MCPServerProxy)
   | {
       type: 'env';
+      proxyUrl?: undefined;
       httpProxy?: string;
       httpsProxy?: string;
       noProxy?: string;
@@ -702,9 +707,6 @@ function getUrlPort(url: URL | string): string {
   return '';
 }
 
-/** The port a proxy connection uses; SOCKS has its own default. */
-const getProxyPort = (proxyUrl: string): string => getUrlPort(proxyUrl) || '1080';
-
 function getTrimmedEnv(...keys: string[]): string | undefined {
   for (const key of keys) {
     const rawValue = process.env[key];
@@ -716,11 +718,9 @@ function getTrimmedEnv(...keys: string[]): string | undefined {
 }
 
 function getMCPProxyConfig(options: t.ParsedServerConfig): MCPProxyConfig | undefined {
-  const configuredProxy =
-    'proxy' in options && typeof options.proxy === 'string' ? options.proxy.trim() : '';
+  const configuredProxy = getServerProxy(options);
   if (configuredProxy) {
-    const checked = options.storedProxy === true || isUserSourced(options);
-    return { type: 'explicit', proxyUrl: configuredProxy, ...(checked && { checked }) };
+    return { type: 'explicit', ...configuredProxy };
   }
 
   const libreChatProxy = process.env.PROXY?.trim() ?? '';
@@ -1000,53 +1000,25 @@ function createMCPDispatcher(options: {
   };
 
   if (proxyUrl) {
-    const proxyOptions = {
-      ...baseOptions,
-      ...(proxyConnect != null ? { proxyTls: proxyConnect } : {}),
-    };
     if (checkedAddress) {
       return createSSRFSafeProxyAgent(
         proxyUrl,
         allowedAddresses,
-        proxyOptions,
+        { ...baseOptions, ...(proxyConnect != null ? { proxyTls: proxyConnect } : {}) },
         null,
         reportUnresolvedTarget,
       );
     }
-    return new ProxyAgent({ uri: proxyUrl, ...proxyOptions, ...getTunnelOptions(baseOptions) });
+    return createProxyAgent(
+      { uri: proxyUrl, ...baseOptions, ...getTunnelOptions(baseOptions) },
+      proxyConnect,
+    );
   }
 
   return new Agent({
     ...baseOptions,
     ...(connect != null ? { connect } : {}),
   });
-}
-
-/** The connector that checks a proxy librechat.yaml does not set, on the address it connects to. */
-function getProxyConnect(
-  proxyConfig: MCPProxyConfig | undefined,
-  allowedAddresses?: string[] | null,
-): ReturnType<typeof createSSRFSafeUndiciConnect> | undefined {
-  if (proxyConfig?.type !== 'explicit' || !proxyConfig.checked) {
-    return undefined;
-  }
-  return createSSRFSafeUndiciConnect(allowedAddresses, getProxyPort(proxyConfig.proxyUrl));
-}
-
-/** Refuses such a proxy by name or IP literal, which a connection does not look up. */
-function assertProxyAllowed(
-  proxyConfig: MCPProxyConfig | undefined,
-  allowedAddresses?: string[] | null,
-): void {
-  if (proxyConfig?.type !== 'explicit' || !proxyConfig.checked) {
-    return;
-  }
-  const { hostname } = new URL(proxyConfig.proxyUrl);
-  if (isSSRFTarget(hostname, allowedAddresses, getProxyPort(proxyConfig.proxyUrl))) {
-    throw new Error(
-      'SSRF protection: the MCP proxy must have a public address, or be listed in mcpSettings.allowedAddresses in librechat.yaml',
-    );
-  }
 }
 
 async function assertProxiedRequestTargetAllowed(
@@ -1066,7 +1038,7 @@ async function assertProxiedRequestTargetAllowed(
     return;
   }
   const isLiteral = parseIPLiteral(targetUrl.hostname) != null;
-  if (!isLiteral && !isHttpProxy(proxyUrl)) {
+  if (isUncheckedName(proxyUrl, targetUrl, allowedAddresses)) {
     throw new Error(
       `SSRF protection: proxied MCP request target "${targetUrl.hostname}" must be an IP literal or an explicitly allowed host`,
     );
@@ -1165,6 +1137,9 @@ type MCPListToolsResult = Awaited<ReturnType<Client['listTools']>>;
 export interface MCPToolsSnapshot {
   tools: MCPListToolsResult['tools'];
   complete: boolean;
+  /** Set when no tool of the server says whether it reads or changes something. Counts the ones
+   * that the filter leaves out, and is unset for a list that a budget has cut. */
+  silent?: true;
   /** Authentication rejection observed by this exact catalog read. */
   authenticationError?: unknown;
   /** What ended this read on a connection that never gave a full list. Unset when the caller
@@ -1238,6 +1213,7 @@ export class MCPConnection extends EventEmitter {
     epoch: number;
     generation: number;
     tools: MCPListToolsResult['tools'];
+    silent?: true;
     publicationRevision?: string;
   } | null = null;
 
@@ -2375,6 +2351,7 @@ export class MCPConnection extends EventEmitter {
         epoch: refreshEpoch,
         generation: targetGeneration,
         tools: snapshot.tools,
+        ...(snapshot.silent && { silent: snapshot.silent }),
         publicationRevision: snapshot.publicationRevision,
       };
       this.dispatchToolsChanged(snapshot.tools, snapshot.publicationRevision);
@@ -3022,6 +2999,7 @@ export class MCPConnection extends EventEmitter {
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     let totalBytes = 0;
+    let hinted = false;
     const snapshot = (complete: boolean, authenticationError?: unknown): MCPToolsSnapshot => {
       this.hasListedTools ||= complete;
       return {
@@ -3079,6 +3057,8 @@ export class MCPConnection extends EventEmitter {
       }
 
       for (const tool of result.tools) {
+        const { readOnlyHint, destructiveHint } = tool.annotations ?? {};
+        hinted ||= readOnlyHint != null || destructiveHint != null;
         if (!isToolAllowed(tool.name, this.options.toolFilter)) {
           continue;
         }
@@ -3099,7 +3079,7 @@ export class MCPConnection extends EventEmitter {
 
       const { nextCursor } = result;
       if (nextCursor == null) {
-        return snapshot(true);
+        return { ...snapshot(true), ...(!hinted && { silent: true }) };
       }
 
       const nextPageBudget = getToolsListBudgetExceededReason(
@@ -3223,6 +3203,7 @@ export class MCPConnection extends EventEmitter {
       return {
         tools: published.tools,
         complete: true,
+        ...(published.silent && { silent: published.silent }),
         publicationRevision: published.publicationRevision,
       };
     }

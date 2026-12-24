@@ -60,6 +60,7 @@ import { createAgentRunConcurrency } from '../limits/runs';
 import { MCP_NOT_READY_MESSAGE } from '~/agents/errors';
 import { buildResponseInputChain } from './persistence';
 import { createBackgroundResponsesHost } from './host';
+import { bufferSubagentUpdate } from '../aggregation';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { createAgentRunEnvelope } from '../envelope';
 import { selfOriginFromAddress } from '~/app/origin';
@@ -193,6 +194,7 @@ async function fixture(
     aggregator: ResponseAggregator,
   ) => Promise<string | { paused: true }> = async () => '# Real Responses lifecycle';
   let fileWrites: ResponseFileWrites = [];
+  let naming: { title: string; onStored: () => void } | undefined;
   let beforeReservation: (() => Promise<void>) | undefined;
   let onExecution: ((execution: Promise<void>) => void) | undefined;
   /** Holds a worker between its drain and its own end of the response. */
@@ -309,7 +311,7 @@ async function fixture(
                 : null;
             },
             announceReply,
-            resolveTitle: () => null,
+            resolveTitle: () => naming?.title ?? null,
             traceFields: async () => ({ langfuseSampled: false }),
           };
           turn.open(input, deps);
@@ -332,6 +334,7 @@ async function fixture(
                 aggregator,
               ),
               transport: { type: 'json', response: res },
+              onStored: () => naming?.onStored(),
             },
             deps,
           );
@@ -469,6 +472,9 @@ async function fixture(
     },
     setFileWrites: (value: typeof fileWrites) => {
       fileWrites = value;
+    },
+    setNaming: (value: NonNullable<typeof naming>) => {
+      naming = value;
     },
     setWorkerGate: (value: RequestHandler) => {
       workerGate = value;
@@ -1404,6 +1410,36 @@ it('creates, executes and retrieves a background response through HTTP, real aut
   expect(f.errors).toEqual([]);
 });
 
+it('names only a new conversation, which is stored when its title can start', async () => {
+  const f = await fixture();
+  const userId = String(user._id);
+  const chats = () =>
+    mongoose.models.Conversation.find({ user: userId }).lean<{ title: string }[]>();
+  const turn = async (title: string, previous?: string) => {
+    let stored: Awaited<ReturnType<typeof chats>> | undefined;
+    const ready = new Promise<void>((resolve, reject) => {
+      const onStored = () =>
+        void scoped(chats).then((rows) => {
+          stored = rows;
+          resolve();
+        }, reject);
+      f.setNaming({ title, onStored });
+    });
+    const { body } = await f.client
+      .post('/api/agents/v1/responses')
+      .auth(f.credential.key, { type: 'bearer' })
+      .send({ model: 'agent', input: 'Hi', background: true, previous_response_id: previous });
+    await f.readUntil(body.id, 'completed');
+    await ready;
+    return { id: body.id as string, titles: stored?.map((row) => row.title) };
+  };
+
+  const first = await turn('New Chat');
+  expect(first.titles).toEqual(['New Chat']);
+  await scoped(() => mongoose.models.Conversation.updateOne({ user: userId }, { title: 'Named' }));
+  expect((await turn('HTTP Test Agent', first.id)).titles).toEqual(['Named']);
+});
+
 it('lists the files that a background response made in its own catalog only', async () => {
   const f = await fixture();
   const owner = String(user._id);
@@ -1989,6 +2025,36 @@ describe('a stopped run keeps its output', () => {
     ]);
   });
 
+  it('keeps what a finished subagent did', async () => {
+    const f = await fixture();
+    const id = await start(f, (aggregator) => {
+      aggregator.toolCalls.set('asked', { id: 'asked', name: 'subagent', arguments: '{}' });
+      aggregator.toolOutputs.set('asked', 'Found');
+      bufferSubagentUpdate(
+        aggregator.subagents,
+        {
+          runId: 'run',
+          subagentRunId: 'child',
+          subagentType: 'agent_child',
+          subagentKind: 'agent',
+          subagentAgentId: 'agent_child',
+          parentToolCallId: 'asked',
+          phase: 'start',
+          timestamp: '',
+        },
+        () => undefined,
+      );
+    });
+
+    const { body } = await stop(f, id);
+
+    expect(JSON.stringify(body)).not.toContain('agent_child');
+    const [, reply] = await rows();
+    expect(reply.content).toMatchObject([
+      { tool_call: { id: 'asked', subagentIdentity: { subagentAgentId: 'agent_child' } } },
+    ]);
+  });
+
   it('stays empty when nothing was written', async () => {
     const f = await fixture();
     const prepare = jest.spyOn(storage, 'prepareTerminal');
@@ -2110,26 +2176,27 @@ describe('a stopped run keeps its output', () => {
     expect(await rows()).toEqual([]);
   });
 
+  const beforePause: OutputItem[] = [
+    {
+      type: 'message',
+      id: 'msg_before',
+      role: 'assistant',
+      status: 'completed',
+      content: [{ type: 'output_text', text: 'Before I go on', annotations: [], logprobs: [] }],
+    },
+    {
+      type: 'function_call',
+      id: 'fc_open',
+      call_id: 'open',
+      name: 'ask_user_question',
+      arguments: '{}',
+      status: 'completed',
+    },
+  ];
+
   it('keeps what a run had written before it paused for its owner', async () => {
     const f = await fixture();
-    const output: OutputItem[] = [
-      {
-        type: 'message',
-        id: 'msg_before',
-        role: 'assistant',
-        status: 'completed',
-        content: [{ type: 'output_text', text: 'Before I go on', annotations: [], logprobs: [] }],
-      },
-      {
-        type: 'function_call',
-        id: 'fc_open',
-        call_id: 'open',
-        name: 'ask_user_question',
-        arguments: '{}',
-        status: 'completed',
-      },
-    ];
-    const { id } = await ownerPause(f.credential.id, undefined, output, true);
+    const { id } = await ownerPause(f.credential.id, undefined, beforePause, true);
     const paused = await rows();
     expect(paused[1]).toMatchObject({ messageId: id, finish_reason: 'in_progress' });
 
@@ -2151,6 +2218,46 @@ describe('a stopped run keeps its output', () => {
       finish_reason: 'cancelled',
     });
     expect(saved[1].content).toHaveLength(1);
+  });
+
+  it.each([
+    ['ends', 'failed', 'review_expired'],
+    ['can be stopped', 'cancelled', undefined],
+  ] as const)('a pause %s after its deadline, with its job gone', async (_what, status, code) => {
+    const f = await fixture();
+    const { id, action } = await ownerPause(f.credential.id, undefined, beforePause, true);
+    const get = () =>
+      f.client
+        .get(`/api/agents/v1/responses/${id}`)
+        .auth(f.credential.key, { type: 'bearer' })
+        .expect(200);
+    const recover = f.host.sourceDispatchers.get('responses')!.recoverPending!;
+    const clock = jest.spyOn(Date, 'now');
+    try {
+      expect((await get()).body).toMatchObject({ required_action: { kind: 'question' } });
+      clock.mockReturnValue(action.expiresAt!);
+      const { createdAt } = (await GenerationJobManager.getJob(id))!;
+      await GenerationJobManager.expireApproval(id, action.actionId, createdAt);
+      await jobStore.deleteJob(id, createdAt);
+
+      if (status === 'cancelled') await stop(f, id);
+      else await runAsSystem(() => recover(25, { found: false }));
+
+      const { body } = await get();
+      expect(body.status).toBe(status);
+      expect(body.error?.code).toBe(code);
+      expect(body.required_action).toBeUndefined();
+      expect(body.recovery).toBeUndefined();
+      expect(body.output).toMatchObject([{ content: [{ text: 'Before I go on' }] }]);
+      expect((await rows())[1]).toMatchObject({
+        messageId: id,
+        content: [{ type: 'text', text: 'Before I go on' }],
+        finish_reason: status,
+      });
+      expect(f.errors).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

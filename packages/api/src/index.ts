@@ -57,6 +57,8 @@ export * from './mcp/catalog/store';
 export * from './mcp/catalog/recovery';
 export * from './mcp/authorization';
 export * from './mcp/authorizationRetry';
+export * from './mcp/session';
+export * from './mcp/optional';
 export * from './mcp/request';
 export * from './mcp/admission';
 export * from './mcp/agent';
@@ -66,6 +68,7 @@ export * from './mcp/configs';
 export * from './mcp/obo';
 export * from './mcp/reinitialize';
 export * from './mcp/readiness';
+export * from './mcp/saved';
 export * from './mcp/connect';
 export * from './mcp/icons';
 /* Utilities */
@@ -202,6 +205,7 @@ export { createDiscordRateStore } from './channels/discord/buckets';
 export * from './channels/discord/ingress';
 export * from './channels/discord/execution';
 export { applyDiscordAskMemoryPolicy } from './channels/discord/ask';
+export { applyTurnMemoryPolicy } from './agents/chat/policy';
 export { createDiscordAskSender } from './channels/discord/commandAuthority';
 export {
   normalizeDiscordInteraction,

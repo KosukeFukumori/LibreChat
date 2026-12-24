@@ -97,6 +97,12 @@ const agentSchema: Schema<IAgent> = new Schema<IAgent>(
     text_only: {
       type: Boolean,
     },
+    allow_parameter_overrides: {
+      type: Boolean,
+    },
+    allow_caller_instructions: {
+      type: Boolean,
+    },
     stateful_code_sessions: {
       type: Boolean,
     },
@@ -209,6 +215,12 @@ const agentSchema: Schema<IAgent> = new Schema<IAgent>(
     memory_scope: {
       type: String,
       enum: ['user', 'agent'],
+      default: undefined,
+    },
+    /** What the agent does with a person's memories: 'read' or 'none'; unset, the entry point decides */
+    memory_access: {
+      type: String,
+      enum: ['read', 'none', null],
       default: undefined,
     },
     /**

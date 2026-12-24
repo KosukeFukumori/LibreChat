@@ -327,7 +327,6 @@ export default function ProjectResources({
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const { showToast } = useToastContext();
   const inputRef = useRef<HTMLInputElement>(null);
-  const pickerMenuRef = useRef<HTMLButtonElement>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   /** The Add files button, or the heading while a full project keeps that button disabled. */
@@ -863,7 +862,6 @@ export default function ProjectResources({
                   icon: <Link2 className="text-text-secondary size-4" aria-hidden="true" />,
                   onClick: () => setIsPickerOpen(true),
                   hideOnClick: false,
-                  ref: pickerMenuRef,
                   render: (props) => <button {...props} />,
                 },
               ]}
@@ -1262,7 +1260,8 @@ export default function ProjectResources({
             setIsFileMenuOpen(false);
           }
         }}
-        triggerRef={pickerMenuRef}
+        /* The menu closes with the picker, so its item cannot take focus back. */
+        triggerRef={addButtonRef}
       >
         {isPickerOpen ? (
           <CatalogContent

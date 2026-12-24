@@ -88,6 +88,9 @@ export const knownAnthropicParams: Set<string> = new Set([
   'anthropicVersion',
   'anthropicApiUrl',
   'defaultHeaders',
+  // A client-level option like the google param set's: it must never land in
+  // the request body, where a Bedrock-backed proxy rejects it (#20965).
+  'streamUsage',
 ]);
 
 /**
@@ -414,6 +417,11 @@ function getLLMConfig(
     'block_binding' in requestOptions.thinking
   ) {
     delete requestOptions.thinking.block_binding;
+  }
+  /** The SDK binds thinking blocks by default, which would add `thinking`,
+   * `block_binding` and the beta header back after an administrator dropped them. */
+  if (shouldDropClientOptions || options.dropParams?.includes('thinking')) {
+    requestOptions.dropMismatchedThinkingBlocks = false;
   }
   if (shouldDropClientOptions && requestsThinkingDisplayUpdates(requestOptions.thinking)) {
     (requestOptions.thinking as { display?: string }).display = ThinkingDisplay.summarized;

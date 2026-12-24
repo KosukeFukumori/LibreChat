@@ -6,6 +6,7 @@ import {
   MAX_ADDITIONAL_CODE_WORKSPACES,
   MAX_AGENT_CODE_ENVIRONMENT_CHOICES,
   MemoryScope,
+  MemoryAccess,
   SkillsScope,
   getMaxSubagents,
   agentGitIdentitySchema,
@@ -314,7 +315,10 @@ type AgentBaseShape = {
   skill_authoring_enabled: z.ZodOptional<z.ZodBoolean>;
   skills_scope: z.ZodOptional<z.ZodEnum<typeof SkillsScope>>;
   text_only: z.ZodOptional<z.ZodBoolean>;
+  allow_parameter_overrides: z.ZodOptional<z.ZodNullable<z.ZodBoolean>>;
+  allow_caller_instructions: z.ZodOptional<z.ZodNullable<z.ZodBoolean>>;
   memory_scope: z.ZodOptional<z.ZodEnum<typeof MemoryScope>>;
+  memory_access: z.ZodOptional<z.ZodNullable<z.ZodEnum<typeof MemoryAccess>>>;
   /** @deprecated Use edges instead */
   agent_ids: z.ZodOptional<z.ZodArray<z.ZodString>>;
   edges: z.ZodOptional<z.ZodArray<typeof graphEdgeSchema>>;
@@ -353,7 +357,12 @@ export const agentBaseSchema: z.ZodObject<AgentBaseShape> = z.object({
   skill_authoring_enabled: z.boolean().optional(),
   skills_scope: z.nativeEnum(SkillsScope).optional(),
   text_only: z.boolean().optional(),
+  /** `null` goes back to the default, `CALLER_DEFAULTS`. */
+  allow_parameter_overrides: z.boolean().nullable().optional(),
+  allow_caller_instructions: z.boolean().nullable().optional(),
   memory_scope: z.nativeEnum(MemoryScope).optional(),
+  /** `null` goes back to what the entry point does. */
+  memory_access: z.nativeEnum(MemoryAccess).nullable().optional(),
   /** @deprecated Use edges instead */
   agent_ids: z.array(z.string()).optional(),
   edges: z.array(graphEdgeSchema).optional(),

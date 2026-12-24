@@ -42,6 +42,7 @@ import type { ChatRunFileBindings, createChatRunFileBindings } from '../files/bi
 import type { ResponseTracker, StreamHandlerConfig } from '../responses/handlers';
 import type { createResponseAccountingSnapshot } from '../responses/accounting';
 import type { resolveAdmittedCodeEnvironmentDecision } from '~/code/decision';
+import type { ResponseTitle, ResponseTitleParams } from '../responses/title';
 import type { ResolveChatProjectContextDeps } from '~/projects/context';
 import type { GetRemoteAgentPermissionsDeps } from '~/apiKeys/service';
 import type { ToolExecuteOptions, ToolEndCallback } from '../handlers';
@@ -57,14 +58,16 @@ import type { announceReply } from '~/conversations/announce';
 import type { buildAgentScopedContext } from '../attachments';
 import type { ToolRoleGrants } from '~/tools/rolePermissions';
 import type { CheckAccessParams } from '~/middleware/access';
+import type { resolveCallerParameters } from './parameters';
+import type { maybePrewarmCodeSandbox } from '../prewarm';
 import type { ProjectGrantDeps } from '~/projects/access';
-import type { buildInlineMemoryContext } from '../memory';
 import type { PreparedTools, ToolBatch } from '../batch';
 import type { AgentExecutionContext } from '../runtime';
 import type { SkillAccessDeps } from '~/skills/access';
 import type { AgentExecutionConnection } from './host';
 import type { OpenAIWriter } from '../openai/handlers';
 import type { ParsedServerConfig } from '~/mcp/types';
+import type { openRemoteMemories } from './memories';
 import type { UsageWriter } from '~/insights/record';
 import type { AgentRunAdmission } from '../balance';
 import type { KeyRunRecorder } from '../keyRuns';
@@ -180,7 +183,6 @@ export interface RemoteRunFileTurn {
 /** What a run uses of the database, beside the agent initializer's own reads. */
 export interface RemoteRunDb
   extends Pick<ResolveChatProjectContextDeps, 'getConvo' | 'getProjectFiles'>,
-    Pick<OpenAIRunContextParams, 'getUserMemories' | 'getFormattedMemories'>,
     Pick<LoadSkillStatesParams, 'getUserById'>,
     Pick<CheckAccessParams, 'getRoleByName'>,
     Pick<UserMethods, 'isSubagentOwnerAdmissible'>,
@@ -266,6 +268,9 @@ export interface RemoteAgentServices
   /** What the conversation writes of this turn read: the caller, retention and project. */
   readonly turn: ResponseStageInput['request'];
   publish(facts: RemoteTurnFacts): void;
+  /** The generated title of the conversation a Responses turn starts. Nothing when titles are off
+   *  or the host generates none: the conversation is then named after its agent. */
+  prepareTitle?(params: ResponseTitleParams): ResponseTitle | undefined;
 
   openRecord(run: Parameters<KeyRunRecorder['open']>[1]): ReturnType<KeyRunRecorder['open']>;
   readonly balance: {
@@ -280,14 +285,27 @@ export interface RemoteAgentServices
   checkMCPLoad(): ReturnType<typeof checkMCPLoad>;
   resolveToolRoleGrants(): Promise<ToolRoleGrants>;
   canCreateSkill(): Promise<boolean>;
-  /** Loads the skills that earlier turns used, as far as the caller may still see them. */
+  /** Loads the skills that this turn and earlier turns use, as far as the caller may still see
+   *  them, and puts their bundled files where code runs. */
   primeSkills(
     params: Pick<
       PrimeInvokedSkillsForProfilesDeps,
-      'payload' | 'signal' | 'accessibleSkillIds' | 'executionProfiles'
+      | 'payload'
+      | 'signal'
+      | 'skillNames'
+      | 'resolvedSkills'
+      | 'accessibleSkillIds'
+      | 'executionProfiles'
     >,
   ): ReturnType<typeof primeInvokedSkillsForProfiles>;
+  /** Starts the sandboxes that the agents' code runs in, while the model writes. */
+  prewarmCode(params: Omit<Parameters<typeof maybePrewarmCodeSandbox>[0], 'req'>): void;
   getEndpointModels: RemoteHandoffParams['getEndpointModels'];
+  /** The agent's model parameters with those its caller asks for and may change; nothing when all
+   *  of the agent's own stay. */
+  resolveParameters(
+    params: Parameters<typeof resolveCallerParameters>[0],
+  ): ReturnType<typeof resolveCallerParameters>;
   getConfigServers(): Promise<Record<string, ParsedServerConfig> | undefined>;
 
   loadToolDefinitions(
@@ -308,9 +326,9 @@ export interface RemoteAgentServices
   buildScopedContext(
     params: WithoutHttp<Parameters<typeof buildAgentScopedContext>[0]>,
   ): ReturnType<typeof buildAgentScopedContext>;
-  buildMemory(
-    params: WithoutHttp<Parameters<typeof buildInlineMemoryContext>[0]>,
-  ): ReturnType<typeof buildInlineMemoryContext>;
+  openMemories(
+    params: WithoutHttp<Parameters<typeof openRemoteMemories>[0]>,
+  ): ReturnType<typeof openRemoteMemories>;
   applyContext(
     apply: PreparedOpenAIRunPrompt['applyContext'],
     params: WithoutHttp<OpenAIRunContextParams>,

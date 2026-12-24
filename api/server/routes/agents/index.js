@@ -23,7 +23,7 @@ const {
   keyRunContext,
   isAgentTriggerRequest,
   exemptAgentTriggerFromIpLimiter,
-  applyDiscordAskMemoryPolicy,
+  applyTurnMemoryPolicy,
   captureTurnOrigin,
   authenticateFixedDispatch,
   exemptTriggerFromUserLimiter,
@@ -78,6 +78,7 @@ const {
 const { getFiles, getConvoCodeApprovalMode } = require('~/models');
 const stop = require('~/server/services/Agents/stop');
 const responses = require('./responses');
+const a2a = require('./a2a');
 const {
   reviewBackgroundResponse,
   submitBackgroundResponseReview,
@@ -86,6 +87,7 @@ const {
 const management = require('./management');
 const conversations = require('./conversations');
 const skills = require('./skills');
+const files = require('./files');
 const openai = require('./openai');
 const { v1 } = require('./v1');
 const chat = require('./chat');
@@ -139,6 +141,10 @@ const router = express.Router();
  * @see https://openresponses.org/specification
  */
 router.use('/v1/responses', responses);
+router.use('/v1/files', files);
+
+/** The same agents for A2A clients, with an API key (off unless configured). */
+router.use('/a2a/v1', a2a);
 
 /**
  * Machine-authenticated Agent Management routes.
@@ -161,7 +167,7 @@ router.use(requireJwtAuth);
 // middleware reads this stable decision instead of re-verifying an expired token.
 router.use((req, _res, next) => {
   captureTurnOrigin(req, isAgentTriggerRequest(req));
-  applyDiscordAskMemoryPolicy(req);
+  applyTurnMemoryPolicy(req);
   next();
 });
 // A delivery an API key posted spends under that key and keeps a record of its run.

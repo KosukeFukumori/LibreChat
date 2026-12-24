@@ -19,6 +19,7 @@ export default defineConfig({
     'src/exhibit/worker.ts',
     'src/files/pdf-parser.cts',
     'src/files/pdf-reader.cts',
+    'src/files/credentials/signing-worker.ts',
   ],
   format: ['cjs'],
   platform: 'node',

@@ -136,6 +136,9 @@ export const CREDENTIAL_RETIREMENT_INCOMPLETE_CODE = 'CREDENTIAL_RETIREMENT_INCO
 /** A password reset refused the link itself (invalid or expired), as opposed to failing on its way. */
 export const INVALID_RESET_TOKEN_CODE = 'INVALID_RESET_TOKEN' as const;
 
+/** The first account was refused because the server is still preparing its database; retryable. */
+export const REGISTRATION_NOT_READY_CODE = 'REGISTRATION_NOT_READY' as const;
+
 /** A write was refused because the deployment requires terms acceptance the user has not given. */
 export const TERMS_NOT_ACCEPTED_CODE = 'terms_not_accepted' as const;
 
@@ -187,6 +190,8 @@ export const BASE_PRINCIPAL_CONFIG_SECTIONS = ['langfuse', 'marketplace'] as con
  * `GET /api/admin/config/meta` reports. */
 export const BASE_ONLY_CONFIG_PATHS = [
   'endpoints.agents.sdkRuntimes',
+  // Opens an address of the deployment to other systems, with one set of limits for all of it.
+  'endpoints.agents.remoteApi.a2a',
   'endpoints.agents.pullRequests.provider',
   'endpoints.agents.pullRequests.host',
   'endpoints.agents.pullRequests.oauth',
@@ -264,6 +269,7 @@ export const DEPLOYMENT_ONLY_CONFIG_PATHS: Readonly<Record<string, DeploymentOnl
   'interface.colorModeFromUrl': 'startup',
   'fileConfig.skills.deletionCleanupConcurrency': 'operator',
   'fileConfig.pptxMetafile': 'operator',
+  'fileConfig.imageGeneration.contentCredentials.timestampUrl': 'startup',
   'langfuse.protectedTraces': 'operator',
   'registration.openidDiscovery': 'startup',
   'registration.entraGroupIds': 'startup',
@@ -817,6 +823,8 @@ export const skillSyncGitHubSourceSchema = z
     credentialKey: skillSyncIdentifierSchema.optional(),
     token: skillSyncTokenReferenceSchema.optional(),
     tenantId: skillSyncTenantIdSchema.optional(),
+    /** Omit or set true to ensure public viewer access; false leaves sharing to admins. */
+    sharePublicly: z.boolean().optional(),
   })
   .superRefine((source, ctx) => {
     if (!source.credentialKey && !source.token) {
@@ -1288,6 +1296,34 @@ export const responseReasoningLimitsSchema = z.object({
 });
 export type ResponseReasoningLimits = z.infer<typeof responseReasoningLimitsSchema>;
 
+/**
+ * Offers the agents an API key may use to clients of the A2A protocol. Needs
+ * `background.enabled` too, because every task is a background response. Read from
+ * librechat.yaml only.
+ */
+export const a2aServingSchema = z.object({
+  enabled: z.boolean().default(false),
+  /** Who offers the agents, as their cards say it. */
+  provider: z
+    .object({ organization: z.string().min(1).max(200), url: z.string().url() })
+    .optional(),
+  /** Longest text of one message. */
+  maxMessageBytes: z.number().int().min(1).max(3_145_728).default(1_048_576),
+  /** How long a call that waits for the answer is held before it gets the task as it is. */
+  maxWaitMs: z.number().int().min(1_000).max(600_000).default(60_000),
+  /** How long one stream stays open. The task goes on, and the client can subscribe again. */
+  maxStreamMs: z.number().int().min(1_000).max(86_400_000).default(900_000),
+  /** How often the answer so far is written by the run and read by a stream. */
+  streamIntervalMs: z.number().int().min(100).max(60_000).default(1_000),
+  /** How long a stream may be silent before it sends a keep-alive. */
+  keepAliveMs: z.number().int().min(1_000).max(300_000).default(15_000),
+  /** Open streams and waiting calls, per server process. */
+  maxStreams: z.number().int().min(1).max(100_000).default(200),
+  /** The same for one API key. */
+  maxStreamsPerKey: z.number().int().min(1).max(100_000).default(20),
+});
+export type A2AServingConfig = z.infer<typeof a2aServingSchema>;
+
 const remoteApiSchema = z.object({
   auth: remoteApiAuthSchema.optional(),
   integrations: remoteApiIntegrationsSchema.optional(),
@@ -1314,6 +1350,8 @@ const remoteApiSchema = z.object({
     .optional(),
   /** See {@link responseReasoningLimitsSchema}. */
   reasoning: responseReasoningLimitsSchema.optional(),
+  /** See {@link a2aServingSchema}. */
+  a2a: a2aServingSchema.optional(),
 });
 
 const managementClientBindingSchema = z
@@ -3021,6 +3059,9 @@ export const agentsEndpointSchema = baseEndpointSchema
         .array(z.nativeEnum(AgentCapabilities))
         .optional()
         .default(defaultAgentCapabilities),
+      /** MCP tools added to an agent in the Agent Builder start with Defer Loading on. Only a
+       *  starting value, and without effect when the `deferred_tools` capability is off. */
+      defaultDeferLoading: z.boolean().optional().default(false),
       builder: agentBuilderConfigSchema.optional(),
       /** Controls which workspace-sharing scopes users may select for stateful code sessions.
        *  Omit this block to preserve the legacy behavior of allowing every scope. */
@@ -3705,6 +3746,9 @@ export const agentsEndpointSchema = baseEndpointSchema
             .min(1)
             .max(SKILL_DESCRIPTION_MAX_LENGTH)
             .optional(),
+          /** Which of a skill's files are uploaded to the code environment. `nonReference`, the
+           * behavior when unset, leaves those under `references/` to `read_file`. */
+          codeEnvFiles: z.enum(['nonReference', 'all']).optional(),
           learning: skillLearningConfigSchema.optional(),
         })
         .optional(),
@@ -3723,6 +3767,7 @@ export const agentsEndpointSchema = baseEndpointSchema
   .prefault({
     disableBuilder: false,
     capabilities: defaultAgentCapabilities,
+    defaultDeferLoading: false,
     maxCitations: 30,
     maxCitationsPerFile: 7,
     minRelevanceScore: 0.45,
@@ -4763,6 +4808,42 @@ export const isAllDataRetention = (mode?: RetentionMode | null): boolean =>
 export const isForcedTemporaryRetention = (mode?: RetentionMode | null): boolean =>
   mode === RetentionMode.EPHEMERAL;
 
+/** Longest agent category value; the card category of a marketplace listing has the same limit. */
+export const AGENT_CATEGORY_MAX_LENGTH = 64;
+
+/** Values an agent category cannot take, whatever their case: the marketplace's own tabs and
+ * routes, and path segments a browser resolves away. */
+const RESERVED_AGENT_CATEGORIES = new Set(['all', 'promoted', 'review', 'v2', '.', '..']);
+
+export const isReservedAgentCategory = (value: string): boolean =>
+  RESERVED_AGENT_CATEGORIES.has(value.trim().toLowerCase());
+
+/** Agent categories set in the config, resolved on each request and never written to the database. */
+export const agentCategoriesSchema = z.object({
+  /** `false` hides the built-in categories, except `general` and those still in use. Default: true. */
+  enableDefaultCategories: z.boolean().optional(),
+  list: z
+    .array(
+      z.object({
+        value: z
+          .string()
+          .trim()
+          .min(1)
+          .max(AGENT_CATEGORY_MAX_LENGTH)
+          .refine((value) => !isReservedAgentCategory(value), {
+            message: 'This category value is reserved',
+          }),
+        /** Literal text, or a `com_` translation key. Default: the value as typed. */
+        label: z.string().trim().max(64).optional(),
+        description: z.string().trim().max(256).optional(),
+      }),
+    )
+    .max(100)
+    .optional(),
+});
+
+export type TAgentCategoriesConfig = z.infer<typeof agentCategoriesSchema>;
+
 export const interfaceSchema = z
   .object({
     theme: deploymentThemeSchema.optional(),
@@ -4779,7 +4860,7 @@ export const interfaceSchema = z
       })
       .optional(),
     termsOfService: termsOfServiceSchema.optional(),
-    customWelcome: z.string().optional(),
+    customWelcome: localizedStringSchema.optional(),
     /** What heads the welcome screen when an agent or branded spec is
      *  selected: its name (`entity`), or the time-of-day greeting with the user's
      *  name (`greeting`) for deployments whose header selector already names it.
@@ -4939,6 +5020,7 @@ export const interfaceSchema = z
          *  marketplace request; the count is also how many automatic attempts there are.
          *  An empty array leaves only the manual Retry. Omit for LibreChat's sequence. */
         retryDelaysMs: z.array(z.number().int().min(0).max(600_000)).max(20).optional(),
+        categories: agentCategoriesSchema.optional(),
       })
       .optional(),
     fileSearch: z.boolean().optional(),
@@ -5641,6 +5723,8 @@ export type TStartupConfig = {
   exhibitsEnabled?: boolean;
   /** `exhibits.fileSizeLimit` in bytes, with the library; the editor checks a file before sending. */
   exhibitsFileSizeLimit?: number;
+  /** Present while pages of artifacts may read live data, with what the browser has to go by. */
+  exhibitsLive?: { cacheSeconds: number; minRefreshSeconds: number };
   /** `exhibits.publicLinks.enabled`, and shared links are on; signed in only. Making one also
    *  needs the role's SHARE_PUBLIC and the right to share the artifact. */
   exhibitsPublicLinks?: boolean;
@@ -5765,6 +5849,8 @@ export type TStartupConfig = {
         {
           title: string;
           description: string;
+          sensitive?: boolean;
+          optional?: boolean;
         }
       >;
       chatMenu?: boolean;
@@ -6902,6 +6988,65 @@ export const protectedSearchPoolSchema = z
  */
 export const EXHIBITS_CONFIG_KEY = 'exhibits';
 
+const liveToolsSchema = z.object({ tools: z.array(z.string().min(1)) }).strict();
+
+const exhibitsLiveSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    /**
+     * Which tools pages may call, by server. Each person is asked before a page uses any of them.
+     */
+    mcp: z
+      .object({
+        /**
+         * Only these, and only of servers in the configuration. Without it, a page may use the
+         * servers of the person who looks at it. `{}` allows none.
+         */
+        allow: z.record(z.string(), liveToolsSchema).optional(),
+        /** Never these: `true` for all tools of a server. Wins over `allow`. */
+        exclude: z
+          .record(z.string(), z.union([z.literal(true), liveToolsSchema]))
+          .default(() => ({})),
+        /** Calls that one person's view of one artifact may make in a minute. */
+        callsPerMinute: z.number().int().min(1).max(1_000).default(30),
+        /** The same for all artifacts that a person has open. */
+        callsPerMinuteTotal: z.number().int().min(1).max(10_000).default(60),
+        /** Calls of all people together to one server in a minute. Without it there is no limit. */
+        callsPerMinutePerServer: z.number().int().min(1).max(100_000).optional(),
+        /** Calls of one person from one artifact to one server at the same time. */
+        parallelPerServer: z.number().int().min(1).max(10).default(4),
+        /**
+         * Calls of all people together to one server at the same time, in one process of LibreChat.
+         * Without it, half of what the process does at once, so that a slow server leaves room. One
+         * person gets at most half of these.
+         */
+        maxActivePerServer: z.number().int().min(1).max(1_000).optional(),
+        /**
+         * Milliseconds for one call on the server, with waiting for a place and connecting. The time
+         * in which a person decides whether to allow it comes before and does not count.
+         */
+        callTimeoutMs: z.number().int().min(1_000).max(120_000).default(30_000),
+        /** Largest result of a call in KB. A larger one is refused, not cut. */
+        maxResultKB: z.number().int().min(1).max(4_096).default(256),
+      })
+      .strict()
+      .default(() => ({
+        exclude: {},
+        callsPerMinute: 30,
+        callsPerMinuteTotal: 60,
+        parallelPerServer: 4,
+        callTimeoutMs: 30_000,
+        maxResultKB: 256,
+      })),
+    /** Days after which a person is asked again. */
+    consentDays: z.number().int().min(1).max(3_650).default(90),
+    /** Seconds for which the browser uses a result again. 0: each call goes to the server. */
+    cacheSeconds: z.number().int().min(0).max(300).default(60),
+    /** Shortest time in seconds after which an open page may repeat a call by itself. */
+    minRefreshSeconds: z.number().int().min(10).max(86_400).default(60),
+  })
+  .strict();
+
 export const exhibitsConfigSchema = z
   .object({
     /** While this is false, every artifact route answers 404. Can be set for a role or tenant. */
@@ -6966,6 +7111,28 @@ export const exhibitsConfigSchema = z
       })
       .strict()
       .default({ enabled: false, timeoutMs: 30_000 }),
+    /**
+     * Pages that show current data: a version lists the calls of MCP tools that its page may make.
+     * No server answers calls yet, so such a page is shown without them. Turn this on once every
+     * server runs a release that knows it. An older one cannot open these versions and drops the
+     * calls when it saves the next one.
+     */
+    live: exhibitsLiveSchema.default(() => exhibitsLiveSchema.parse({})),
+    /**
+     * Pages that show other artifacts inside them. Each person sees there only what they may open
+     * themselves. The panel does not fill these places yet, so they stay empty. Turn this on once
+     * every server runs a release that knows it: an older one drops them when it saves a version.
+     */
+    embeds: z
+      .object({
+        enabled: z.boolean().default(false),
+        /** Artifacts that one page may show. */
+        maxPerPage: z.number().int().min(1).max(20).default(8),
+        /** Artifacts inside pages that one person may open in a minute. */
+        opensPerMinute: z.number().int().min(1).max(10_000).default(60),
+      })
+      .strict()
+      .default({ enabled: false, maxPerPage: 8, opensPerMinute: 60 }),
     /** What the panel found out when it displayed an artifact, kept for the agent of that person. */
     reports: z
       .object({

@@ -46,6 +46,7 @@ import {
   assertModelBoundContent,
   hasModelBoundContentProtection,
 } from '~/middleware/modelBoundContent';
+import { buildInitialToolSessions, collectCodeExecutionProfileRoutes } from '../codeFilesSession';
 import { createRemoteRun, createRemoteToolOptions, createRemoteUsageSettlement } from './run';
 import { createOwnedToolEndHandler, createToolExecuteHandler } from '../handlers';
 import { createApiModelCallbacks, getMessageFilterPii } from '../policy';
@@ -55,7 +56,6 @@ import { createRemoteExecutionContext } from '../authority/context';
 import { stripActivityLabelParts } from '../activityLabels/wiring';
 import { extractManualSkills, injectSkillPrimes } from '../skills';
 import { collectModelBoundAgentFiles } from '../hitl/inspection';
-import { buildInitialToolSessions } from '../codeFilesSession';
 import { reportLocatorTraversalFailure } from '~/app/metrics';
 import { resolveChatConversationId } from '../openai/output';
 import { createRemoteRunFailure } from '../failures/remote';
@@ -64,6 +64,7 @@ import { waitForAgentExecutionWrites } from './lifecycle';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { convertMessages } from '../openai/service';
 import { prepareRemoteChatPrompt } from './prompt';
+import { collectTurnSkills } from '../skillFiles';
 import { admitRemoteAgentRun } from './admission';
 import { applyContextToAgent } from '../context';
 import { resolveA2ARequestTurn } from '../a2a';
@@ -283,6 +284,7 @@ export async function runRemoteChat(
   const artifactPromises: RemoteToolEndOptions['artifactPromises'] = [];
   let artifactWritesCovered = false;
   let failureAgents: readonly RemoteFailureAgent[] = [];
+  let hasVideo = false;
   let sdkFiles: RemoteSdkFileTurn | undefined;
   let runFileTurn: RemoteRunFileTurn | undefined;
   const waitForArtifacts = () =>
@@ -319,7 +321,7 @@ export async function runRemoteChat(
     },
     handleExecutionError: (error, signal) => {
       failure.log(error, signal);
-      return output.executionError(error, failure.describe(error, failureAgents));
+      return output.executionError(error, failure.describe(error, failureAgents, hasVideo));
     },
     balance: services.balance,
     execute: async (execution, scope) => {
@@ -376,9 +378,25 @@ export async function runRemoteChat(
         parentMessageId: mcpParentMessageId,
       });
 
+      const { temperature, top_p, presence_penalty, frequency_penalty } = request;
+      const limits = [request.max_completion_tokens, request.max_tokens].filter(
+        (limit) => limit != null,
+      );
+      const modelParameters = await services.resolveParameters({
+        agent,
+        caller: {
+          top_p,
+          temperature,
+          presence_penalty,
+          frequency_penalty,
+          max_tokens: limits.length > 0 ? Math.min(...limits) : undefined,
+          effort: request.reasoning_effort,
+        },
+      });
       const setup = await helpers.setUpRemoteAgentRun(
         {
           agent,
+          modelParameters,
           runtime,
           envelope,
           executionContext,
@@ -397,10 +415,11 @@ export async function runRemoteChat(
       );
       const {
         primaryConfig,
-        memoryAvailable,
+        readMemories,
         modelBoundAgents,
         agentToolContexts,
         handoffAgentConfigs,
+        accessibleSkillIds,
         runAgents,
         getRoutedToolContext,
       } = setup;
@@ -430,16 +449,18 @@ export async function runRemoteChat(
 
       sdkFiles = services.openSdkFiles(agent);
       runFileTurn = services.openRunFiles(agent);
-      const { formattedMessages, initialSummary, indexTokenCountMap, applyContext } =
+      const { formattedMessages, initialSummary, indexTokenCountMap, applyContext, ...prompt } =
         await prepareRemoteChatPrompt(
           {
             messages: request.messages,
             onSkillPrimed: setup.turnUsage?.skill,
             primaryConfig,
             handoffAgents: handoffAgentConfigs.values(),
+            appConfig: { filters: appConfig?.filters, messageFilter: { pii: legacyPii } },
             logger,
           },
           {
+            assertModelBoundContent: helpers.assertModelBoundContent,
             convertMessages: helpers.convertMessages,
             files: services.files({
               signal: execution.signal,
@@ -457,6 +478,7 @@ export async function runRemoteChat(
             injectSkillPrimes: helpers.injectSkillPrimes,
           },
         );
+      hasVideo = prompt.hasVideo;
 
       const mcpManager = deps.getMCPManager();
       const configServers: OpenAIRunContextParams['configServers'] =
@@ -465,10 +487,7 @@ export async function runRemoteChat(
         applyContext,
         {
           runAgents,
-          userId: principal.userId,
-          memoryAvailable,
-          getUserMemories: deps.db.getUserMemories,
-          getFormattedMemories: deps.db.getFormattedMemories,
+          readMemories,
           mcpManager,
           configServers,
           user: services.user,
@@ -476,7 +495,6 @@ export async function runRemoteChat(
         },
         {
           buildAgentScopedContext: services.buildScopedContext,
-          buildInlineMemoryContext: services.buildMemory,
           applyContextToAgent: helpers.applyContextToAgent,
         },
       );
@@ -532,6 +550,7 @@ export async function runRemoteChat(
         runId: responseId,
         agent,
         setup,
+        runtime,
         runFiles,
         execution,
         principal,
@@ -595,7 +614,19 @@ export async function runRemoteChat(
         ...(appConfig?.summarization?.enabled !== false ? output.summarization(isStreaming) : {}),
       };
 
-      const initialSessions = helpers.buildInitialToolSessions({ agents: runAgents });
+      const turnSkills = await services.primeSkills({
+        ...collectTurnSkills(primaryConfig),
+        signal: execution.signal,
+        accessibleSkillIds,
+        executionProfiles: collectCodeExecutionProfileRoutes(runAgents, {
+          userId: principal.userId,
+          conversationId,
+        }),
+      });
+      const initialSessions = helpers.buildInitialToolSessions({
+        agents: runAgents,
+        skillSessions: turnSkills.initialSessions,
+      });
 
       const run = await helpers.createRemoteRun(
         {
@@ -618,16 +649,18 @@ export async function runRemoteChat(
         },
         services,
       );
-      await completeOpenAIToolCalls(projection, run.execute);
+      const ending = await completeOpenAIToolCalls(projection, run.execute);
+      /** The protocol has no reason of its own for the steps of an agent. */
+      const finish = ending === 'step_limit' ? 'length' : (ending ?? 'stop');
 
       const usage = helpers.buildCompletionUsage(collectedUsage);
 
-      const result = await completion.complete(usage);
+      const result = await completion.complete(usage, finish);
 
       // Finalize response
       const duration = Date.now() - receivedAt;
       if (tracker) {
-        helpers.sendFinalChunk({ writer: output.writer, context, tracker }, 'stop', usage, true);
+        helpers.sendFinalChunk({ writer: output.writer, context, tracker }, finish, usage, true);
         output.end();
         logger.debug(`${LOG_PREFIX} Response ${responseId} completed in ${duration}ms (streaming)`);
 

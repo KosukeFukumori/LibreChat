@@ -1,7 +1,11 @@
 import { useState, useMemo, useCallback } from 'react';
 import { Search } from 'lucide-react';
 import { useFormContext } from 'react-hook-form';
-import { AgentCapabilities, removeCodeExecutionCaller } from 'librechat-data-provider';
+import {
+  MemoryAccess,
+  AgentCapabilities,
+  removeCodeExecutionCaller,
+} from 'librechat-data-provider';
 import {
   Input,
   OGDialog,
@@ -24,10 +28,11 @@ import {
 import { useAgentFileEntries, useAgentItems, useUninstallToolCredentials } from './hooks';
 import MarketplaceSidebar, { MarketplaceFilterBar } from './MarketplaceSidebar';
 import { computeToggleAction, replaceOtherArtifacts } from './items/mutations';
+import { useLocalize, useToolFavorites, useAgentCapabilities } from '~/hooks';
 import { setSubagentsEnabled, removeHandoffs } from './items/orchestration';
+import { useDeferDefault } from '~/hooks/Agents/useMCPToolOptions';
 import { requiresFileManagerRemoval } from './items/capabilities';
 import AddMcpServerDialog from './ItemDialog/AddMcpServerDialog';
-import { useLocalize, useToolFavorites } from '~/hooks';
 import MarketplaceCatalog from './MarketplaceCatalog';
 import { useAgentPanelContext } from '~/Providers';
 import ItemDialog from './ItemDialog/ItemDialog';
@@ -59,6 +64,11 @@ export default function ToolsMarketplaceDialog({
   const { catalog, selected: selectedItems } = useAgentItems({ agentId });
 
   const { favoriteKeys, toggle: toggleFavorite } = useToolFavorites();
+  const { defaultDeferLoadingEnabled } = useAgentCapabilities(
+    agentsConfig?.capabilities,
+    agentsConfig?.defaultDeferLoading,
+  );
+  const applyDeferDefault = useDeferDefault(defaultDeferLoadingEnabled);
 
   const [view, setView] = useState<View>('marketplace');
   const [kind, setKind] = useState<Kind>('all');
@@ -167,6 +177,14 @@ export default function ToolsMarketplaceDialog({
               shouldDirty: true,
             });
           }
+          /** "Never" wins over the tool, so adding the tool takes it back. */
+          if (
+            patch.field === AgentCapabilities.memory &&
+            patch.value === true &&
+            getValues('memory_access') === MemoryAccess.none
+          ) {
+            setValue('memory_access', null, { shouldDirty: true });
+          }
           break;
         case 'tool-add': {
           const current = (getValues('tools') ?? []) as string[];
@@ -195,6 +213,9 @@ export default function ToolsMarketplaceDialog({
             Array.from(new Set([...current, mcpServerToken(item.id), ...toolIds])),
             { shouldDirty: true },
           );
+          /** A wildcard attachment names no tools, so it has no per-tool options to start. */
+          const named = item.server.requestScoped ? [] : (item.server.tools ?? []);
+          applyDeferDefault(named.map((t) => t.tool_id).filter((id) => !current.includes(id)));
           break;
         }
         case 'mcp-remove': {
@@ -221,6 +242,7 @@ export default function ToolsMarketplaceDialog({
       catalog,
       fileCounts,
       agentsConfig?.capabilities,
+      applyDeferDefault,
     ],
   );
 

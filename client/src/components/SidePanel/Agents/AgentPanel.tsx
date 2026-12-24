@@ -24,6 +24,7 @@ import {
 } from '@librechat/client';
 import {
   MemoryScope,
+  MemoryAccess,
   SystemRoles,
   ResourceType,
   EModelEndpoint,
@@ -238,7 +239,10 @@ export function composeAgentUpdatePayload(
     skill_authoring_enabled,
     skills_scope,
     memory_scope,
+    memory_access,
     text_only,
+    allow_parameter_overrides,
+    allow_caller_instructions,
     avatar_action: avatarActionState,
   } = data;
 
@@ -333,9 +337,11 @@ export function composeAgentUpdatePayload(
       skill_authoring_enabled,
       skills_scope,
       text_only,
-      /** A hidden stale 'agent' scope must not survive disabling memory —
-       *  runtime partitioning keys off memory_scope alone. */
-      memory_scope: data.memory === true ? memory_scope : MemoryScope.user,
+      allow_parameter_overrides,
+      allow_caller_instructions,
+      memory_access,
+      /** The builder hides the scope of an agent that never uses memories, so none is kept. */
+      memory_scope: memory_access === MemoryAccess.none ? MemoryScope.user : memory_scope,
       ...(shouldResetAvatar ? { avatar: null } : {}),
     },
     provider,

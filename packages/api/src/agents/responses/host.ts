@@ -51,6 +51,7 @@ import { createResponseRefusal } from './refusal';
 import { createResponseReview } from './review';
 import { isTriggered } from '../chat/origin';
 import { responseTenantId } from './scope';
+import { REVIEW_EXPIRED } from './expiry';
 
 export interface BackgroundResponsesHostDependencies
   extends BackgroundResponseAuthorityDependencies {
@@ -91,6 +92,11 @@ export interface BackgroundResponsesHostDependencies
 }
 
 export interface BackgroundResponsesHost {
+  /** For another protocol whose runs are background responses, behind the same checks. */
+  responses: {
+    isReady: () => boolean;
+    service: (req?: Request) => ReturnType<typeof createBackgroundResponseService>;
+  };
   /** Trusted transports must derive this owner from current actor/source authority. Never expose directly as service-token authority. */
   readInteractiveReview: (
     owner: ResponseOwner,
@@ -209,6 +215,8 @@ export function createBackgroundResponsesHost(
     authorize: (record) => authorize(record, record.agentId, record.sourceKeyId),
     retire: (record) => retire(record, record.responseId),
     finish: completion.finish,
+    expire: (record) =>
+      retire(record, record.responseId, undefined, { record, error: REVIEW_EXPIRED }),
     onError: deps.onError,
   });
 
@@ -319,6 +327,7 @@ export function createBackgroundResponsesHost(
   }
 
   return {
+    responses: { isReady: isAdmissionReady, service: (req) => service(req) },
     submitInteractiveReview,
     readInteractiveReview: async (owner, responseId) => {
       const record = await deps.storage.read(owner, responseId);

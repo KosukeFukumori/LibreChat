@@ -11,12 +11,7 @@ const {
   getRunStepDurationMs,
   getRunStepCloseMetadata,
 } = require('librechat-data-provider');
-const {
-  GraphEvents,
-  GraphNodeKeys,
-  createContentAggregator,
-  summarizeEvent,
-} = require('@librechat/agents');
+const { GraphEvents, GraphNodeKeys, summarizeEvent } = require('@librechat/agents');
 const {
   sendEvent,
   getModelEndUsage,
@@ -38,9 +33,10 @@ const {
   recordModelTruncation,
   shouldSignalSandboxStart,
   getToolInputValidationDetails,
-  captureSubagentIdentity,
-  feedSubagentAggregator,
+  nameSubagentServers,
+  bufferSubagentUpdate,
   getAttachmentOwnership,
+  getProviderImage,
   getImageAttachmentContent,
   enqueueMCPFileArtifacts,
   createMCPStreamAttachmentEmitter,
@@ -680,35 +676,14 @@ function getDefaultHandlers({
        * consistent "don't record" rule for subagent traces.
        */
       if (!visible) return;
-      const memberAgentId =
-        typeof data?.memberAgentId === 'string' && data.memberAgentId.trim() !== ''
-          ? data.memberAgentId
-          : data?.subagentAgentId;
-      for (const toolCall of data?.data?.stepDetails?.tool_calls ?? []) {
-        const toolName = toolCall?.name ?? toolCall?.function?.name;
-        if (toolCall?.name == null && typeof toolName === 'string') {
-          toolCall.name = toolName;
-        }
-        const serverName = resolveMcpServerName?.(toolName, memberAgentId);
-        if (serverName) {
-          toolCall.mcpServerName = serverName;
-        }
-      }
-      if (subagentAggregatorsByToolCallId && data?.parentToolCallId) {
-        const key = data.parentToolCallId;
-        let aggregator = subagentAggregatorsByToolCallId.get(key);
-        if (!aggregator) {
-          aggregator = createContentAggregator();
-          subagentAggregatorsByToolCallId.set(key, aggregator);
-        }
-        try {
-          captureSubagentIdentity(aggregator, data);
-          feedSubagentAggregator(aggregator, data, toolTiming.child, toolExecuteOptions);
-        } catch (err) {
-          logger.warn(
-            `[ON_SUBAGENT_UPDATE] Failed to aggregate phase "${data?.phase}" for tool_call ${key}: ${err?.message ?? err}`,
-          );
-        }
+      nameSubagentServers(data, resolveMcpServerName);
+      if (subagentAggregatorsByToolCallId) {
+        bufferSubagentUpdate(
+          subagentAggregatorsByToolCallId,
+          data,
+          toolTiming.child,
+          toolExecuteOptions,
+        );
       }
       await emitForJob({ event, data });
     },
@@ -1053,6 +1028,7 @@ function createToolEndCallback({
               endpoint: metadata.provider,
               context: FileContext.image_generation,
               toolName: output.name,
+              provider: getProviderImage(output.artifact),
             });
             queueGeneratedFile?.(saving, metadata);
             const file = await saving;
@@ -1449,6 +1425,7 @@ function createResponsesToolEndCallback({
               endpoint: metadata.provider,
               context: FileContext.image_generation,
               toolName: output.name,
+              provider: getProviderImage(output.artifact),
             });
             queueGeneratedFile?.(saving, metadata);
             const file = await saving;
@@ -1462,15 +1439,7 @@ function createResponsesToolEndCallback({
 
             // For Responses API, emit attachment during streaming
             if (res.headersSent && !res.writableEnded) {
-              const attachment = {
-                file_id: fileMetadata.file_id,
-                filename: fileMetadata.filename,
-                type: fileMetadata.type,
-                url: fileMetadata.filepath,
-                width: fileMetadata.width,
-                height: fileMetadata.height,
-                tool_call_id: output.tool_call_id,
-              };
+              const attachment = toAttachmentData(fileMetadata, output.tool_call_id);
               writeResponsesAttachment(res, tracker, attachment, metadata);
             }
 

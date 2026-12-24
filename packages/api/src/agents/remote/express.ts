@@ -22,36 +22,43 @@ import type { GeneratedFileQueueDeps } from '~/files/provision/callback';
 import type { PrimeInvokedSkillsForProfilesDeps } from '../skillFiles';
 import type { ApiKeyAuthRequest } from '~/apiKeys/middleware';
 import type { AgentKeyMCPGrantHost } from '~/apiKeys/grants';
+import type { ResponseTitleHost } from '../responses/title';
 import type { ServerRequest } from '~/types/http';
 import type { AgentRunBalance } from '../balance';
+import type { RemoteMemoryDb } from './memories';
 import type { KeyRunRecorder } from '../keyRuns';
 import type { MCPStrictDeps } from './mcp';
 import { createResponseExecutionRuntime, retireWorkerResponse } from '../responses/runtime';
 import { toAttachmentData, writeAttachmentEvent, writeDone } from '../responses/handlers';
 import { createChatCompletionOutput, handleChatStorageError } from '../openai/output';
+import { createSkillFilePrimer, primeInvokedSkillsForProfiles } from '../skillFiles';
 import { hasModelBoundContentProtection } from '~/middleware/modelBoundContent';
 import { discoverRemoteHandoffs, resolveRemoteSubagents } from './discovery';
 import { GenerationJobManager } from '~/stream/GenerationJobManager';
 import { createRemoteSdkFileTurn } from '../remoteSdk/attachments';
 import { sendResponsesErrorResponse } from '../responses/service';
 import { isContentFilterError } from '~/middleware/contentFilter';
+import { getReasoningCapabilities } from '~/endpoints/reasoning';
 import { resolveToolRoleGrants } from '~/tools/rolePermissions';
-import { primeInvokedSkillsForProfiles } from '../skillFiles';
 import { resolveRequestTenantId } from '~/middleware/tenant';
 import { createMarketplaceAwareAgentLoader } from '../load';
 import { isTemporaryTurn } from '~/conversations/retention';
+import { loadChatEndpointConfig } from '~/endpoints/config';
+import { prepareResponseTitle } from '../responses/title';
 import { buildAgentScopedContext } from '../attachments';
 import { withRefusedMCP } from '../authority/readiness';
 import { createErrorResponse } from '../openai/service';
 import { checkMCPLoad, resolveMCPStrict } from './mcp';
+import { resolveCallerParameters } from './parameters';
 import { getSafeErrorCode } from '../failures/remote';
 import { getPluginHookSource } from '../hooks/source';
+import { maybePrewarmCodeSandbox } from '../prewarm';
 import { getRemoteRunKeyId } from '~/apiKeys/grants';
-import { buildInlineMemoryContext } from '../memory';
 import { isGranted } from '../authority/execution';
 import { getAgentErrorMetadata } from '../errors';
 import { hasEntityEmbeddings } from '~/files/rag';
 import { createRemoteRunFileTurn } from './files';
+import { openRemoteMemories } from './memories';
 import { setupStreamingResponse } from '../sse';
 import { writeSSE } from '../openai/handlers';
 
@@ -105,6 +112,7 @@ export interface RemoteAgentWiring extends AppDeps, AppInitialization {
     getRoleByName: ResolveToolRoleGrantsParams['getRoleByName'];
     getRunFileCandidates: FileMethods['getRunFileCandidates'];
   } & RemoteRunDb &
+    RemoteMemoryDb &
     Omit<
       RemoteAgentDeps['initializerDb'],
       keyof AppInitialization | 'filterFilesByAgentAccess' | 'hasEntityEmbeddings'
@@ -117,6 +125,8 @@ export interface RemoteAgentWiring extends AppDeps, AppInitialization {
   ): ReturnType<FileAccessFilter>;
   /** The proxy that model calls go through. Its host is never told to a caller. */
   proxy?: string;
+  /** Titles the conversations that Responses runs start. */
+  titles?: ResponseTitleHost;
   keyRuns: Pick<KeyRunRecorder, 'open'>;
   balance: Pick<AgentRunBalance, 'admit' | 'takeDecision'>;
   prepareGrant: AgentKeyMCPGrantHost['prepare'];
@@ -127,6 +137,7 @@ export interface RemoteAgentWiring extends AppDeps, AppInitialization {
     req: ServerRequest,
     ...args: Parameters<RemoteAgentServices['getEndpointModels']>
   ): ReturnType<RemoteAgentServices['getEndpointModels']>;
+  getEndpointsConfig: Parameters<typeof loadChatEndpointConfig>[2];
   getConfigServers(req: ServerRequest): ReturnType<RemoteAgentServices['getConfigServers']>;
   loadToolDefinitions(
     params: RemoteToolDefinitionsParams & Http,
@@ -163,7 +174,6 @@ export interface RemoteAgentHelpers {
   buildAgentScopedContext: typeof buildAgentScopedContext;
   discoverRemoteHandoffs: typeof discoverRemoteHandoffs;
   resolveRemoteSubagents: typeof resolveRemoteSubagents;
-  buildInlineMemoryContext: typeof buildInlineMemoryContext;
   sendResponsesErrorResponse: typeof sendResponsesErrorResponse;
   primeInvokedSkillsForProfiles: typeof primeInvokedSkillsForProfiles;
 }
@@ -186,7 +196,7 @@ function bindServices(
   wiring: RemoteAgentWiring,
   helpers: RemoteAgentHelpers,
 ): RemoteAgentServices {
-  const { db } = wiring;
+  const { db, titles } = wiring;
   return {
     get user() {
       return req.user;
@@ -241,6 +251,7 @@ function bindServices(
     publish: (facts) => {
       Object.assign(req, facts);
     },
+    prepareTitle: (params) => titles && prepareResponseTitle({ ...params, req }, { ...titles, db }),
 
     openRecord: (run) => wiring.keyRuns.open(req, run),
     balance: {
@@ -258,7 +269,14 @@ function bindServices(
     canCreateSkill: () => wiring.canCreateSkill({ req }),
     primeSkills: (params) =>
       helpers.primeInvokedSkillsForProfiles({ ...wiring.getSkillToolDeps(), ...params, req }),
+    prewarmCode: (params) => maybePrewarmCodeSandbox({ ...params, req }),
     getEndpointModels: (...args) => wiring.getEndpointModels(req, ...args),
+    resolveParameters: (params) =>
+      resolveCallerParameters(params, {
+        appConfig: req.config,
+        loadEndpointConfig: (name) => loadChatEndpointConfig(req, name, wiring.getEndpointsConfig),
+        loadReasoningCapabilities: (name) => getReasoningCapabilities(req.config, name),
+      }),
     getConfigServers: () => wiring.getConfigServers(req),
 
     loadToolDefinitions: (params) => wiring.loadToolDefinitions({ ...params, req, res }),
@@ -269,9 +287,15 @@ function bindServices(
     discoverConnectedAgents: (params, deps) =>
       helpers.discoverRemoteHandoffs({ ...params, req, res }, deps),
     resolveSubagents: (params, deps) =>
-      helpers.resolveRemoteSubagents({ ...params, req, res }, deps),
+      helpers.resolveRemoteSubagents(
+        { ...params, req, res },
+        {
+          ...deps,
+          primeSkillFiles: createSkillFilePrimer({ ...wiring.getSkillToolDeps(), req }),
+        },
+      ),
     buildScopedContext: (params) => helpers.buildAgentScopedContext({ ...params, req }),
-    buildMemory: (params) => helpers.buildInlineMemoryContext({ ...params, req }),
+    openMemories: (params) => openRemoteMemories({ ...params, req }, db),
     applyContext: (apply, params, deps) => apply({ ...params, req }, deps),
     files: (host) => ({ ...host, req }),
   };
@@ -406,6 +430,7 @@ function bindResponsesOutput(
         toolApprovalStorage: wiring.db,
         addConvoToolApprovalAllows: wiring.db.addConvoToolApprovalAllows,
         skillLearningDeps: wiring.skillLearningDeps,
+        getAgentApiKeyById: wiring.db.getAgentApiKeyById,
       }),
     transport: (stream) =>
       stream ? { type: 'stream', response: res, ...stream } : { type: 'json', response: res },
@@ -429,8 +454,6 @@ function createDeps(wiring: RemoteAgentWiring): RemoteAgentDeps {
       getOwnedFiles: db.getOwnedFiles,
       getProjectFiles: db.getProjectFiles,
       getChatProjectGrant: db.getChatProjectGrant,
-      getUserMemories: db.getUserMemories,
-      getFormattedMemories: db.getFormattedMemories,
       spendTokens: db.spendTokens,
       spendStructuredTokens: db.spendStructuredTokens,
       getValueKey: db.getValueKey,
@@ -496,7 +519,6 @@ export function createRemoteAgentPorts(
     buildAgentScopedContext,
     discoverRemoteHandoffs,
     resolveRemoteSubagents,
-    buildInlineMemoryContext,
     sendResponsesErrorResponse,
     primeInvokedSkillsForProfiles,
   },

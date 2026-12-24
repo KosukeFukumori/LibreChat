@@ -12,7 +12,10 @@ import type {
   ToolEndEvent,
   MessageDeltaEvent,
   RunStepDeltaEvent,
+  SubagentUpdateEvent,
+  SummarizeCompleteEvent,
 } from '@librechat/agents';
+import type { IAgentEventActorContextMeta } from '@librechat/data-schemas';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { ChannelRunActivity } from 'librechat-data-provider';
 import type {
@@ -23,10 +26,14 @@ import type {
 } from './ports';
 import type { ToolExecuteOptions, ToolEndCallback } from '../handlers';
 import type { ResponseExecutionRuntime } from '../responses/runtime';
+import type { EarlyEnding, ModelOutput, RunEnding } from './ending';
 import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
 import type { RemoteRunSetup, RemoteSetupParams } from './setup';
+import type { RetainedAnswerSource } from '../hitl/answers';
 import type { AgentExecutionEnrollment } from './lifecycle';
+import type { SubagentBuffers } from '../aggregation';
 import type { AgentRunPrincipal } from '../envelope';
+import type { RunSummary } from '../responses/types';
 import type { RunLoop, RunOutcome } from '../loop';
 import type { AnswerPreview } from './preview';
 import {
@@ -36,13 +43,25 @@ import {
   createSubagentUsageSink,
   recordFallbackTokenUsage,
 } from '../usage';
+import {
+  applyRetainedAnswers,
+  prepareRetainedAnswers,
+  withRetainedAnswerTokenCounter,
+} from '../hitl/answers';
 import { countFormattedMessageTokens, createCachedTokenCounter } from '../client';
+import { bufferSubagentUpdate, nameSubagentServers } from '../aggregation';
 import { getBalanceConfig, getTransactionsConfig } from '~/app/config';
+import { captureRunContextMeta, resolveRunSeeds } from '../fading';
+import { hydrateMissingIndexTokenCounts } from '~/utils/tokenMap';
+import { createMcpServerNameResolver } from '../mcpIdentity';
+import { createToolTimingAdapter } from '../toolTiming';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { resolveRecursionLimit } from '../config';
+import { isUnseenCall } from '../truncation';
 import { createBatchLoader } from '../batch';
 import { createSafeUser } from '~/utils/env';
 import { isA2AAgent } from '../a2a/context';
+import { createRunEnding } from './ending';
 import { createRunLoop } from '../loop';
 import { createRun } from '../run';
 
@@ -52,7 +71,7 @@ type RunParams = Parameters<typeof createRun>[0];
 export interface RemoteRunStep
   extends Pick<
     RemoteSetupParams,
-    'agent' | 'executionContext' | 'conversationId' | 'requestBody' | 'job'
+    'agent' | 'runtime' | 'executionContext' | 'conversationId' | 'requestBody' | 'job'
   > {
   runId: string;
   principal: AgentRunPrincipal;
@@ -222,6 +241,8 @@ export interface RemoteRunParams
       'initialSessions' | 'indexTokenCountMap' | 'initialSummary' | 'modelCallbacks'
     > {
   messages: BaseMessage[];
+  /** The stored turns that `messages` goes on from, whole: a summary may have cut them there. */
+  history?: readonly RetainedAnswerSource[];
   handlers: RunParams['customHandlers'];
   collectedUsage: UsageMetadata[];
   /** What only this protocol sets on the graph. */
@@ -231,12 +252,21 @@ export interface RemoteRunParams
   settleUsage: SettleUsage;
   /** Publishes the answer so far, for a run whose caller shows it while it is written. */
   preview?: AnswerPreview;
+  /** Takes what the run's subagents do, for an answer that is stored. */
+  subagents?: SubagentBuffers;
+  /** The state stored with the reply before this one, or with the part before a pause. */
+  contextMeta?: Partial<IAgentEventActorContextMeta>;
 }
 
 export interface RemoteRun {
   run: RunLoop['run'];
-  /** Runs the model and its tools to the end, then settles what the run used. */
-  execute: () => Promise<void>;
+  /** Runs the model and its tools to the end, then settles what the run used. Returns why the run
+   *  ended early, for one that reached a limit: what it wrote until then is its answer. */
+  execute: () => Promise<EarlyEnding | undefined>;
+  /** The newest summary the run made of a conversation too long for its model. */
+  readSummary: () => RunSummary | undefined;
+  /** How the run counted and shortened its context, for the next turn. */
+  readContextMeta: () => IAgentEventActorContextMeta | undefined;
 }
 
 interface RunHelpers {
@@ -247,6 +277,8 @@ interface RunHelpers {
   createSubagentUsageSink: typeof createSubagentUsageSink;
   createCachedTokenCounter: typeof createCachedTokenCounter;
 }
+
+type ModelEnd = { output?: ModelOutput };
 
 type AnswerEvent = RunStep | RunStepDeltaEvent | MessageDeltaEvent | { result: ToolEndEvent };
 
@@ -259,6 +291,14 @@ function activityOf(event: string, data: AnswerEvent): ChannelRunActivity | unde
     return data.delta.content?.some((part) => 'text' in part && part.text) ? 'writing' : undefined;
 }
 
+/** The last call an answer has made so far. */
+function lastCallId(parts: ReturnType<typeof createContentAggregator>['contentParts']) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (part?.type === ContentTypes.TOOL_CALL && part.tool_call?.id) return part.tool_call.id;
+  }
+}
+
 /** The events that write an answer's text and tool calls. */
 const ANSWER_EVENTS = [
   GraphEvents.ON_RUN_STEP,
@@ -269,7 +309,15 @@ const ANSWER_EVENTS = [
 
 /** Keeps what a run answers beside the handlers that send it, with the web chat's aggregator, so
  *  that both count the same, and hands it to the preview when the run has one. */
-function collectAnswer(handlers: RunParams['customHandlers'], preview?: AnswerPreview) {
+function collectAnswer(
+  handlers: RunParams['customHandlers'],
+  ending: RunEnding,
+  preview?: AnswerPreview,
+  children?: {
+    subagents: SubagentBuffers;
+    resolveServer: ReturnType<typeof createMcpServerNameResolver>;
+  },
+) {
   const { contentParts, stepMap, aggregateContent } = createContentAggregator();
   const collecting: RunParams['customHandlers'] = { ...handlers };
   for (const event of ANSWER_EVENTS) {
@@ -285,6 +333,24 @@ function collectAnswer(handlers: RunParams['customHandlers'], preview?: AnswerPr
       },
     };
   }
+  let summary: RunSummary | undefined;
+  const summarized = handlers?.[GraphEvents.ON_SUMMARIZE_COMPLETE];
+  collecting[GraphEvents.ON_SUMMARIZE_COMPLETE] = {
+    handle: (name, data: SummarizeCompleteEvent | undefined, ...rest) => {
+      if (data?.summary?.content?.length && !data.error) {
+        const afterCallId = lastCallId(contentParts);
+        summary = { part: data.summary, ...(afterCallId && { afterCallId }) };
+      }
+      return summarized?.handle(name, data, ...rest);
+    },
+  };
+  const modelEnd = handlers?.[GraphEvents.CHAT_MODEL_END];
+  collecting[GraphEvents.CHAT_MODEL_END] = {
+    handle: (name, data: ModelEnd | undefined, metadata, ...rest) => {
+      ending.record(data?.output, metadata);
+      return modelEnd?.handle(name, data, metadata, ...rest);
+    },
+  };
   const closedHandler = handlers?.[GraphEvents.ON_RUN_STEP_CLOSED];
   collecting[GraphEvents.ON_RUN_STEP_CLOSED] = {
     handle: (name, data, ...rest) => {
@@ -336,6 +402,19 @@ function collectAnswer(handlers: RunParams['customHandlers'], preview?: AnswerPr
       return closedHandler?.handle(name, data, ...rest);
     },
   };
+  if (children) {
+    const { child } = createToolTimingAdapter({ emit: () => undefined });
+    const updated = handlers?.[GraphEvents.ON_SUBAGENT_UPDATE];
+    collecting[GraphEvents.ON_SUBAGENT_UPDATE] = {
+      handle: (name, data: SubagentUpdateEvent | undefined, metadata, ...rest) => {
+        if (!isUnseenCall(metadata)) {
+          nameSubagentServers(data, children.resolveServer);
+          bufferSubagentUpdate(children.subagents, data, child);
+        }
+        return updated?.handle(name, data, metadata, ...rest);
+      },
+    };
+  }
   /** Reasoning is no part of the answer: it is not kept here, only that the run is thinking. */
   if (preview) {
     const reasoning = handlers?.[GraphEvents.ON_REASONING_DELTA];
@@ -346,7 +425,7 @@ function collectAnswer(handlers: RunParams['customHandlers'], preview?: AnswerPr
       },
     };
   }
-  return { contentParts, handlers: collecting };
+  return { contentParts, handlers: collecting, readSummary: () => summary };
 }
 
 /** Prepares a run of the remote agent API for the run loop. */
@@ -358,9 +437,11 @@ export async function createRemoteRun(
     execution,
     conversationId,
     requestBody,
-    setup: { primaryConfig, runAgents, userMCPAuthMap, turnUsage },
-    messages,
-    indexTokenCountMap,
+    runtime,
+    setup: { primaryConfig, runAgents, userMCPAuthMap, turnUsage, agentToolContexts },
+    messages: prompt,
+    indexTokenCountMap: counts,
+    history,
     initialSummary,
     initialSessions,
     handlers,
@@ -373,6 +454,8 @@ export async function createRemoteRun(
     settleUsage,
     logPrefix,
     preview,
+    subagents,
+    contextMeta,
   }: RemoteRunParams,
   services: RemoteAgentServices,
   helpers: RunHelpers = {
@@ -388,15 +471,42 @@ export async function createRemoteRun(
   const { signal } = execution;
   const model = primaryConfig.model_parameters?.model || primaryConfig.model || '';
   const encoding = encodingForModel(model);
+  const agentsConfig = appConfig?.endpoints?.[EModelEndpoint.agents];
+  /** A resumed run takes its messages from its checkpoint: its prompt, and what it wrote before the
+   *  pause, were charged when it paused. */
+  const resumed = prompt.length === 0;
   /** Passed on every run: the SDK makes its own only when counts come with the messages, and
-   *  without a counter it neither shortens nor summarizes a history that is too long. The
-   *  calibration and fading state of earlier turns (`contextMeta`), which the web chat carries over,
-   *  is left out on purpose: it changes few prompts and would have to be stored with each response. */
-  const tokenCounter = await helpers.createCachedTokenCounter(
-    encoding,
-    appConfig?.endpoints?.[EModelEndpoint.agents]?.tokenCountCache,
+   *  without a counter it neither shortens nor summarizes a history that is too long. */
+  const [counter, { block }] = await Promise.all([
+    helpers.createCachedTokenCounter(encoding, agentsConfig?.tokenCountCache),
+    resumed || !history?.length
+      ? { block: undefined }
+      : prepareRetainedAnswers({
+          branch: history,
+          config: agentsConfig?.askUserQuestion,
+          encoding,
+        }),
+  ]);
+  const tokenCounter = block ? withRetainedAnswerTokenCounter(counter, encoding) : counter;
+  const { messages, indexTokenCountMap } = block
+    ? applyRetainedAnswers({
+        block,
+        messages: prompt,
+        tokenCounter,
+        indexTokenCountMap: hydrateMissingIndexTokenCounts({
+          messages: prompt,
+          indexTokenCountMap: counts,
+          tokenCounter,
+        }),
+      })
+    : { messages: prompt, indexTokenCountMap: counts };
+  const ending = createRunEnding();
+  const answer = collectAnswer(
+    handlers,
+    ending,
+    preview,
+    subagents && { subagents, resolveServer: createMcpServerNameResolver(agentToolContexts) },
   );
-  const answer = collectAnswer(handlers, preview);
   const graph: RunParams = {
     messages,
     ...options,
@@ -409,6 +519,7 @@ export async function createRemoteRun(
     indexTokenCountMap,
     initialSessions,
     initialSummary,
+    ...resolveRunSeeds(contextMeta, () => encoding),
     runId,
     summarizationConfig: appConfig?.summarization,
     appConfig,
@@ -417,6 +528,11 @@ export async function createRemoteRun(
     onSkillPrimed: turnUsage?.skill,
     modelCallbacks,
     requestBody,
+    promptClock: {
+      turnStartedAt: runtime.turnStartedAt,
+      conversationCreatedAt: runtime.conversationCreatedAt,
+      body: runtime.requestBody,
+    },
     user: { ...helpers.createSafeUser(services.user), id: userId },
     traceContext: { endpoint: EModelEndpoint.agents },
     tenantId,
@@ -437,17 +553,11 @@ export async function createRemoteRun(
       requestBody,
       ...(userMCPAuthMap != null && { userMCPAuthMap }),
     },
-    recursionLimit: helpers.resolveRecursionLimit(
-      appConfig?.endpoints?.[EModelEndpoint.agents],
-      agent,
-    ),
+    recursionLimit: helpers.resolveRecursionLimit(agentsConfig, agent),
     signal,
     streamMode: 'values' as const,
     version: 'v2' as const,
   };
-  /** A resumed run takes its messages from its checkpoint: its prompt, and what it wrote before the
-   *  pause, were charged when it paused. */
-  const resumed = (options?.messages ?? messages).length === 0;
   const estimate: EstimateUsage = () => ({
     promptTokens: resumed
       ? undefined
@@ -457,27 +567,39 @@ export async function createRemoteRun(
       encoding,
     ),
   });
-  const execute = async (): Promise<void> => {
+  const execute = async (): Promise<EarlyEnding | undefined> => {
     /** A run stopped before it starts has sent the provider nothing. */
     const started = !signal.aborted;
     await loop.execute(
-      (run) =>
-        processRun(run, { messages }, config, {
-          callbacks: {
-            [Callback.TOOL_ERROR]: (_graph, error, toolId) => {
-              logger.error(
-                `${logPrefix} Tool Error "${toolId}"`,
-                helpers.getSafeErrorMetadata(error),
-              );
+      async (run) => {
+        try {
+          await processRun(run, { messages }, config, {
+            callbacks: {
+              [Callback.TOOL_ERROR]: (_graph, error, toolId) => {
+                logger.error(
+                  `${logPrefix} Tool Error "${toolId}"`,
+                  helpers.getSafeErrorMetadata(error),
+                );
+              },
             },
-          },
-        }),
+          });
+        } catch (error) {
+          if (signal.aborted || !ending.accept(error)) throw error;
+          logger.warn(`${logPrefix} Response ${runId} reached a limit (${ending.read()})`);
+        }
+      },
       (outcome) => {
         preview?.close();
         const estimable = started && (!resumed || answer.contentParts.length > 0);
         execution.track(settleUsage(outcome, collectedUsage, estimable ? estimate : undefined));
       },
     );
+    return ending.read();
   };
-  return { run: loop.run, execute };
+  return {
+    run: loop.run,
+    execute,
+    readSummary: answer.readSummary,
+    readContextMeta: () => captureRunContextMeta(loop.run, { getEncoding: () => encoding }),
+  };
 }

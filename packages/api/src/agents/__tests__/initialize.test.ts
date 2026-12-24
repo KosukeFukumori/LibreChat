@@ -56,6 +56,7 @@ import {
   FileSources,
   PermissionTypes,
   RetentionMode,
+  MemoryAccess,
   AgentCapabilities,
   agentsEndpointSchema,
   exhibitsConfigSchema,
@@ -914,6 +915,38 @@ describe('initializeAgent: ChatProject context', () => {
       expect(result.additional_instructions ?? '').not.toContain('read_project_file');
     });
   });
+
+  it.each([
+    ['its own setting', { allow_caller_instructions: false }, undefined, false],
+    ['the first agent of the run', {}, false, false],
+    ['nobody', { allow_caller_instructions: null }, true, true],
+  ])(
+    'leaves out the Project text but not its files when %s forbids it',
+    async (_who, setting, useProjectInstructions, told) => {
+      const { agent, loadTools, db } = createMocks();
+      Object.assign(agent, setting, { id: 'agent_project', tools: [Tools.file_search] });
+
+      const result = await initializeAgent(
+        {
+          runtime: projectRuntime(),
+          agent,
+          loadTools,
+          endpointOption: { endpoint: EModelEndpoint.agents },
+          allowedProviders: new Set([Providers.OPENAI]),
+          useChatProjectContext: true,
+          useProjectInstructions,
+        },
+        { ...db, getProjectFiles: jest.fn().mockResolvedValue([canonicalFile]) },
+      );
+
+      expect((result.additional_instructions ?? '').includes(projectContext.instructions)).toBe(
+        told,
+      );
+      expect(result.tool_resources?.[EToolResources.file_search]?.files).toEqual([
+        markProjectFile(projectFile),
+      ]);
+    },
+  );
 
   it('propagates Project guidance and files to a discovered child through real initialization', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
@@ -3857,6 +3890,42 @@ describe('initializeAgent — manual skill priming (Phase 3)', () => {
     expect(await guidance()).toBe(true);
     expect(await guidance({ isInitialAgent: false })).toBeUndefined();
     expect(await guidance({ skillAuthoringAvailable: false })).toBeUndefined();
+  });
+
+  it('marks a prime whose reference files stay in skill storage, unless the setting uploads them', async () => {
+    const { agent, req, res, loadTools, db } = createMocks();
+    const { Types } = await import('mongoose');
+    const skillId = new Types.ObjectId();
+    const getSkillByName: InitializeAgentDbMethods['getSkillByName'] = jest.fn().mockResolvedValue({
+      _id: skillId,
+      name: 'brand-guidelines',
+      body: 'Use blue.',
+      fileCount: 3,
+      author: { toString: () => req.user?.id },
+    });
+    const marked = async (codeEnvFiles?: 'all') => {
+      req.config = {
+        endpoints: { [EModelEndpoint.agents]: { skills: { codeEnvFiles } } },
+      } as unknown as ServerRequest['config'];
+      const result = await initializeAgent(
+        {
+          req,
+          res,
+          agent,
+          loadTools,
+          endpointOption: { endpoint: EModelEndpoint.agents },
+          allowedProviders: new Set([Providers.OPENAI]),
+          isInitialAgent: true,
+          accessibleSkillIds: [skillId],
+          manualSkills: ['brand-guidelines'],
+        },
+        { ...db, listSkillsByAccess: emptyListSkillsByAccess, getSkillByName },
+      );
+      return result.manualSkillPrimes?.[0]?.storedReferences;
+    };
+
+    expect(await marked()).toBe(true);
+    expect(await marked('all')).toBeUndefined();
   });
 
   it('tags manualSkillPrimes with programmatic codeFileLocation on an attached workspace', async () => {
@@ -10042,11 +10111,17 @@ describe('initializeAgent — inline memory on temporary turns', () => {
     jest.clearAllMocks();
   });
 
-  type Turn = { isTemporary?: boolean; retentionMode?: RetentionMode; runtimeOnly?: boolean };
+  type Turn = {
+    isTemporary?: boolean;
+    retentionMode?: RetentionMode;
+    runtimeOnly?: boolean;
+    memory_access?: MemoryAccess;
+  };
 
-  async function inlineMemory({ isTemporary, retentionMode, runtimeOnly }: Turn) {
+  async function inlineMemory({ isTemporary, retentionMode, runtimeOnly, memory_access }: Turn) {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = [Tools.memory];
+    agent.memory_access = memory_access;
     loadTools.mockResolvedValue({ toolDefinitions: [] });
     const appConfig = (retentionMode ? { interfaceConfig: { retentionMode } } : {}) as AppConfig;
     const body = { isTemporary } as RequestBody;
@@ -10084,6 +10159,7 @@ describe('initializeAgent — inline memory on temporary turns', () => {
   });
 
   it.each([
+    ['an agent that uses no memories', { memory_access: MemoryAccess.none }],
     ['a temporary chat', { isTemporary: true }],
     ['forced ephemeral retention', { retentionMode: RetentionMode.EPHEMERAL }],
     [

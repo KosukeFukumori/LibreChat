@@ -6,6 +6,7 @@ import type {
   SupportContact,
   AgentProvider,
   MemoryScope,
+  MemoryAccess,
   SkillsScope,
   StatefulCodeEnvironment,
   SdkRuntimeBinding,
@@ -55,9 +56,13 @@ export type AgentForm = {
   skills_enabled?: boolean;
   skill_authoring_enabled?: boolean;
   text_only?: boolean;
+  allow_parameter_overrides?: boolean | null;
+  allow_caller_instructions?: boolean | null;
   skills_scope?: SkillsScope;
   /** Memory partition: 'agent' isolates memories per (user, agent); default shared pool */
   memory_scope?: MemoryScope;
+  /** What the agent does with memories when it cannot change them; unset until chosen */
+  memory_access?: MemoryAccess | null;
   /** Sharing scope for stateful Code API workspaces. */
   stateful_code_environment?: StatefulCodeEnvironment;
   /** Operator-configured managed or attached execution environment. */

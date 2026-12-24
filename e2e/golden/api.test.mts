@@ -32,6 +32,13 @@ for (const entry of ENTRIES) {
     return { answer: await remote.run(entry, ask(route, agent, 'Use the tool')) };
   });
 
+  golden(harness, name('step-limit'), async (run) => {
+    const agent = await run.agent('main', { tools: ['echo_mcp_plain'], recursion_limit: 3 });
+    const look = (value: string) => ({ tools: [{ name: 'echo_mcp_plain', args: { value } }] });
+    run.script('main', look('one'), look('two'));
+    return { answer: await remote.run(entry, ask(route, agent, 'Look around')) };
+  });
+
   golden(harness, name('mcp-parent-header'), async (run) => {
     const agent = await run.agent('main', { tools: ['echo_mcp_parented', 'echo_mcp_plain'] });
     run.script(
@@ -119,10 +126,17 @@ for (const entry of ENTRIES) {
     }
     const stream = await remote.open(route, question);
     /* The picture is saved beside the run, so the answer waits for it to keep one order. */
-    await arrived(stream, '/images/');
+    await arrived(stream, '_img_');
     saved.open();
     await stream.ended;
-    return { answer: received(stream) };
+    const answer = received(stream);
+    if (route !== 'responses') return { answer };
+    const event = stream.frames.find((frame) => frame.event === 'librechat:attachment');
+    const token = harness.owner.key;
+    const { status, type } = await harness.client.send(text(event, 'data', 'attachment', 'url'), {
+      token,
+    });
+    return { answer, download: { status, type } };
   });
 
   golden(harness, name('error-before-first-token'), async (run) => {
@@ -592,6 +606,7 @@ for (const route of ROUTES) {
       ...questions.map(() => ({ reasoning: 'Let me see.', text: ['Noted'] })),
       { text: ['Three questions were asked.'] },
       { reasoning: 'Easy.', text: ['That is all'] },
+      ...(route === 'responses' ? [{ text: ['Still all'] }] : []),
     );
     const messages: Json[] = [];
     let previous: Json = {};
@@ -609,7 +624,9 @@ for (const route of ROUTES) {
     };
     for (const question of questions) await turn(question);
     await run.change(agent, { model_parameters: { maxContextTokens: 1500 } });
-    return { answer: await turn('And now?') };
+    const answer = await turn('And now?');
+    /** A stored reply keeps the summary, so the next turn makes none. */
+    return { answer, ...(route === 'responses' && { next: await turn('Sure?') }) };
   });
 }
 

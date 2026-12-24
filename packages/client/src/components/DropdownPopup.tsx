@@ -60,11 +60,14 @@ const DropdownPopup: React.FC<DropdownProps> = ({
   ...props
 }) => {
   const menu = Ariakit.useMenuStore({ open: isOpen, setOpen: setIsOpen, focusLoop });
+  /** A menu that mounts as it opens withdraws the focus its trigger asked for, so it is asked for
+   *  again once the menu is there. */
+  const takesFocus = autoFocusOnShow ?? mountByState;
   useEffect(() => {
-    if (isOpen && autoFocusOnShow === true) {
+    if (isOpen && takesFocus === true) {
       menu.setAutoFocusOnShow(true);
     }
-  }, [isOpen, autoFocusOnShow, menu]);
+  }, [isOpen, takesFocus, menu]);
   const hideAll = () => menu.hide();
   if (mountByState) {
     return (
@@ -214,6 +217,11 @@ const Menu: React.FC<MenuProps> = ({
         {item.kbd != null && (
           <kbd className="text-text-tertiary ms-auto hidden font-sans text-xs group-hover:inline group-focus:inline">
             ⌘{item.kbd}
+          </kbd>
+        )}
+        {item.shortcut != null && (
+          <kbd className="text-text-secondary ms-auto hidden ps-6 font-sans text-xs [@media(hover:hover)]:inline">
+            <span dir="ltr">{item.shortcut}</span>
           </kbd>
         )}
       </Ariakit.MenuItem>
