@@ -1,8 +1,10 @@
 import { isIP } from 'node:net';
+import { ProxyAgent } from 'undici';
 import { logger } from '@librechat/data-schemas';
-import { ProxyAgent, buildConnector, Socks5ProxyAgent } from 'undici';
+import type { Dispatcher } from 'undici';
 import type { BlockedDestinationHandler } from '~/auth';
 import type { ParsedServerConfig } from './types';
+import { assertProxyUrl, createSocksDispatcher, isSocksProxy, unbracket } from '~/utils/socks';
 import { createSSRFSafeUndiciConnect, isSSRFTarget } from '~/auth';
 import { isAddressAllowed } from '~/auth/domain';
 import { getOAuthUrlPort } from './oauth/url';
@@ -39,7 +41,10 @@ export function resolveServerProxy(config: ParsedServerConfig): MCPServerProxy |
 }
 
 /** The port a proxy connection uses; SOCKS has its own default. */
-const getProxyPort = (proxyUrl: string): string => getOAuthUrlPort(new URL(proxyUrl)) || '1080';
+function getProxyPort(proxyUrl: string): string {
+  assertProxyUrl(proxyUrl);
+  return getOAuthUrlPort(new URL(proxyUrl)) || '1080';
+}
 
 /** The connector that checks a proxy librechat.yaml does not set, on the address it connects to. */
 export function getProxyConnect(
@@ -54,21 +59,22 @@ export function getProxyConnect(
 
 /**
  * The dispatcher of a proxy, with the connector of {@link getProxyConnect} when it has one.
- * `ProxyAgent` takes that only as `proxyTls`, which makes it speak TLS to a SOCKS proxy, so a
- * checked SOCKS proxy gets undici's SOCKS agent directly. That agent sets no timeouts, as when
- * `ProxyAgent` builds it.
+ * `ProxyAgent` takes that only as `proxyTls`, which makes it speak TLS to a SOCKS proxy.
  */
 export function createProxyAgent(
   options: ProxyAgent.Options & { uri: string },
   connect?: ReturnType<typeof getProxyConnect>,
-): ProxyAgent | Socks5ProxyAgent {
-  if (!connect) {
-    return new ProxyAgent(options);
+): Dispatcher {
+  assertProxyUrl(options.uri);
+  if (isSocksProxy(options.uri)) {
+    const { uri, headersTimeout, bodyTimeout, keepAliveTimeout, keepAliveMaxTimeout, requestTls } =
+      options;
+    return createSocksDispatcher(
+      { uri, headersTimeout, bodyTimeout, keepAliveTimeout, keepAliveMaxTimeout, requestTls },
+      connect,
+    );
   }
-  if (isHttpProxy(options.uri)) {
-    return new ProxyAgent({ ...options, proxyTls: connect });
-  }
-  return new Socks5ProxyAgent(options.uri, { connect: buildConnector(connect) });
+  return new ProxyAgent(connect ? { ...options, proxyTls: connect } : options);
 }
 
 /** Refuses such a proxy by name or IP literal, which a connection does not look up. */
@@ -79,6 +85,7 @@ export function assertProxyAllowed(
   if (!proxy?.proxyUrl || !proxy.checked) {
     return;
   }
+  assertProxyUrl(proxy.proxyUrl);
   const { hostname } = new URL(proxy.proxyUrl);
   if (isSSRFTarget(hostname, allowedAddresses, getProxyPort(proxy.proxyUrl))) {
     throw new Error(
@@ -117,7 +124,7 @@ export function isUncheckedName(
   const url = new URL(target);
   return (
     !isHttpProxy(proxyUrl) &&
-    !isIP(url.hostname.replace(/^\[|\]$/g, '')) &&
+    !isIP(unbracket(url.hostname)) &&
     !isAddressAllowed(url.hostname, allowedAddresses, getOAuthUrlPort(url))
   );
 }

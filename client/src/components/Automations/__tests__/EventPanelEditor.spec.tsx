@@ -89,7 +89,7 @@ jest.mock('~/hooks', () => ({
       com_ui_events_delete: 'Delete event subscription',
       com_ui_events_delete_confirm: `Delete "${values?.[0] ?? ''}"?`,
       com_ui_events_edit_note: 'Saving a change requires renewing tool access.',
-      com_ui_events_run_success: 'Last run finished',
+      com_ui_events_activity_run_success: 'Ran',
       com_ui_events_run_none: 'No event has arrived yet.',
       com_ui_events_reply_sent: 'The answer was posted back.',
       com_ui_events_workspaces: 'Workspaces',
@@ -359,7 +359,11 @@ describe('EventPanelEditor', () => {
     expect(await screen.findByText('Changed: allow tools again')).toBeInTheDocument();
 
     // Recent runs + reply status + View all
-    expect(await screen.findByTestId('event-last-run')).toHaveTextContent('Last run finished');
+    expect(await screen.findByTestId('event-last-run')).toHaveTextContent('Ran');
+    expect(screen.getByRole('link', { name: 'com_ui_automations_open_chat' })).toHaveAttribute(
+      'href',
+      '/c/convo-evt-1',
+    );
     expect(screen.getByTestId('event-last-reply')).toHaveTextContent('The answer was posted back.');
     expect(screen.getByRole('link', { name: 'View all' })).toHaveAttribute(
       'href',
@@ -668,6 +672,7 @@ describe('EventPanelEditor', () => {
     fireEvent.change(screen.getByLabelText('Instructions'), {
       target: { value: 'Concurrent draft' },
     });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     await waitFor(() =>
@@ -728,7 +733,7 @@ describe('EventPanelEditor', () => {
     fireEvent.change(screen.getByLabelText('Instructions'), {
       target: { value: 'Discarded event draft' },
     });
-    expect(screen.getByRole('button', { name: 'Save' })).not.toBeDisabled();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
     const firstNavigate = jest.fn();
     act(() => {
       first.jotaiStore.get(leaveGuardAtom)?.(firstNavigate);

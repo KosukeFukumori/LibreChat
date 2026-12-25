@@ -249,6 +249,7 @@ const loadTools = async ({
           imageOutputType,
           fileStrategy,
           imageFiles,
+          readRemoteFileBuffer: options.readRemoteFileBuffer,
         }),
         tools,
       );

@@ -102,6 +102,33 @@ network. The result is kept with the version, so opening an artifact never build
   yours.
 - Turned off, artifacts that were built before still open, and can be renamed, restored and copied.
 
+## Artifacts inside artifacts
+
+With `exhibits.embeds.enabled`, a page can show other artifacts inside itself, for example a board of
+several reports. Update every server before turning it on: an older one leaves them out when it saves
+a new version.
+
+- An agent names the artifacts of a page when it saves it, up to `maxPerPage` (8). It can only name
+  those that the person in the chat may open.
+- Everybody sees only what they may open by itself. In place of anything else they see a short line,
+  which is the same for every reason. Sharing a page shares nothing that is inside it.
+- An artifact is shown in the version that was current when the page was saved, unless the page asks
+  for the newest.
+- On a public link, an artifact is shown only if it has a public link of its own that shows the same
+  version, and if whoever made the page public may share it as well. The share dialog lists what
+  visitors will not see before the link is made. In a shared chat, it is shown only if the chat
+  shares it too.
+- An artifact inside a page shows none of its own, only a line with a link to it.
+- With live artifacts turned on, a page can let an artifact read live data inside it. Each person is
+  asked for each of them separately. The whole page then follows the rules of a live page.
+- One person can open `opensPerMinute` (60) artifacts inside pages in a minute.
+
+```yaml
+exhibits:
+  embeds:
+    enabled: true
+```
+
 ## Live artifacts
 
 With `exhibits.live.enabled`, a page can read current data: it calls tools of MCP servers when it is
@@ -113,7 +140,7 @@ not saved in the artifact. Update every server before turning it on.
   that it has itself. The chat, the share dialog and the page's **Access** button show what was
   declared.
 - Before a page makes its first call, the person sees every call with its arguments and chooses
-  what to allow. They are asked again when a call changes, when somebody else changes the artifact,
+  what to allow, and which servers get their company sign-in. They are asked again when a call changes, when somebody else changes the artifact,
   and after `consentDays` (90). **Access** takes it back.
 - Only tools that say they only read can be used (`readOnlyHint`), and only if no approval rule of
   the deployment asks about them or denies them. When a server says nothing about any of its tools,
@@ -123,7 +150,14 @@ not saved in the artifact. Update every server before turning it on.
   the tools itself.
 - A page can use the servers of the person who looks at it, also their own. `live.mcp.allow` limits
   it to the servers and tools you name there, and `live.mcp.exclude` leaves some out.
-- Servers that need the company sign-in of a person, or values of a chat, do not work yet.
+- Servers of your deployment that use the company sign-in work as well: with `obo`, or with
+  `{{LIBRECHAT_GRAPH_ACCESS_TOKEN}}` or `{{LIBRECHAT_OPENID_ACCESS_TOKEN}}` in a header. Each person
+  reads with their own sign-in, and is told before they allow it. The page never gets a token. Who
+  has no company sign-in, or an old one, is asked to sign in. If your identity provider refuses to
+  issue a token for a server, LibreChat asks it again after 5 minutes at the earliest
+  (`live.mcp.exchangeRetrySeconds`), or after a new sign-in. To leave such a server out, name it in
+  `live.mcp.exclude`.
+- Servers that a user has added with `obo`, and servers that need values of a chat, do not work.
 - Live data is shown in Chrome from version 152 and in current Edge. Other browsers show the page
   without data and say why, because they cannot keep a page from passing on what it reads. Public
   links and shared chats never show live data.
@@ -208,13 +242,15 @@ Update every server before turning it on.
 
 ## If something does not work
 
-| You see                                                                | Check                                                                                                             |
-| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| No "Artifact Library" in the agent panel                               | `artifact_tools` in `endpoints.agents.capabilities`, `enabled`, `origin.url`                                      |
-| The panel says that the artifact could not be opened                   | The address leads to these servers, and the proxy passes on `Host`. The log has lines that start with `[exhibit]` |
-| The panel stays empty, and the browser console names `frame-ancestors` | `origin.frameAncestors` lacks the address LibreChat is opened at                                                  |
-| The panel stays empty, and the browser console names `frame-src`       | `CSP_FRAME_SRC_EXTRA` lacks the address of the artifacts                                                          |
-| `The artifact pages are missing` in the log                            | The client was not built: `npm run frontend`                                                                      |
-| `build_unavailable`, or "cannot be built at the moment"                | The log has lines that start with `[exhibit]`. `LIBRECHAT_CODE_BASEURL`, the release of the Code API's sandbox    |
-| A page says that live data is off, or shows no data                     | `live.enabled`, the browser, and what the line below the page says. **Access** lists what cannot be used          |
-| Agents always hear "pending"                                           | With several servers, chat streams have to be shared through Redis                                                |
+| You see                                                                | Check                                                                                                                                                |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No "Artifact Library" in the agent panel                               | `artifact_tools` in `endpoints.agents.capabilities`, `enabled`, `origin.url`                                                                         |
+| The panel says that the artifact could not be opened                   | The address leads to these servers, and the proxy passes on `Host`. The log has lines that start with `[exhibit]`                                    |
+| The panel stays empty, and the browser console names `frame-ancestors` | `origin.frameAncestors` lacks the address LibreChat is opened at                                                                                     |
+| The panel stays empty, and the browser console names `frame-src`       | `CSP_FRAME_SRC_EXTRA` lacks the address of the artifacts                                                                                             |
+| `The artifact pages are missing` in the log                            | The client was not built: `npm run frontend`                                                                                                         |
+| `build_unavailable`, or "cannot be built at the moment"                | The log has lines that start with `[exhibit]`. `LIBRECHAT_CODE_BASEURL`, the release of the Code API's sandbox                                       |
+| A page says that live data is off, or shows no data                    | `live.enabled`, the browser, and what the line below the page says. **Access** lists what cannot be used                                             |
+| An artifact inside a page "is not available to you"                    | It is gone, this person may not open it, or on a public link it has no link of its own that shows this version. The text is the same for all of them |
+| An artifact inside a page "could not be loaded"                        | The server did not answer or refused too many requests (`opensPerMinute`). **Retry** asks again                                                      |
+| Agents always hear "pending"                                           | With several servers, chat streams have to be shared through Redis                                                                                   |

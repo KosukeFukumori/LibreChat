@@ -21,7 +21,7 @@ import {
   windowFrom,
 } from '~/components/Automations/eventForm';
 import EventPanelEditor from '~/components/Automations/EventPanelEditor';
-import { runLabels } from '../labels';
+import { activityRunLabels } from '../labels';
 
 jest.mock('~/Providers', () => ({
   useLiveAnnouncer: () => ({
@@ -95,7 +95,12 @@ const subscription: Subscription = {
   revision: 3,
 };
 
-const grant = (state: RunGrantView['state']) => ({ state }) as RunGrantView;
+const grant = (state: RunGrantView['state']) =>
+  ({
+    state,
+    targets: [],
+    tools: { offered: ['web_search'], allowed: [] },
+  }) as Partial<RunGrantView> as RunGrantView;
 
 const newClient = () =>
   new QueryClient({
@@ -419,7 +424,7 @@ describe('event subscription editor invariants', () => {
       });
       const editor = renderEditor({ stored: subscription });
       const line = await within(editor).findByTestId('event-last-run');
-      expect(line).toHaveTextContent(runLabels.refused);
+      expect(line).toHaveTextContent(activityRunLabels.refused);
       expect(within(editor).getByTestId('event-last-reply')).toHaveTextContent(
         'com_ui_events_reply_sent',
       );

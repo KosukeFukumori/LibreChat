@@ -78,8 +78,8 @@ export type TArtifactSlot =
       /** Only for a signed-in person. */
       artifactId?: string;
       version?: number;
-      /** Its calls may be answered here. */
-      isLive?: true;
+      /** Its calls may be answered here, and these are all that it has. */
+      live?: TArtifactLive;
     };
 
 /** What a page may fill in when it makes a call. There is no free text on purpose. */
@@ -115,6 +115,8 @@ export type TLiveCode =
   | 'declined'
   /** The person has to sign in to the server, or to give it a value. */
   | 'needs_connection'
+  /** They have to sign in to LibreChat with the company account. A page gets `needs_connection`. */
+  | 'sign_in'
   /** Too many calls. Trying again later helps. */
   | 'busy'
   | 'timeout'
@@ -131,7 +133,10 @@ export type TLiveResult = {
 /** Calls of one page that are sent together. */
 export type TLiveRequest = { calls: { name: string; params?: Record<string, unknown> }[] };
 
-export type TLiveAnswer = { ok: true; result: TLiveResult } | { ok: false; code: TLiveCode };
+export type TLiveAnswer =
+  | { ok: true; result: TLiveResult }
+  /** `isFinal`: asking again brings the same until something has changed. A page is not told. */
+  | { ok: false; code: TLiveCode; isFinal?: true };
 
 /**
  * The answer to a `TLiveRequest`, one JSON text in each line: first whose data it is, then the
@@ -149,6 +154,8 @@ export type TLiveOffer = Pick<TLiveCall, 'server' | 'tool' | 'arguments' | 'para
   ownerName?: string;
   /** The server does not know who asks: all people use it with the same account. */
   isShared: boolean;
+  /** The server is given the token of the person's sign-in, and can use it. */
+  getsSignIn?: true;
   /** `silent`: the server does not tell of any of its tools whether it only reads. */
   kind: 'reads' | 'silent';
   /** Whether the person has agreed to exactly this before. */
@@ -260,8 +267,21 @@ export type TArtifactLink = {
   createdAt: string;
 };
 
-/** Null: the artifact has no public link. */
-export type TArtifactLinkState = { link: TArtifactLink | null };
+export type TArtifactLinkState = {
+  /** Null: the artifact has no public link. */
+  link: TArtifactLink | null;
+  /** Pages may show other artifacts here, which visitors may not see. */
+  hasEmbeds?: true;
+};
+
+/** A place of a page that visitors would see empty, and what would change that. */
+export type TArtifactHiddenPlace = {
+  name: string;
+  /** Only for someone who may open the artifact. */
+  title?: string;
+  reason: 'not_shared' | 'no_link' | 'other_version';
+};
+export type TArtifactHiddenPlaces = { places: TArtifactHiddenPlace[] };
 
 export type TSaveArtifactLink = {
   /** The link on the person's screen, or null when there was none. */

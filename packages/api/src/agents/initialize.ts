@@ -146,6 +146,11 @@ import {
   hydrateChatProjectContextResources,
 } from '../projects/context';
 import {
+  withholdSkills,
+  narrowGrantedTools,
+  omittedSignInServers,
+} from '~/agents/authority/execution';
+import {
   CodeInterpreterSpreadsheetUnavailableError,
   isFatalAgentInitializationError,
 } from './errors';
@@ -158,7 +163,6 @@ import { getPromptTime, isDatedByConversation, isStableContextEnabled } from './
 import { getGoogleInputTokenLimit, getGoogleOutputReserve } from '~/endpoints/google/llm';
 import { createConfiguredContentInspector, inspectContent } from '../protection/runtime';
 import { assertAgentAttachmentLimits, isModelBoundAttachmentFile } from './attachments';
-import { narrowGrantedTools, omittedSignInServers } from '~/agents/authority/execution';
 import { formatProjectCatalog, loadProjectCatalog } from '~/projects/read/catalog';
 import { ContextPartKeys, contributeContext, extendContext } from './systemParts';
 import { registerAgentBuilderTools, resolveAgentBuilderWrites } from './builder';
@@ -1347,6 +1351,7 @@ export async function initializeAgent(
    */
   const skillsGranted =
     narrowGrantedTools(params.req, inputAgent.id, [AgentCapabilities.skills]).length > 0;
+  if (!skillsGranted && params.accessibleSkillIds?.length) withholdSkills(params.req);
   const accessibleSkillIds = skillsGranted ? params.accessibleSkillIds : [];
   /** Decided here from the agent being set up, so one agent's picks never reach another. */
   const selectedByAgent = hasSelectedSkills(agent);
@@ -3408,9 +3413,10 @@ export async function initializeAgent(
   const tagStoredReferences = <T extends ResolvedSkillPrime>(
     primes: T[] | undefined,
   ): T[] | undefined =>
-    primes?.map((prime) =>
-      keepsSkillReferences(prime, appConfig) ? { ...prime, storedReferences: true } : prime,
-    );
+    primes?.map((prime) => {
+      const storedReferences = keepsSkillReferences(prime, appConfig);
+      return storedReferences ? { ...prime, storedReferences } : prime;
+    });
   /** Only the primary agent's primes reach the model, so only those can carry the learning footer. */
   const guided = (prime: ResolvedSkillPrime): boolean =>
     shouldGuideSkill({ req: params.req, skill: prime, authoring: skillAuthoringAvailable });

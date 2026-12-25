@@ -1,12 +1,20 @@
-import { Suspense, useCallback, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { parseDraft } from '@librechat/chat/react';
 import { Button, Spinner, TooltipAnchor } from '@librechat/client';
-import { PermissionBits, ResourceType } from 'librechat-data-provider';
 import { CodeXml, ExternalLink, Eye, MessageSquarePlus } from 'lucide-react';
-import type { TArtifactAddress, TArtifactKind, TArtifactVersionRef } from 'librechat-data-provider';
+import { PermissionBits, ResourceType, dataService } from 'librechat-data-provider';
+import type {
+  TArtifact,
+  TArtifactKind,
+  TArtifactAddress,
+  TArtifactVersion,
+  TArtifactVersionRef,
+} from 'librechat-data-provider';
 import type { ReactNode } from 'react';
 import type { ArtifactAddress } from './Viewer';
+import type { Ended } from './edit/useEdit';
+import type { Draft } from './edit/store';
 import {
   artifactError,
   isArtifactGone,
@@ -19,7 +27,7 @@ import { useAskBeforeLeaving } from '~/components/Workspace/Page/guard';
 import { GenericGrantAccessDialog } from '~/components/Sharing';
 import { lazyWithRecovery } from '~/lib/assets/lazy';
 import useLocalize from '~/hooks/useLocalize';
-import { createDesk } from './live/desk';
+import useMembers from './embed/useMembers';
 import useFindings from './useFindings';
 import Options from './library/Options';
 import { changingAtom } from './state';
@@ -48,6 +56,34 @@ function addressOf(data: TArtifactAddress | undefined, error: unknown): Artifact
   return data
     ? { status: 'ready', url: data.url, expiresAt: Date.parse(data.expiresAt) }
     : { status: 'loading' };
+}
+
+/** Why this person can save no longer, once the server has said so. */
+function endedOf(known: TArtifact | null | undefined): Ended | undefined {
+  if (known === null) {
+    return 'gone';
+  }
+  return known && (known.permissions & PermissionBits.EDIT) === 0 ? 'view' : undefined;
+}
+
+type Edited = Pick<TArtifactVersion, 'number' | 'entry' | 'files'>;
+
+/**
+ * The version the editor is drawn from. The files the person changed are listed whether it has
+ * them or not, and also while it cannot be asked for at all.
+ */
+function editedOf(
+  version: Edited | undefined,
+  draft: Draft | undefined,
+  changed: string[],
+): Edited | undefined {
+  if (!draft || changed.length === 0) {
+    return version;
+  }
+  const base = version ?? { number: draft.from, entry: changed[0], files: [] };
+  const missing = changed.filter((path) => !base.files.some((file) => file.path === path));
+  const added = missing.map((path) => ({ path, size: 0, sha256: '' }));
+  return { ...base, files: [...base.files, ...added] };
 }
 
 export interface PanelProps {
@@ -123,6 +159,10 @@ export default function Panel({
   /** The version being edited stays on screen, even when another one is published meanwhile. */
   const version = edit.draft?.from ?? chosen;
   const { data, error, refetch } = useArtifactAddressQuery(artifactId, version);
+  /** Edits that are not saved stay on screen, whatever becomes of the artifact meanwhile. */
+  const isUnsaved = edit.changed.length > 0;
+  /** A refused address does not say what became of the access, which saving depends on. */
+  const isRefused = error != null && isArtifactGone(error);
   /** Also keeps the title and the versions in place while another version loads. */
   const { data: known } = useArtifactQuery(artifactId);
   const refresh = useRefreshSharedArtifact(artifactId);
@@ -144,18 +184,52 @@ export default function Panel({
   }, [isPruned, findNewest, onShow, refetch]);
 
   const { findings, take } = useFindings(artifactId, data?.version);
-  /** Only a version with calls has these, and only for it the rest is loaded. */
-  const live = data?.version.live;
-  const number = data?.version.number;
-  const desk = useMemo(
-    () => (live && number !== undefined ? createDesk() : undefined),
-    [live, number],
-  );
+  /** Only for a page that reads live data the rest is loaded. */
+  const {
+    members,
+    take: answer,
+    serve,
+  } = useMembers({
+    artifactId,
+    live: data?.version.live,
+    title: known?.title ?? title,
+    version: data?.version.number,
+  });
+  const slots = useMemo(() => ({ open: dataService.openArtifactEmbed, serve }), [serve]);
   const [round, setRound] = useState(0);
   const reload = useCallback(() => setRound((count) => count + 1), []);
   const codeLabel = localize(isCode ? 'com_ui_preview' : 'com_ui_show_code');
   const CodeIcon = isCode ? Eye : CodeXml;
   const can = (bit: PermissionBits): boolean => ((known?.permissions ?? 0) & bit) !== 0;
+  const lost = endedOf(known) ?? (isRefused ? 'gone' : undefined);
+  const ended = isUnsaved ? lost : undefined;
+  /** An edit with nothing changed would stay behind, and open by itself once the right is back. */
+  const isSpent = lost !== undefined && !isUnsaved && edit.draft !== undefined;
+  useEffect(() => {
+    if (isSpent) {
+      drop();
+    }
+  }, [isSpent, drop]);
+  const edited = editedOf(data?.version, edit.draft, edit.changed);
+  const { clear } = edit;
+  useEffect(() => {
+    if (!ended) {
+      return;
+    }
+    setCode(true);
+    /** What a save met while the right was gone says nothing once it is back. */
+    return clear;
+  }, [ended, clear]);
+  /**
+   * A refused address is not asked for again by itself. A refusal also says that there is no
+   * artifact to see, so one that is known since then has to be asked about.
+   */
+  const isOutdated = isUnsaved && isRefused && known != null;
+  useEffect(() => {
+    if (isOutdated) {
+      void refetch();
+    }
+  }, [isOutdated, refetch]);
   const draft = useMemo(() => (drawn ? parseDraft(drawn) : null), [drawn]);
   /** Not known of the newest version until it has answered. */
   const shown =
@@ -182,7 +256,7 @@ export default function Panel({
   const url = artifactUrl(artifactId, shown === newest ? undefined : shown);
   return (
     <>
-      <Leaving edit={edit} onFailed={() => setCode(true)} />
+      <Leaving edit={edit} ended={ended} onFailed={() => setCode(true)} />
       <Viewer
         kind={known?.kind ?? kind}
         title={known?.title ?? title}
@@ -195,21 +269,20 @@ export default function Panel({
         absent={absent}
         onRenew={load}
         onFindings={take}
-        onCall={desk?.take}
+        onCall={answer}
+        slots={slots}
         round={round}
         footer={
           address.status === 'ready' && (
             <>
               {findings && <Problems findings={findings} onFix={ask} />}
-              {data && live && desk && (
+              {data && members.length > 0 && (
                 <Suspense fallback={null}>
                   <Live
                     key={`${artifactId}:${data.version.number}`}
-                    desk={desk}
+                    members={members}
+                    page={{ artifactId, version: data.version.number }}
                     isHidden={isCode}
-                    live={live}
-                    artifactId={artifactId}
-                    version={data.version.number}
                     title={known?.title ?? title}
                     origin={new URL(data.url).origin}
                     onReload={reload}
@@ -222,13 +295,15 @@ export default function Panel({
         cover={draft && <Drawing draft={draft} title={title} />}
         code={
           isCode &&
-          data && (
+          edited &&
+          (address.status === 'ready' || isUnsaved) && (
             <Code
               artifactId={artifactId}
-              version={data.version}
+              version={edited}
               path={path}
               onChoose={setPath}
-              edit={can(PermissionBits.EDIT) ? edit : undefined}
+              edit={can(PermissionBits.EDIT) || isUnsaved ? edit : undefined}
+              ended={ended}
               newest={newest}
               isChanging={isChanging}
             />
@@ -319,6 +394,8 @@ export default function Panel({
               {can(PermissionBits.SHARE) && (
                 <GenericGrantAccessDialog
                   compact
+                  /** Its icon and name still tell who has access where the word has no room. */
+                  buttonClassName="@max-md/exhibit:[&>:last-child]:hidden"
                   resourceDbId={known._id}
                   resourceName={known.title}
                   resourceType={ResourceType.ARTIFACT}

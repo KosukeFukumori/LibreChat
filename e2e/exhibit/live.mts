@@ -23,7 +23,7 @@ export interface LiveCalls {
   refresh?: Record<string, number>;
 }
 
-const offer = (name: string, change: Partial<Offer> = {}): Offer => ({
+export const offer = (name: string, change: Partial<Offer> = {}): Offer => ({
   name,
   tool: name,
   params: {},
@@ -57,7 +57,7 @@ document.getElementById('fresh').addEventListener('click', () => {
 });`,
 });
 
-const live = (offers: Offer[], change: Partial<LiveCalls> = {}): Fixture => {
+export const live = (offers: Offer[], change: Partial<LiveCalls> = {}): Fixture => {
   const names = [...offers, ...(change.missing ?? [])].map(({ name }) => name);
   return {
     title: 'Sales by region',
@@ -70,6 +70,7 @@ const live = (offers: Offer[], change: Partial<LiveCalls> = {}): Fixture => {
 
 const sales = offer('sales', {
   tool: 'run_report',
+  getsSignIn: true,
   arguments: { report: 'sales_by_week', limit: 200 },
   params: {
     region: { type: 'enum', values: ['EU', 'US', 'APAC'] },
@@ -119,6 +120,7 @@ export const liveFixtures: Record<string, Fixture> = {
   'live-connect': live([offer('sales')], {
     missing: [{ name: 'crm', server: 'crm', code: 'needs_connection' }],
   }),
+  'live-company': live([offer('sales', { getsSignIn: true })], { codes: { sales: 'sign_in' } }),
   'live-missing': live([], {
     missing: [{ name: 'crm', server: 'crm', code: 'not_allowed' }],
   }),

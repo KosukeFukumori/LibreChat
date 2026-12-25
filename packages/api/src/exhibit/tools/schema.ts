@@ -54,6 +54,21 @@ const live = z
 
 export type LiveArgs = z.output<typeof live>;
 
+const embeds = z
+  .array(
+    z
+      .object({
+        name: z.string().min(1).max(64),
+        artifact_id: id,
+        version: z.union([number, z.enum(['newest'])]).optional(),
+        live: z.boolean().optional(),
+      })
+      .strict(),
+  )
+  .max(20);
+
+export type EmbedArgs = z.output<typeof embeds>;
+
 /** Small fields come first, so that a card can show them while the content is still written. */
 export const createArtifactSchema = z
   .object({
@@ -85,12 +100,24 @@ export const updateArtifactSchema = z
   })
   .strict();
 
-/** Where live artifacts are on, and the agent has tools of MCP servers that a page could call. */
-export const createLiveArtifactSchema = createArtifactSchema.extend({ live: live.optional() });
-export const createBuiltLiveArtifactSchema = createBuiltArtifactSchema.extend({
-  live: live.optional(),
-});
-export const updateLiveArtifactSchema = updateArtifactSchema.extend({ live: live.optional() });
+/** What a page can have besides its files, each only where it is on. */
+const liveShape = { live: live.optional() };
+const embedsShape = { embeds: embeds.optional() };
+export interface PageExtras {
+  /** Live artifacts are on, and the agent has tools of MCP servers that a page could call. */
+  live: boolean;
+  /** Artifacts may show others. */
+  embeds: boolean;
+}
+export function withExtras<S extends z.ZodRawShape>(schema: z.ZodObject<S>, has: PageExtras) {
+  if (has.live) {
+    return has.embeds ? schema.extend({ ...liveShape, ...embedsShape }) : schema.extend(liveShape);
+  }
+  return has.embeds ? schema.extend(embedsShape) : schema;
+}
+
+export const createBuiltLiveArtifactSchema = createBuiltArtifactSchema.extend(liveShape);
+export const updateLiveArtifactSchema = updateArtifactSchema.extend(liveShape);
 
 export const readArtifactSchema = z
   .object({
@@ -122,8 +149,12 @@ export const builtArtifactGuideSchema = z
   .object({ topic: z.enum(['html', 'react', 'document', 'diagram']) })
   .strict();
 
-export type CreateArtifactArgs = z.output<typeof createBuiltLiveArtifactSchema>;
-export type UpdateArtifactArgs = z.output<typeof updateLiveArtifactSchema>;
+export type CreateArtifactArgs = z.output<typeof createBuiltLiveArtifactSchema> & {
+  embeds?: EmbedArgs;
+};
+export type UpdateArtifactArgs = z.output<typeof updateLiveArtifactSchema> & {
+  embeds?: EmbedArgs;
+};
 export type ReadArtifactArgs = z.output<typeof readArtifactSchema>;
 export type ListArtifactsArgs = z.output<typeof listArtifactsSchema>;
 export type InspectArtifactArgs = z.output<typeof inspectArtifactSchema>;
@@ -133,12 +164,20 @@ export type ArtifactGuideArgs = z.output<typeof builtArtifactGuideSchema>;
 const LINK = `The result has url, the address of this version. In LibreChat's own chat the person already has a row that opens it, so do not repeat url there. Everywhere else, such as in Slack, for an API or in a scheduled run, and always when render has the reason no_viewer, end your answer with url as a Markdown link. It opens only for people who may view the artifact. Without url in the result, do not make up an address.`;
 
 const describeLive = (kinds: string): string =>
-  `live lets a page of kind ${kinds} read current data through MCP tools: each viewer's page calls them with that viewer's own access, after LibreChat has asked them. Use it only when the person wants data that stays current, not for data you already have. Each entry declares one call: name (what the page says), tool (one of your own MCP tools, by the full name under which you call it; only tools that read), arguments (fixed) and params (what the page may choose: enum with values, boolean, date or integer with min and max). refresh is a number of seconds. Everything that is declared is shown to each viewer, so declare little. Read the section on live data in artifact_guide first.`;
+  `live lets a page of kind ${kinds} read current data through MCP tools: each viewer's page calls them with that viewer's own access, after LibreChat has asked them. Use it only when the person wants data that stays current, not for data you already have. Each entry declares one call: name (what the page says: letters, digits and _), tool (one of your own MCP tools, by the full name under which you call it; only tools that read), arguments (fixed) and params (what the page may choose: enum with values, boolean, date or integer with min and max). refresh is a number of seconds. Everything that is declared is shown to each viewer, so declare little. Read the section on live data in artifact_guide first.`;
 
 export const LIVE_DESCRIPTION: string = describeLive('"html"');
 export const BUILT_LIVE_DESCRIPTION: string = describeLive('"html" or "react"');
 export const UPDATE_LIVE_DESCRIPTION: string =
   'live replaces all calls that a live page may make, in the form that read_artifact gives them. Leave it out to keep them, and pass an empty list to remove them. When calls are new or changed, each viewer is asked again.';
+
+const describeEmbeds = (kinds: string): string =>
+  `embeds lets a page of kind ${kinds} show other artifacts inside itself, for example a board of several reports. Each entry has name (what the page says: letters, digits and _) and artifact_id. version is a number; without it the current version is written down, and "newest" follows every later change. Each viewer sees only those that they may open themselves. The page shows one with <librechat-artifact name="..."></librechat-artifact>. Read the section on other artifacts in artifact_guide first.`;
+
+export const EMBEDS_DESCRIPTION: string = describeEmbeds('"html"');
+export const BUILT_EMBEDS_DESCRIPTION: string = describeEmbeds('"html" or "react"');
+export const UPDATE_EMBEDS_DESCRIPTION: string =
+  'embeds replaces all artifacts that a page may show inside itself, in the form that read_artifact gives them. Leave it out to keep them, and pass an empty list to remove them.';
 
 const describeCreate = (
   react: string,
@@ -197,3 +236,5 @@ export const ARTIFACT_GUIDE_DESCRIPTION: string =
   'Advice for building good artifacts of one kind: theme colors, layout, data files, charts without external libraries, and common mistakes. Read it once before your first artifact of that kind.';
 export const LIVE_GUIDE_DESCRIPTION: string =
   'For html and react it also covers live data: how a page makes the calls declared with live, and what it has to handle.';
+export const EMBEDS_GUIDE_DESCRIPTION: string =
+  'For html and react it also covers how a page shows other artifacts inside itself.';

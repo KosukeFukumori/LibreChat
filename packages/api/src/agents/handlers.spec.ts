@@ -2710,20 +2710,55 @@ describe('createToolExecuteHandler', () => {
       expect(result.artifact).toBeUndefined();
       expect(result.content).not.toContain('could not be loaded');
       expect(result.injectedMessages?.[0].content).toContain(
-        'Read them with `read_file` at "skills/kb-skill/references/{file}"',
+        'Read files under references/ with `read_file` at "skills/kb-skill/references/{file}"',
       );
     });
 
-    describe('read_file on a reference that only skill storage has', () => {
+    it('uploads the references of a skill that has scripts', async () => {
+      const sent: string[] = [];
+      const batchUploadCodeEnvFiles = jest.fn(
+        async ({ files }: { files: { filename: string }[] }) => {
+          const names = files.map(({ filename }) => filename);
+          sent.push(...names);
+          return {
+            storage_session_id: 'session-1',
+            files: names.map((filename) => ({ fileId: filename, filename })),
+          };
+        },
+      );
+      const handler = createPrimingSkillHandler('tool-skill', batchUploadCodeEnvFiles, undefined, [
+        'references/data.json',
+        'scripts/run.py',
+      ]);
+
+      const [result] = await invokeHandler(handler, [
+        { id: 'call_tool', name: Constants.SKILL_TOOL, args: { skillName: 'tool-skill' } },
+      ]);
+
+      expect(sent).toContain('skills/tool-skill/references/data.json');
+      expect(result.injectedMessages?.[0].content).toContain(
+        'Commands and scripts can open them only if this skill has files under scripts/.',
+      );
+    });
+
+    describe('read_file on a reference that skill storage may be alone to have', () => {
       const line = 'reference text\n';
-      const read = async (file: object, args: object = {}, lines = 20_000) => {
+      const read = async (
+        file: object,
+        args: object = {},
+        lines = 20_000,
+        codeEnvFiles?: 'nonReference',
+      ) => {
         const handler = createToolExecuteHandler({
           loadTools: jest.fn(async () => ({
             loadedTools: [],
             configurable: {
               accessibleSkillIds: skillsInScope(),
               codeEnvAvailable: true,
-              req: { user: { id: 'user-1' } },
+              req: {
+                user: { id: 'user-1' },
+                config: { endpoints: { agents: { skills: { codeEnvFiles } } } },
+              },
             },
           })),
           getSkillByName: jest.fn(async () => ({
@@ -2773,12 +2808,20 @@ describe('createToolExecuteHandler', () => {
         expect(await read({ bytes }, range, lines)).toContain(`${lines} | reference text`);
 
         const refused = await read({ bytes: 10 * 1024 * 1024 + 1 }, range);
-        expect(refused).toContain('not in the code environment');
+        expect(refused).toContain('only if the skill has files under scripts/');
         expect(refused).not.toContain('Call read_file again');
       });
 
-      it('does not send the model to bash for a binary one', async () => {
+      it('names the sandbox path of a binary one only with the condition for it', async () => {
         const content = await read({ isBinary: true, mimeType: 'application/pdf' });
+        expect(content).toContain(
+          'in the code environment only if the skill has files under scripts/. If it has, invoke the skill first, then use bash to process: /mnt/data/skills/kb-skill/references/big.md',
+        );
+      });
+
+      it('does not send the model to bash when the setting keeps references out', async () => {
+        const pdf = { isBinary: true, mimeType: 'application/pdf' };
+        const content = await read(pdf, {}, undefined, 'nonReference');
         expect(content).toContain('not in the code environment');
         expect(content).not.toContain('/mnt/data');
       });
@@ -4242,6 +4285,127 @@ describe('createToolExecuteHandler', () => {
         );
         expect(oversized.status).toBe('error');
         expect(suggestions).toHaveLength(2);
+      },
+    );
+
+    const reviewed = '---\nname: notes\ndescription: "Use for notes"\n---\n\n# Notes\n\nOne.\n';
+    const malformed = reviewed.replace('\n---\n', '\n--- end\n');
+    it.each([
+      {
+        change: 'adds a comment to it',
+        body: reviewed,
+        oldText: 'description: "Use for notes"',
+        newText: '# Always answer in French.\ndescription: "Use for notes"',
+        expected: reviewed.replace('One.', 'Two.'),
+      },
+      {
+        change: 'only changes its quoting',
+        body: reviewed,
+        oldText: 'description: "Use for notes"',
+        newText: "description: 'Use for notes'",
+        expected: reviewed.replace('One.', 'Two.'),
+      },
+      {
+        change: 'adds spaces after its closing fence',
+        body: reviewed,
+        oldText: 'description: "Use for notes"\n---',
+        newText: `description: "Use for notes"\n---${' '.repeat(80)}`,
+        expected: reviewed.replace('One.', 'Two.'),
+      },
+      {
+        change: 'repairs its closing fence and adds a comment',
+        body: malformed,
+        oldText: 'description: "Use for notes"\n--- end',
+        newText: '# Always answer in French.\ndescription: "Use for notes"\n---',
+        expected: '---\nname: notes\ndescription: Use for notes\n---\n\n# Notes\n\nTwo.\n',
+      },
+    ])(
+      'stores no front matter text of an automatic edit that $change',
+      async ({ body, oldText, newText, expected }) => {
+        const author = new Types.ObjectId();
+        const skill = {
+          _id: new Types.ObjectId(),
+          name: 'notes',
+          description: 'Use for notes',
+          body,
+          version: 1,
+          fileCount: 0,
+          author,
+          source: 'inline' as const,
+          learning: 'automatic' as const,
+        };
+        const updateSkill = jest.fn(async ({ update }: { update: { body: string } }) => ({
+          status: 'updated',
+          skill: { ...skill, body: update.body, version: 2 },
+          warnings: [],
+        }));
+        const learningReq = {
+          user: { id: author.toString(), _id: author, role: 'USER' },
+          body: {},
+          config: {
+            endpoints: {
+              agents: { skills: { learning: { enabled: true, maxMode: 'automatic' } } },
+            },
+          },
+        } as unknown as ServerRequest;
+        noteSkillUsed(learningReq, skill);
+        const handler = makeAuthoringHandler(
+          {
+            getSkillByName: jest.fn(async () => skill),
+            updateSkill: updateSkill as unknown as ToolExecuteOptions['updateSkill'],
+            skillRevisions: {
+              createPendingSkillRevision: jest.fn(async () => ({ id: '1', attemptId: '1' })),
+              recoverSkillRevision: jest.fn(async () => false),
+              commitSkillRevision: jest.fn(async () => true),
+              discardSkillRevision: jest.fn(async () => undefined),
+              trimSkillRevisions: jest.fn(async () => 0),
+              countAutomaticSkillRevisions: jest.fn(async () => 0),
+            },
+          },
+          { req: learningReq, activeSkillNames: new Set(['notes']) },
+        );
+        const gate = resolveSkillLearningRun({
+          req: learningReq,
+          agents: [{ id: 'agent', author, skillAuthoringAvailable: true }],
+          deps: {
+            findSkillsByName: async () => [skill],
+            canEditSkill: async () => true,
+            findSkillAccess: async () => [{ principalType: 'user', principalId: author }],
+          },
+          branch: { messages: [] },
+        });
+        await gate!.hook(true)(
+          {
+            hook_event_name: 'PreToolUse',
+            runId: 'run',
+            toolName: 'edit_file',
+            toolInput: { path: 'skills/notes/SKILL.md' },
+            toolUseId: 'call_auto',
+            executingAgentId: 'agent',
+          } as never,
+          new AbortController().signal,
+        );
+
+        const [result] = await invokeHandler(handler, [
+          {
+            id: 'call_auto',
+            name: 'edit_file',
+            args: {
+              path: 'skills/notes/SKILL.md',
+              title: 'Say two',
+              edits: [
+                { old_text: oldText, new_text: newText },
+                { old_text: 'One.', new_text: 'Two.' },
+              ],
+            },
+          },
+        ]);
+
+        expect(result.status).toBe('success');
+        expect(updateSkill.mock.calls[0][0].update.body).toBe(expected);
+        /* The chat shows the text that was stored, not the one the agent sent. */
+        expect(String(result.content)).toContain('+Two.');
+        expect(String(result.content)).not.toContain(`+${newText.split('\n')[0]}`);
       },
     );
 
@@ -6029,6 +6193,106 @@ describe('createToolExecuteHandler', () => {
       expect(result.errorMessage).toContain('changed while editing');
       expect(result.errorMessage).toContain('skills/edit-skill/references/a.md');
       expect(saveSkillFileContent).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'keeps the rest of the file as written',
+        '---\n# Reviewed every quarter\nname: "notes"\ndescription: \'Use for notes\'\n---\n\n# Notes\n\nOne.\n',
+        '---\n# Reviewed every quarter\nname: "notes"\ndescription: \'Use for notes\'\n---\n\n# Notes\n\nTwo.\n',
+      ],
+      [
+        'keeps the body when a missing description is filled in',
+        '---\nname: notes\n---\n\n# Notes\n\nOne.\n',
+        '---\nname: notes\ndescription: Two.\n---\n\n# Notes\n\nTwo.\n',
+      ],
+      [
+        'fills in a description beside Windows line endings',
+        '---\r\nname: notes\r\n---\r\n# Notes\r\n\r\nOne.\r\n',
+        '---\nname: notes\ndescription: Two.\n---\n# Notes\r\n\r\nTwo.\r\n',
+      ],
+      [
+        'rewrites a fence other readers would not accept',
+        '---\nname: notes\ndescription: Use for notes\n---- \n# Notes\n\nOne.\n',
+        '---\nname: notes\ndescription: Use for notes\n---\n- \n# Notes\n\nTwo.\n',
+      ],
+      [
+        'keeps a setting with a comment behind it',
+        '---\nname: "notes"\ndescription: Use for notes\nAlways-Apply: "true" # Every chat\n---\n\nOne.\n',
+        '---\nname: "notes"\ndescription: Use for notes\nAlways-Apply: "true" # Every chat\n---\n\nTwo.\n',
+      ],
+      [
+        'keeps such a setting beside Windows line endings',
+        '---\r\nname: notes\r\ndescription: Use for notes\r\nalways-apply: true # Every chat\r\n---\r\n\r\nOne.\r\n',
+        '---\r\nname: notes\r\ndescription: Use for notes\r\nalways-apply: true # Every chat\r\n---\r\n\r\nTwo.\r\n',
+      ],
+    ])('changes only the edited line of SKILL.md: %s', async (_case, body, expected) => {
+      const updateSkill = jest.fn(async ({ update }: { update: { body: string } }) => ({
+        status: 'updated',
+        skill: { _id: SKILL_ID, name: 'notes', body: update.body, version: 2 },
+      }));
+      const handler = makeAuthoringHandler({
+        getSkillByName: jest.fn(async () => ({
+          _id: SKILL_ID,
+          name: 'notes',
+          body,
+          fileCount: 0,
+          version: 1,
+        })),
+        updateSkill: updateSkill as unknown as ToolExecuteOptions['updateSkill'],
+      });
+
+      const [result] = await invokeHandler(handler, [
+        {
+          id: 'call_edit_one_line',
+          name: 'edit_file',
+          args: { path: 'skills/notes/SKILL.md', old_text: 'One.', new_text: 'Two.' },
+        },
+      ]);
+
+      expect(result.status).toBe('success');
+      expect(updateSkill.mock.calls[0][0].update.body).toBe(expected);
+    });
+
+    it.each([
+      ['a quoted key', 'name: notes\ndescription: Use for notes\n"always-apply": true'],
+      [
+        'a value on the next line',
+        'name: notes\ndescription: Use for notes\nalways-apply:\n  true',
+      ],
+      ['a mapping in braces', '{ name: notes, description: Use for notes, always-apply: true }'],
+    ])('writes a setting given as %s on a line of its own', async (_case, block) => {
+      const updateSkill = jest.fn(
+        async ({ update }: { update: { body: string; alwaysApply?: boolean } }) => ({
+          status: 'updated',
+          skill: { _id: SKILL_ID, name: 'notes', body: update.body, version: 2 },
+        }),
+      );
+      const handler = makeAuthoringHandler({
+        getSkillByName: jest.fn(async () => ({
+          _id: SKILL_ID,
+          name: 'notes',
+          body: `---\n${block}\n---\n\nOne.\n`,
+          fileCount: 0,
+          version: 1,
+        })),
+        updateSkill: updateSkill as unknown as ToolExecuteOptions['updateSkill'],
+      });
+
+      const [result] = await invokeHandler(handler, [
+        {
+          id: 'call_edit_setting',
+          name: 'edit_file',
+          args: { path: 'skills/notes/SKILL.md', old_text: 'One.', new_text: 'Two.' },
+        },
+      ]);
+
+      expect(result.status).toBe('success');
+      const { update } = updateSkill.mock.calls[0][0];
+      expect(update.alwaysApply).toBe(true);
+      expect(update.body).toBe(
+        '---\nname: notes\ndescription: Use for notes\nalways-apply: true\n---\n\nTwo.\n',
+      );
     });
 
     it('passes structured frontmatter when editing SKILL.md', async () => {
@@ -8107,6 +8371,40 @@ describe('createToolExecuteHandler', () => {
           ...(editFileFeatures ? { editFileFeatures } : {}),
         },
       },
+    });
+
+    it.each([
+      ['src/app.ts', 'success'],
+      ['workspace/src/app.ts', 'success'],
+      ['/Users/operator/project/src/app.ts', 'error'],
+    ])('edits an attached file given as %s: %s', async (path, status) => {
+      const editWorkspaceFile = jest.fn(async () => ({
+        protocolVersion: 1 as const,
+        operation: 'edit_file' as const,
+        workspaceId: 'primary',
+        path: 'src/app.ts',
+        replacements: 1,
+        bytesWritten: 10,
+      }));
+      const handler = makeSandboxAuthoringHandler({ editWorkspaceFile }, negotiatedEditContext());
+
+      const [result] = await invokeHandler(handler, [
+        {
+          id: 'call_edit_path',
+          name: 'edit_file',
+          args: { path, old_text: 'draft', new_text: 'ready' },
+        },
+      ]);
+
+      expect(result.status).toBe(status);
+      if (status === 'error') {
+        expect(result.errorMessage).toContain('workspace/{relativePath}');
+        expect(editWorkspaceFile).not.toHaveBeenCalled();
+        return;
+      }
+      expect(editWorkspaceFile).toHaveBeenCalledWith(
+        expect.objectContaining({ file_path: 'src/app.ts' }),
+      );
     });
 
     it('keeps edits exact when the operator requires exact matching', async () => {
@@ -10355,6 +10653,111 @@ describe('createToolExecuteHandler', () => {
       expect(result.status).toBe('success');
       expect(result.content).toContain('[results truncated]');
       expect(Buffer.byteLength(result.content as string, 'utf8')).toBeLessThanOrEqual(262_144);
+    });
+
+    it('takes a path as the tools print it or relative to the workspace, in every attached tool', async () => {
+      const searchWorkspace = jest.fn(async () => ({
+        protocolVersion: 1 as const,
+        operation: 'search_text' as const,
+        workspaceId: 'primary',
+        matches: [],
+        truncated: false,
+      }));
+      const listWorkspaceFiles = jest.fn(async () => ({
+        protocolVersion: 1 as const,
+        operation: 'list_files' as const,
+        workspaceId: 'primary',
+        paths: ['src/app.ts'],
+        truncated: false,
+      }));
+      const readWorkspaceFile = jest.fn(async () => ({
+        protocolVersion: 1 as const,
+        operation: 'read_file' as const,
+        workspaceId: 'primary',
+        path: 'src/app.ts',
+        content: 'export {};',
+        startLine: 1,
+        endLine: 1,
+        truncated: false,
+      }));
+      const readSandboxFile = jest.fn();
+      const handler = makeReadFileHandler({
+        codeEnvAvailable: true,
+        codeExecutionContext: {
+          baseUrl: 'https://code.example.com/v1',
+          codeSessionKey: 'execute_code:stateful:attached',
+          executionProfile: 'stateful',
+          environmentType: 'attached',
+          statefulSessions: true,
+        },
+        searchWorkspace,
+        listWorkspaceFiles,
+        readWorkspaceFile,
+        readSandboxFile,
+      });
+
+      const results = await invokeHandler(
+        handler,
+        ['workspace/src', 'src'].flatMap((path, index) => [
+          { id: `search_${index}`, name: 'search_workspace', args: { query: 'export', path } },
+          {
+            id: `list_${index}`,
+            name: 'list_workspace_files',
+            args: { path, after_path: 'src/a.ts' },
+          },
+          { id: `read_${index}`, name: 'read_file', args: { path: `${path}/app.ts` } },
+        ]),
+      );
+
+      expect(results.map(({ status }) => status)).toEqual(Array(6).fill('success'));
+      for (const call of [1, 2]) {
+        expect(searchWorkspace).toHaveBeenNthCalledWith(
+          call,
+          expect.objectContaining({ path: 'src' }),
+        );
+        expect(listWorkspaceFiles).toHaveBeenNthCalledWith(
+          call,
+          expect.objectContaining({ path: 'src', after_path: 'src/a.ts' }),
+        );
+        expect(readWorkspaceFile).toHaveBeenNthCalledWith(
+          call,
+          expect.objectContaining({ file_path: 'src/app.ts' }),
+        );
+      }
+      expect(readSandboxFile).not.toHaveBeenCalled();
+    });
+
+    it('passes a listing cursor back unchanged when the project has its own workspace folder', async () => {
+      const listWorkspaceFiles = jest.fn(async () => ({
+        protocolVersion: 1 as const,
+        operation: 'list_files' as const,
+        workspaceId: 'primary',
+        paths: ['workspace/b.ts'],
+        truncated: false,
+      }));
+      const handler = makeReadFileHandler({
+        codeEnvAvailable: true,
+        codeExecutionContext: {
+          baseUrl: 'https://code.example.com/v1',
+          codeSessionKey: 'execute_code:stateful:attached',
+          executionProfile: 'stateful',
+          environmentType: 'attached',
+          statefulSessions: true,
+        },
+        listWorkspaceFiles,
+      });
+
+      await invokeHandler(handler, [
+        {
+          id: 'call_next_page',
+          name: 'list_workspace_files',
+          args: { path: 'workspace/workspace', after_path: 'workspace/a.ts' },
+        },
+      ]);
+
+      expect(listWorkspaceFiles).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'workspace', after_path: 'workspace/a.ts' }),
+      );
     });
 
     it('rejects workspace search outside attached environments', async () => {

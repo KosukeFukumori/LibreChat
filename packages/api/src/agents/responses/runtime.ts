@@ -1,5 +1,6 @@
 import { A2A_TASK_PREFIX } from '@librechat/data-schemas';
 import {
+  ErrorTypes,
   checkpointerSchema,
   channelPreviewConfigSchema,
   responseReviewDecisionSchema,
@@ -76,6 +77,7 @@ import { captureRunPendingAction } from '../hitl/capture';
 import { cleanupResponseCheckpoint } from './checkpoint';
 import { createAnswerPreview } from '../remote/preview';
 import { createResponseRetirement } from './retirement';
+import { isNothingToSendError } from '../remote/empty';
 import { collectReachableAgents } from '../traversal';
 import { copySubagentBuffers } from '../aggregation';
 import { readChatTurnState } from '../chat/state';
@@ -214,6 +216,7 @@ export interface ResponseExecutionRuntime {
   resolveContinuation: (envelope: ResponsesRunEnvelope) => Promise<{
     conversationId: string;
     parentMessageId: string;
+    ownBranch?: boolean;
   }>;
 }
 
@@ -227,6 +230,8 @@ function backgroundFailure(error: unknown, message: string): ResponseError {
       code: error.code,
       message,
     };
+  if (isNothingToSendError(error))
+    return { type: 'invalid_request', code: ErrorTypes.EMPTY_MESSAGES, message };
   return { type: 'server_error', code: 'execution_failed', message };
 }
 
@@ -1135,7 +1140,8 @@ export function createResponseExecutionRuntime(
         envelope.payload.model !== record.agentId
       )
         throw new Error('Background response principal changed');
-      return { conversationId: record.conversationId, parentMessageId: record.parentMessageId };
+      const { conversationId, parentMessageId, ownBranch } = record;
+      return { conversationId, parentMessageId, ownBranch };
     },
   };
 }

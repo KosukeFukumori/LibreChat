@@ -40,6 +40,8 @@ const renewed = jest.fn();
 const closed = jest.fn();
 const found = jest.fn();
 
+const slots = { open: jest.fn() };
+
 function Host({
   first,
   then = [],
@@ -54,6 +56,7 @@ function Host({
   const [address, setAddress] = useState(first);
   return (
     <Viewer
+      slots={slots}
       artifactId="one"
       version={2}
       title="Sales report"
@@ -106,6 +109,10 @@ const wait = (ms: number): Promise<void> =>
     await jest.advanceTimersByTimeAsync(ms);
   });
 
+/** Whether the browser says that a person did something in the window just now. */
+const activate = (isActive: boolean) =>
+  Object.defineProperty(navigator, 'userActivation', { configurable: true, value: { isActive } });
+
 beforeEach(() => {
   jest.useFakeTimers();
   jest.resetAllMocks();
@@ -113,6 +120,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Reflect.deleteProperty(navigator, 'userActivation');
   jest.useRealTimers();
 });
 
@@ -230,7 +238,6 @@ describe('Viewer', () => {
     });
     afterEach(() => {
       Reflect.deleteProperty(window, 'IntersectionObserver');
-      Reflect.deleteProperty(navigator, 'userActivation');
     });
 
     it('are answered while the page can be seen', async () => {
@@ -282,11 +289,6 @@ describe('Viewer', () => {
     });
 
     it('leave a note when a link was not opened, but only after a click', () => {
-      const activate = (isActive: boolean) =>
-        Object.defineProperty(navigator, 'userActivation', {
-          configurable: true,
-          value: { isActive },
-        });
       render(<Host first={ready('a')} />);
       const port = greet();
       say(port, 'ui/notifications/initialized');
@@ -299,6 +301,65 @@ describe('Viewer', () => {
       const buttons = screen.getAllByRole('button', { name: 'Close' });
       fireEvent.click(buttons[buttons.length - 1]);
       expect(screen.queryByText(/This link was not opened/)).toBeNull();
+    });
+  });
+
+  describe('a link of the page', () => {
+    const follow = (port: FakePort | null, name: string) =>
+      say(port, 'ui/open-link', { url: `https://example.com/${name}` });
+    const question = () => screen.queryByRole('dialog', { name: 'Open this link?' });
+    const start = () => {
+      const view = render(<Host first={ready('a')} />);
+      const port = greet();
+      say(port, 'ui/notifications/initialized');
+      activate(false);
+      return { ...view, port };
+    };
+
+    it('is asked about, also when the click is known only later', async () => {
+      const { port } = start();
+      follow(port, 'first');
+      follow(port, 'second');
+      await wait(400);
+      expect(question()).toBeNull();
+      activate(true);
+      await wait(20);
+      expect(question()).toHaveTextContent('https://example.com/second');
+    });
+
+    it('is forgotten when no click comes', async () => {
+      const { port } = start();
+      follow(port, 'first');
+      await wait(600);
+      activate(true);
+      await wait(600);
+      expect(question()).toBeNull();
+    });
+
+    it('does not wait past an answer or the end of its page', async () => {
+      const { port, unmount } = start();
+      activate(true);
+      follow(port, 'first');
+      expect(question()).toHaveTextContent('https://example.com/first');
+      activate(false);
+      follow(port, 'second');
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      activate(true);
+      await wait(2_000);
+      expect(question()).toBeNull();
+
+      const active = jest.fn(() => false);
+      Object.defineProperty(navigator, 'userActivation', {
+        configurable: true,
+        value: Object.defineProperty({}, 'isActive', { get: active }),
+      });
+      follow(port, 'third');
+      await wait(100);
+      const looks = active.mock.calls.length;
+      expect(looks).toBeGreaterThan(1);
+      unmount();
+      await wait(1_000);
+      expect(active).toHaveBeenCalledTimes(looks);
     });
   });
 
@@ -379,6 +440,7 @@ describe('the focus', () => {
       <input aria-label="Elsewhere" />
       {isOpen && (
         <Viewer
+          slots={slots}
           artifactId="one"
           onFindings={found}
           version={1}

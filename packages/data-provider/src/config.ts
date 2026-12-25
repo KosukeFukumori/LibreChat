@@ -1141,6 +1141,11 @@ export const baseEndpointSchema = z.object({
   /** Maximum characters allowed in a single tool result before truncation. */
   maxToolResultChars: z.number().positive().optional(),
   /**
+   * Longest tool name the provider accepts. A longer name, such as an MCP tool's with its server
+   * suffix, is shortened in the request only; LibreChat keeps using the full name. Default 64.
+   */
+  toolNameMaxLength: z.number().int().min(16).optional(),
+  /**
    * Send a deterministic `prompt_cache_key` derived from the agent's stable prefix (instructions,
    * tools, delegation and handoff tools, output format, API mode) on first-party OpenAI and Azure
    * OpenAI, and on xAI's own host (`api.x.ai`, Chat Completions) for a custom endpoint. Ignored
@@ -2959,7 +2964,7 @@ export const agentsEndpointSchema = baseEndpointSchema
       /** Whether a self-spawned copy of an agent keeps that agent's explicit subagents, so
        * the copy can delegate to them. Off, the copy has the agent's tools only. */
       subagentSelfNesting: z.boolean().optional().default(true),
-      /** Let signed-in tenant owners inspect persisted agent sessions from chat. */
+      /** Let signed-in owners inspect persisted agent sessions from chat. */
       sessionReads: z.boolean().optional().default(false),
       /** Opt in to owner-approved delivery between saved agent chats. */
       sessionSend: z.boolean().optional().default(false),
@@ -3746,8 +3751,9 @@ export const agentsEndpointSchema = baseEndpointSchema
             .min(1)
             .max(SKILL_DESCRIPTION_MAX_LENGTH)
             .optional(),
-          /** Which of a skill's files are uploaded to the code environment. `nonReference`, the
-           * behavior when unset, leaves those under `references/` to `read_file`. */
+          /** Which of a skill's files are uploaded to the code environment. `all` includes those
+           * under `references/`, `nonReference` always leaves them to `read_file`. When unset,
+           * they are uploaded only for a skill that has files under `scripts/`. */
           codeEnvFiles: z.enum(['nonReference', 'all']).optional(),
           learning: skillLearningConfigSchema.optional(),
         })
@@ -3989,6 +3995,7 @@ export const azureEndpointSchema = z
         promptCacheKey: true,
         promptCacheScope: true,
         promptCacheRetention: true,
+        toolNameMaxLength: true,
         vision: true,
       })
       .partial(),
@@ -7026,6 +7033,12 @@ const exhibitsLiveSchema = z
          * in which a person decides whether to allow it comes before and does not count.
          */
         callTimeoutMs: z.number().int().min(1_000).max(120_000).default(30_000),
+        /**
+         * Seconds after which the identity provider is asked again for a token that it has refused
+         * for a server, or a token that a server does not take is replaced again. A new sign-in is
+         * tried at once.
+         */
+        exchangeRetrySeconds: z.number().int().min(30).max(86_400).default(300),
         /** Largest result of a call in KB. A larger one is refused, not cut. */
         maxResultKB: z.number().int().min(1).max(4_096).default(256),
       })
@@ -7036,6 +7049,7 @@ const exhibitsLiveSchema = z
         callsPerMinuteTotal: 60,
         parallelPerServer: 4,
         callTimeoutMs: 30_000,
+        exchangeRetrySeconds: 300,
         maxResultKB: 256,
       })),
     /** Days after which a person is asked again. */
@@ -7112,16 +7126,16 @@ export const exhibitsConfigSchema = z
       .strict()
       .default({ enabled: false, timeoutMs: 30_000 }),
     /**
-     * Pages that show current data: a version lists the calls of MCP tools that its page may make.
-     * No server answers calls yet, so such a page is shown without them. Turn this on once every
-     * server runs a release that knows it. An older one cannot open these versions and drops the
-     * calls when it saves the next one.
+     * Pages that show current data: a version lists the calls of MCP tools that its page may make,
+     * with the access of whoever looks at it and after asking them. Turn this on once every server
+     * runs a release that knows it. An older one cannot open these versions and drops the calls when
+     * it saves the next one.
      */
     live: exhibitsLiveSchema.default(() => exhibitsLiveSchema.parse({})),
     /**
      * Pages that show other artifacts inside them. Each person sees there only what they may open
-     * themselves. The panel does not fill these places yet, so they stay empty. Turn this on once
-     * every server runs a release that knows it: an older one drops them when it saves a version.
+     * themselves. Turn this on once every server runs a release that knows it: an older one drops
+     * them when it saves a version.
      */
     embeds: z
       .object({
@@ -8568,7 +8582,7 @@ export enum Constants {
    */
   VERSION = '__LIBRECHAT_VERSION__',
   /** Key for the Custom Config's version (librechat.yaml). */
-  CONFIG_VERSION = '1.3.19',
+  CONFIG_VERSION = '1.3.20',
   /** Standard value for the first message's `parentMessageId` value, to indicate no parent exists. */
   NO_PARENT = '00000000-0000-0000-0000-000000000000',
   /** Standard value to use whatever the submission prelim. `responseMessageId` is */
