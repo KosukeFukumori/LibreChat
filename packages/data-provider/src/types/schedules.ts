@@ -9,16 +9,45 @@ import {
 import { codeWorkspaceDefaultsSchema } from '../code/workspace';
 import { partialWithoutDefaults } from '../zod';
 
+/** The tools behind the `schedule` capability. */
+export const CREATE_SCHEDULE = 'create_schedule';
+export const LIST_SCHEDULES = 'list_schedules';
+export const CANCEL_SCHEDULE = 'cancel_schedule';
+/** Starts the description of a `create_schedule` approval, before the name of the agent. The
+ *  agent reads it too, as the answer to a call that the person refused. */
+export const SCHEDULE_AGENT_LABEL = 'Created only with approval. Agent: ';
+const SCHEDULE_REASON = /^Created only with approval\. (?:Ends within (\d+) days?\. )?Agent: /;
+
+/** The description of a `create_schedule` approval. `days` is for a repeating schedule that names
+ *  no end where the server ends it, which its arguments do not say. */
+export function scheduleReason(agent: string, days?: number): string {
+  if (days == null) return `${SCHEDULE_AGENT_LABEL}${agent}`;
+  const end = `Ends within ${days} ${days === 1 ? 'day' : 'days'}. `;
+  return `${SCHEDULE_AGENT_LABEL.replace('Agent: ', `${end}Agent: `)}${agent}`;
+}
+
+/** Reads what `scheduleReason` wrote, or nothing for any other text. */
+export function readScheduleReason(
+  text: string | undefined,
+): { agent: string; days?: number } | undefined {
+  const match = text == null ? null : SCHEDULE_REASON.exec(text);
+  if (text == null || match == null) return undefined;
+  const agent = text.slice(match[0].length);
+  return match[1] == null ? { agent } : { agent, days: Number(match[1]) };
+}
+
 /** Cadences the dialog builds from structured pickers (hour, minute, weekday). */
 export const scheduleStructuredFrequencies = ['hourly', 'daily', 'weekdays', 'weekly'] as const;
 export type ScheduleStructuredFrequency = (typeof scheduleStructuredFrequencies)[number];
 
-export const scheduleFrequencies = [...scheduleStructuredFrequencies, 'cron'] as const;
+export const scheduleFrequencies = [...scheduleStructuredFrequencies, 'cron', 'once'] as const;
 export type ScheduleFrequency = (typeof scheduleFrequencies)[number];
 
 /** Bounds a stored expression. Generous for five fields, because each one can hold a
  *  list: an every-minute-of-the-hour cadence spelled out runs past two hundred chars. */
 export const SCHEDULE_CRON_MAX_LENGTH = 256;
+
+export const SCHEDULE_PROMPT_MAX = 32_000;
 
 export const scheduleTargets = ['new', 'fixed'] as const;
 export type ScheduleTarget = (typeof scheduleTargets)[number];
@@ -34,7 +63,9 @@ export type ScheduleDisabledReason =
   | 'insufficient_balance'
   | 'project_deleted'
   | 'project_required'
-  | 'sign_in_required';
+  | 'sign_in_required'
+  /** A one-time schedule whose moment passed without a run. */
+  | 'missed';
 
 export type ScheduleRunStatus =
   | 'started'
@@ -76,18 +107,66 @@ export const cronCadenceSchema = z.object({
 });
 export type TCronCadence = z.infer<typeof cronCadenceSchema>;
 
+const MINUTE_MS = 60_000;
+
+/**
+ * How far ahead one run may be. It is stored as a yearly expression, which a server from
+ * before one-time schedules follows, so an earlier match of that expression would run it too
+ * soon. A year less a day leaves room for the clock changes and jitter around that match.
+ */
+export const ONCE_MAX_DAYS = 364;
+
+/** A run that starts this long after it was due is told so, and shown as late. */
+const LATE_AFTER_MS = 5 * MINUTE_MS;
+
+/** How late a run started, or 0 for the delay any run may have. */
+export function lateMs(due: string | Date, started: string | Date): number {
+  const late = new Date(started).getTime() - new Date(due).getTime();
+  return late >= LATE_AFTER_MS ? late : 0;
+}
+
+/** The engine works in whole minutes, so an instant inside one runs at the end of it. */
+export const toWholeMinute = (at: Date): Date =>
+  new Date(Math.ceil(at.getTime() / MINUTE_MS) * MINUTE_MS);
+
+/**
+ * One run at one moment. `at` is an instant, not a wall-clock time, so a clock change or a
+ * later edit of the schedule's zone never moves it; the zone only decides how it is shown.
+ *
+ * `hour` and `minute` are that moment in the schedule's zone. The server adds them for a
+ * browser tab from before one-time schedules, which formats them for every cadence it does
+ * not know, and ignores them when they are sent back.
+ */
+export const onceCadenceSchema = z.object({
+  frequency: z.literal('once'),
+  at: z
+    .string()
+    .datetime({ offset: true })
+    .transform((at) => toWholeMinute(new Date(at)).toISOString()),
+  hour: z.number().int().min(0).max(23).optional(),
+  minute: z.number().int().min(0).max(59).optional(),
+});
+export type TOnceCadence = z.infer<typeof onceCadenceSchema>;
+
 export const scheduleCadenceSchema = z.discriminatedUnion('frequency', [
   structuredCadenceSchema,
   cronCadenceSchema,
+  onceCadenceSchema,
 ]);
 export type TScheduleCadence = z.infer<typeof scheduleCadenceSchema>;
 
 export const isCronCadence = (cadence: TScheduleCadence): cadence is TCronCadence =>
   cadence.frequency === 'cron';
 
+export const isOnceCadence = (cadence: TScheduleCadence): cadence is TOnceCadence =>
+  cadence.frequency === 'once';
+
+/** A cadence that repeats, which is every one but a single run. */
+export type TRepeatingCadence = Exclude<TScheduleCadence, TOnceCadence>;
+
 const schedulePayload = z.object({
   name: z.string().trim().min(1).max(256),
-  prompt: z.string().trim().min(1).max(32000),
+  prompt: z.string().trim().min(1).max(SCHEDULE_PROMPT_MAX),
   agent_id: z.string().trim().min(1),
   cadence: scheduleCadenceSchema,
   timezone: z.string().min(1),
@@ -112,6 +191,11 @@ const schedulePayload = z.object({
    * agent runs.
    */
   mcpStrict: z.boolean().optional(),
+  /**
+   * The last moment a repeating schedule may run; `null` clears it. It is finished once no run
+   * is left before then. Ignored for a schedule that runs once.
+   */
+  endsAt: z.string().datetime({ offset: true }).nullable().optional(),
   /**
    * Client-generated key making creation idempotent across retries. Creation commits
    * the row and arms it in two writes, so a failure between them leaves the client
@@ -162,15 +246,25 @@ export type TUpdateSchedule = z.infer<typeof updateSchedulePayloadSchema>;
 export const runMissedReasons = ['no_capacity', 'not_started'] as const;
 export type RunMissedReason = (typeof runMissedReasons)[number];
 
+/** Why an occurrence did not run: missed, or skipped because the one before it still waited. */
+export type RunPassedReason = RunMissedReason | 'previous_waiting';
+
 export type TScheduleLastRun = {
   /** Set on a missed run. */
   reason?: RunMissedReason;
+  /** Set on an interrupted run that a person stopped. */
+  stopped?: true;
   conversationId?: string;
   status: ScheduleRunStatus;
   error?: string;
   mcp?: ScheduleMCPOutcome[];
+  /** When the run was due. */
+  scheduledFor?: string;
   firedAt: string;
 };
+
+/** The chat an agent made a schedule from, for its owner. */
+export type TScheduleOrigin = { conversationId: string };
 
 export type TSchedule = {
   hasMCPConsent?: boolean;
@@ -190,7 +284,15 @@ export type TSchedule = {
   /** Runs only while every MCP server its agent uses is ready. Unset, it runs without one that is not. */
   mcpStrict?: boolean;
   disabledReason?: ScheduleDisabledReason;
+  /** The last moment a repeating schedule may run. */
+  endsAt?: string;
+  /** Set once no run is left: a one-time schedule ran or was missed, or the end was reached. */
+  finishedAt?: string;
+  /** Where the schedule was made, when an agent made it from a chat. */
+  origin?: TScheduleOrigin;
   nextRunAt?: string;
+  /** Set while the run due at `nextRunAt` has not started, by the server's clock. */
+  waiting?: true;
   lastRun?: TScheduleLastRun;
   /**
    * The occurrences generating right now. Read from their own run rows, not from
@@ -208,11 +310,21 @@ export type TSchedule = {
   updatedAt: string;
 };
 
+/** What schedules plan for one chat that they continue; empty when none does. */
+export type TScheduledChat = {
+  /** When the next run is planned. In the past while that run waits for its start. */
+  nextRunAt?: string;
+  /** Set while a run is going on. */
+  running?: boolean;
+};
+
 /** One fired run in an owner's history across their schedules. */
 export type TScheduleRunEntry = Omit<TScheduleRun, 'mcp' | 'droppedFileIds' | 'error'> & {
   id: string;
-  /** Set on a missed run. */
-  reason?: RunMissedReason;
+  /** Set on a missed run, and on one skipped because the one before it still waited. */
+  reason?: RunPassedReason;
+  /** Set on an interrupted run that a person stopped. */
+  stopped?: true;
 };
 
 /** A page of run history, newest first; `next` asks for the page after it. */
@@ -268,6 +380,11 @@ export type TScheduleLimits = {
   /** The server fills `{{field}}` placeholders in a schedule's prompt when it runs. Absent,
    *  an older server sends the braces as written, so the dialog offers no fields. */
   placeholders?: boolean;
+  /** The server runs one-time schedules. An older one refuses them, so the dialog does not
+   *  offer them. */
+  once?: boolean;
+  /** The server knows `endsAt`. An older one drops it unseen, so the dialog does not offer it. */
+  ends?: boolean;
 };
 
 /**

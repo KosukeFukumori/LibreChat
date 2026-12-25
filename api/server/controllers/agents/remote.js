@@ -1,5 +1,5 @@
 const { CacheKeys } = require('librechat-data-provider');
-const { createRemoteAgentPorts } = require('@librechat/api');
+const { createRemoteAgentPorts, cancelPausedA2ATasks } = require('@librechat/api');
 const {
   agentLogHandlerObj,
   createToolEndCallback,
@@ -25,7 +25,11 @@ const {
   getEffectivePermissions,
 } = require('~/server/services/PermissionService');
 const { checkSessionsAlive, loadCodeApiKey } = require('~/server/services/Files/provision');
-const { resolveConfigServers, getAccessibleMcpServerNames } = require('~/server/services/MCP');
+const {
+  resolveConfigServers,
+  getAccessibleMcpServerNames,
+  getAccessibleMCPServers,
+} = require('~/server/services/MCP');
 const { createProvisionFilesCallback } = require('~/server/services/Files/provisionCallback');
 const { loadAgentTools, loadToolsForExecution } = require('~/server/services/ToolService');
 const { getEndpointModelsConfig } = require('~/server/controllers/ModelController');
@@ -71,6 +75,7 @@ module.exports = createRemoteAgentPorts({
   filterFilesByAgentAccess,
   resolveMemoryAvailability,
   getAccessibleMcpServerNames,
+  getAccessibleMCPServers,
   getLinkedInstructionsResolver,
   getSkillToolDeps,
   getSkillMethods: getSkillDbMethods,
@@ -81,4 +86,5 @@ module.exports = createRemoteAgentPorts({
   getStrategyFunctions,
   contextualizeModelUsage,
   agentLogHandler: agentLogHandlerObj,
+  cancelPausedA2A: cancelPausedA2ATasks,
 });

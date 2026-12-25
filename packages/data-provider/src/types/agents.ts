@@ -16,6 +16,7 @@ import type { StatefulCodeEnvironment } from '../stateful-code';
 import type { DispatchedToolCall } from '../toolDispatch';
 import type { SummaryContentPart } from './content';
 import type { TSkillLearningStamp } from './skills';
+import type { TImageEdit } from '../imageEdit';
 import type { TFile } from './files';
 import { StepTypes, ContentTypes, ToolCallTypes } from './runs';
 import { ArtifactModes } from '../artifacts';
@@ -361,6 +362,8 @@ export namespace Agents {
 
   /** User message metadata for rebuilding submission on reconnect */
   export interface UserMessageMeta {
+    /** The image area of the turn, so a paused run applies it again. */
+    imageEdit?: TImageEdit;
     /** Canonical, nonsecret revision used to verify owner-only private text. */
     privacyRevision?: string;
     messageId: string;
@@ -682,6 +685,8 @@ export namespace Agents {
      * eligibility against them before remembering a tool.
      */
     toolApprovalAliases?: Array<{ name: string; aliasName: string }>;
+    /** Server-only remote A2A tasks waiting for an answer, canceled on stop or expiry. */
+    a2aPausedTasks?: Array<{ runtimeId: string; taskId: string }>;
   }
 
   export interface CodeExecutionApprovalTargetBinding {
@@ -1188,6 +1193,8 @@ export type AgentRuntimeKind = 'a2a' | 'other';
 export type Agent = {
   _id?: string;
   id: string;
+  /** Whether the agent's image tool can edit a selected area of an image. */
+  imageEdit?: boolean;
   name: string | null;
   author?: string | null;
   /** Marketplace copies only; `disabled` is a takedown, and chat refuses the agent. */

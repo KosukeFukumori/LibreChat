@@ -21,6 +21,7 @@ import {
   replaceSpecialVars,
   providerEndpointMap,
   normalizeEndpointName,
+  isActionTool,
 } from 'librechat-data-provider';
 import type {
   AgentToolResources,
@@ -82,6 +83,7 @@ import type { CodeContextEntry } from '~/files/code/priming';
 import type { MCPToolAlias } from '~/tools/classification';
 import type { CodeExecutionContext } from './execution';
 import type { AgentExecutionContext } from './runtime';
+import type { ParsedServerConfig } from '~/mcp/types';
 import type { CodeApiUploadRegistry } from '~/utils';
 import type { TurnUsage } from '~/insights/record';
 import type { MCPSignIn } from '~/mcp/signin';
@@ -179,6 +181,7 @@ import { hasImageEditResourceTool } from '~/tools/toolkits/mapping';
 import { prepareQueuedFileSearchContext } from '~/files/rag/queued';
 import { applyIntentLabels, sanitizeIntentLabels } from './intent';
 import { prepareQueuedCodeFileContext } from '~/files/code/queued';
+import { filterDirectMcpToolAttachments } from './authorizeTools';
 import { registerArtifactTools } from '~/exhibit/tools/register';
 import { ContentFilterError } from '../middleware/contentFilter';
 import { resolveToolRoleGrants } from '~/tools/rolePermissions';
@@ -188,15 +191,18 @@ import { resolveTurnDeliveryRouting } from './files/delivery';
 import { filterFilesByEndpointRuntimeConfig } from '~/files';
 import { isTemporaryTurn } from '~/conversations/retention';
 import { readUpstreamSource } from '~/auth/openid/upstream';
+import { registerSubscribeTools } from './events/subscribe';
 import { getCodeFileLocation } from '~/files/code/priming';
 import { assertToolOptionsWithinLimits } from './options';
 import { hasActiveFilePolicy } from '../protection/files';
+import { registerScheduleTools } from '~/schedules/tools';
 import { limitToolSurfaceForModel } from '~/tools/clamp';
 import { resolveAgentCodeExecution } from '~/code/agent';
 import { hasActiveFileFieldPolicy } from '~/protection';
 import { applyBackgroundToolCalls } from './background';
 import { admitCurrentFileBudget } from './files/budget';
 import { keepsSkillReferences } from '~/skills/codeEnv';
+import { deferByDefault } from './automations/settings';
 import { allowsFileResource } from '~/files/consumers';
 import { applyDeferredToolLoading } from './deferral';
 import { shouldGuideSkill } from '~/skills/learning';
@@ -1070,6 +1076,10 @@ export interface InitializeAgentParams {
     agentBuilderEnabled?: boolean;
     /** The same for the `artifact_tools` marker, which also needs an artifact origin. */
     artifactToolsEnabled?: boolean;
+    /** The agent carries the `schedule` marker and the loader allowed it. */
+    scheduleToolsEnabled?: boolean;
+    /** The same for the `subscribe` marker, which also needs events to be on. */
+    subscribeToolsEnabled?: boolean;
     mcpToolAliases?: MCPToolAlias[];
     /** MCP servers the load went without because the user has to sign in. */
     mcpSignIns?: MCPSignIn[];
@@ -1188,6 +1198,11 @@ export interface InitializeAgentDbMethods extends EndpointDbMethods {
    * operator-config names.
    */
   getAccessibleMcpServerNames?: (userId?: string, role?: string) => Promise<string[]>;
+  /** Current account's registry entries, including consume-only access through shared agents. */
+  getAccessibleMCPServers?: (
+    userId: string,
+    role?: string,
+  ) => Promise<Record<string, ParsedServerConfig>>;
   /** Record usage without rehydrating the inspected file snapshot. */
   recordFilesUsage: (files: readonly { file_id: string }[], owner: FileOwnerScope) => Promise<void>;
   /** Get owner-scoped project files with optional content. */
@@ -1689,7 +1704,21 @@ export async function initializeAgent(
         primes: primesForUnion,
         agentToolNames: baseToolNames,
       });
-      extraAllowedToolNames = union.extraToolNames;
+      const skillMcpTools = union.extraToolNames.filter(
+        (name) => name.includes(Constants.mcp_delimiter) && !isActionTool(name),
+      );
+      if (skillMcpTools.length === 0) {
+        extraAllowedToolNames = union.extraToolNames;
+      } else {
+        const configs = user?.id
+          ? await db.getAccessibleMCPServers?.(user.id, user.role)
+          : undefined;
+        const candidates = new Set(skillMcpTools);
+        const allowed = new Set(filterDirectMcpToolAttachments(skillMcpTools, configs ?? {}));
+        extraAllowedToolNames = union.extraToolNames.filter(
+          (name) => !candidates.has(name) || allowed.has(name),
+        );
+      }
       perSkillExtras = union.perSkillExtras;
     }
   }
@@ -2555,6 +2584,8 @@ export async function initializeAgent(
     deferredToolsEnabled,
     agentBuilderEnabled,
     artifactToolsEnabled,
+    scheduleToolsEnabled,
+    subscribeToolsEnabled,
     mcpToolAliases,
     mcpSignIns: loadedSignIns,
     actionsEnabled,
@@ -2822,6 +2853,35 @@ export async function initializeAgent(
         extendContext(agent, ContextPartKeys.project, listing);
       }
     }
+  }
+
+  /** Deferred unless the agent says otherwise: most turns make no automation. */
+  let deferralOptions = agent.tool_options;
+  const automations = [
+    {
+      isEnabled: scheduleToolsEnabled,
+      capability: AgentCapabilities.schedule,
+      register: registerScheduleTools,
+    },
+    {
+      isEnabled: subscribeToolsEnabled,
+      capability: AgentCapabilities.subscribe,
+      register: registerSubscribeTools,
+    },
+  ];
+  for (const { isEnabled, capability, register } of automations) {
+    if (isEnabled !== true || !db.getRoleByName) continue;
+    const registered = await register({
+      config: appConfig,
+      toolRegistry,
+      toolDefinitions,
+      user,
+      req: params.req,
+      getRoleByName: db.getRoleByName,
+    });
+    toolDefinitions = registered.toolDefinitions;
+    recordCapabilityToolNames(capability, registered.toolNames);
+    deferralOptions = deferByDefault(deferralOptions, capability);
   }
 
   if (skillAuthoringAvailable) {
@@ -3212,7 +3272,7 @@ export async function initializeAgent(
     const deferral = applyDeferredToolLoading({
       toolDefinitions,
       toolRegistry,
-      toolOptions: agent.tool_options,
+      toolOptions: deferralOptions,
       capabilityToolNames,
       provider: agent.provider,
       hasDeferredTools,

@@ -4,14 +4,16 @@ import { ChevronRight, CircleDot, GitPullRequest, Webhook } from 'lucide-react';
 import type { TMessage } from 'librechat-data-provider';
 import type { ReactElement, ReactNode } from 'react';
 import { parseEventOrigin, parsePostedOrigin } from '../../core/parts/origin';
+import useLazyCollapseBody from '../../react/parts/useLazyCollapseBody';
 import { useMessagesHost } from '../../react/messages/host';
+import useExpandCollapse from '../parts/useExpandCollapse';
 import { getMessageTimestamp } from './time';
 
 /**
  * The label of each event type the catalog lists. Any other type reads as a GitHub event when
  * it is about a pull request, and as an outside event otherwise.
  */
-const LABELS: Readonly<Record<string, string>> = {
+export const EVENT_LABELS: Readonly<Record<string, string>> = {
   'linear.issue.create': 'com_ui_events_origin_issue_created',
   'linear.issue.update': 'com_ui_events_origin_issue_updated',
   'linear.comment.create': 'com_ui_events_origin_comment',
@@ -53,7 +55,7 @@ export default function EventOrigin({
   const event = several
     ? localize('com_ui_events_origin_batch', { count: origin.count })
     : localize(
-        LABELS[origin.type] ??
+        EVENT_LABELS[origin.type] ??
           (origin.pull ? 'com_ui_events_origin_generic' : 'com_ui_events_origin_outside'),
       );
   const { item } = origin;
@@ -172,6 +174,8 @@ function Card({
   const when = getMessageTimestamp(at, language, host.useHour12());
   const panel = useId();
   const [open, setOpen] = useState(false);
+  const { ref: panelRef } = useExpandCollapse(open);
+  const { shouldRenderBody, mountBody, handleTransitionEnd } = useLazyCollapseBody(open);
   const link = host.renderEventSubscription?.({ subscription, agentId });
   const text = instructions?.trim() ?? '';
   const meta: ReactNode[] = [];
@@ -234,26 +238,36 @@ function Card({
             size="bare-xs"
             aria-expanded={open}
             aria-controls={panel}
-            onClick={() => setOpen((value) => !value)}
+            onClick={() => {
+              mountBody();
+              setOpen((value) => !value);
+            }}
           >
             <ChevronRight
               aria-hidden="true"
               className={
                 open
-                  ? 'size-3.5 rotate-90 transition-transform motion-reduce:transition-none'
-                  : 'size-3.5 transition-transform motion-reduce:transition-none'
+                  ? 'size-3.5 rotate-90 transition-transform duration-200 ease-out motion-reduce:transition-none'
+                  : 'size-3.5 transition-transform duration-200 ease-out motion-reduce:transition-none'
               }
             />
             {localize('com_ui_events_instructions')}
           </Button>
-          {open && (
-            <p
-              id={panel}
-              className="text-text-primary mt-1 text-sm break-words whitespace-pre-wrap"
-            >
-              {text}
-            </p>
-          )}
+          <div
+            id={panel}
+            className="part-expand"
+            data-expanded={open}
+            aria-hidden={!open}
+            onTransitionEnd={handleTransitionEnd}
+          >
+            <div ref={panelRef} className="min-h-0 min-w-0 overflow-hidden">
+              {shouldRenderBody && (
+                <p className="text-text-primary mt-1 text-sm break-words whitespace-pre-wrap">
+                  {text}
+                </p>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

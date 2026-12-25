@@ -16,6 +16,7 @@ import {
   hasActivePiiPatterns,
   KnownEndpoints,
   EModelEndpoint,
+  FIND_SUBSCRIPTIONS,
   ReasoningEffort,
   MAX_SUBAGENT_DEPTH,
   MAX_SUBAGENT_RUN_CONFIGS,
@@ -69,8 +70,15 @@ import type { CallbackHandlerMethods } from '@langchain/core/callbacks/base';
 import type { AppConfig, IAgentFadingTier } from '@librechat/data-schemas';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { Callbacks } from '@langchain/core/callbacks/manager';
+import type {
+  A2ABinding,
+  A2AChildHost,
+  A2AFileHost,
+  A2AParent,
+  A2APausedTask,
+  A2ATurn,
+} from './a2a';
 import type { ResolvedToolApprovalHook, ToolApprovalHookContext } from '~/agents/hitl/hooks';
-import type { A2ABinding, A2AChildHost, A2AFileHost, A2AParent, A2ATurn } from './a2a';
 import type { TerminalSteerHook, SteerPreemption } from '~/agents/steering/runtime';
 import type { ModelBoundChatModelCallback } from '~/middleware/modelBoundContent';
 import type { createQueuedCompactionControl } from '~/agents/queuedCompaction';
@@ -154,6 +162,15 @@ import {
   stripBackgroundFromToolDefinitions,
 } from '~/agents/background';
 import {
+  createA2ARun,
+  canA2AChildAsk,
+  describeA2AChild,
+  collectA2AChildren,
+  wrapSubagentContext,
+  createA2AChildInputs,
+  registerA2APausedTasks,
+} from './a2a';
+import {
   createSubagentWakeupHandleHook,
   agentUsesSubagentCompletionWakeups,
   usesSubagentCompletionWakeups,
@@ -172,14 +189,6 @@ import {
   createContextPressure,
   resolveCompactionPolicy,
 } from './overflow';
-import {
-  createA2ARun,
-  canA2AChildAsk,
-  describeA2AChild,
-  collectA2AChildren,
-  wrapSubagentContext,
-  createA2AChildInputs,
-} from './a2a';
 import {
   resolveStreamLimits,
   resolveModelTransportTimeouts,
@@ -217,6 +226,11 @@ import {
   createAskUserQuestionTool,
 } from '~/agents/hitl/askUserQuestionTool';
 import {
+  removeRunTools,
+  resolveRunApproval,
+  createAutomationReview,
+} from '~/agents/automations/approval';
+import {
   createRunFileTools,
   eventOnlyRunFileTools,
   isRunFileSharingSupported,
@@ -226,7 +240,6 @@ import { buildPromptCacheKey, PROMPT_CACHE_MARKER_FIELDS } from '~/endpoints/ope
 import { getAzureModelConfig, getOpenAIEndpointParameters } from '~/endpoints/openai/parameters';
 import { getSummaryKey, loadSummaryServiceKey, resolveSummaryCredentials } from './summarizer';
 import { stripIntentFromToolRegistry, stripIntentFromToolDefinitions } from '~/agents/intent';
-import { resolveAgentBuilderRunApproval, removeAgentBuilderTools } from '~/agents/builder';
 import { getProviderConfig, resolveToolNameMaxLength } from '~/endpoints/config/providers';
 import { createAgentToolApprovalSession, bindRunToolApprovalSession } from './hitl/modes';
 import { createSdkAgentRun, resolveSdkAgentBinding, SdkAgentRuntimeError } from './sdk';
@@ -262,6 +275,7 @@ import { isEnabled, isUserProvided } from '~/utils/common';
 import { canSkillLearningPause } from '~/skills/learning';
 import { createRunPolicy } from '~/agents/authority/run';
 import { limitToolSurfaceForModel } from '~/tools/clamp';
+import { isSubscribeTool } from '~/agents/events/names';
 import { getProviderAddress } from '~/app/destinations';
 import { buildLangfuseConfig } from '~/langfuse/config';
 import { getCustomEndpointConfig } from '~/app/config';
@@ -270,6 +284,7 @@ import { getToolDispatch } from './turnContext/tools';
 import { applySessionSpend } from './sessions/budget';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { applyTestRunHook } from '~/agents/testHook';
+import { countSubagents } from '~/insights/tools';
 import { frameDynamicInstructions } from './tail';
 import { getToolNameAliases } from '~/mcp/alias';
 import { skillPrimeBody } from './skills';
@@ -4258,16 +4273,22 @@ export async function createRun({
   }
 
   /**
-   * Builder writes ask before each call, only in a run that holds one now and shows cards. A
-   * run under a saved grant holds none.
+   * Builder writes and new automations ask before each call, only in a run that holds such a tool
+   * now and shows cards. A run under a saved grant holds none.
    */
-  const builderApproval = resolveAgentBuilderRunApproval({
+  const runApproval = resolveRunApproval({
     config: appConfig?.endpoints?.[EModelEndpoint.agents],
     agents: [...codeFileAgents.values()],
     approvalCard: approvalCard && hitlCapable,
     grant: granted || grantExecution?.enrolled === true,
+    allows: toolApprovalAllows,
   });
-  removeAgentBuilderTools([...codeFileAgents.values()], builderApproval.removed);
+  removeRunTools([...codeFileAgents.values()], runApproval.removed);
+  const automationReview = createAutomationReview(
+    runApproval.asks,
+    (id) => codeFileAgents.get(id ?? agents[0].id),
+    appConfig?.endpoints?.[EModelEndpoint.agents],
+  );
 
   const preparedCodeFileAgents = new WeakSet(codeFileAgents.values());
   /** Context usage per agent, measured by the SDK before each of its model calls. */
@@ -4309,6 +4330,7 @@ export async function createRun({
         })
       : [];
   const a2aChildren = collectA2AChildren(agents);
+  const a2aChildPauses = new Map<string, A2APausedTask>();
   /** Read when a call sets its child up, by which time the run knows whether it can wait. */
   const a2aChildHost: A2AChildHost = {
     canAsk: false,
@@ -4319,6 +4341,12 @@ export async function createRun({
     toolEnd: customHandlers?.[GraphEvents.TOOL_END],
     conversationId: conversationId ?? requestBody?.conversationId,
     onStart: (agentId) => agentUsage?.sdk(agentId, true),
+    onPause: (task) => {
+      a2aChildPauses.set(`${task.runtimeId}\0${task.taskId}`, task);
+    },
+    onResume: (task) => {
+      a2aChildPauses.delete(`${task.runtimeId}\0${task.taskId}`);
+    },
   };
   /** Read here, since the agent inputs below are built synchronously. */
   const summaryServiceKey = await loadSummaryServiceKey({
@@ -4785,8 +4813,14 @@ export async function createRun({
     if (runFilesActive && runFiles != null && (isSubagent || agent.subagents?.enabled === true)) {
       graphTools = [...(graphTools ?? []), ...createRunFileTools(runFiles, agent.id, signal)];
     }
-    // Following a pull request continues this conversation, so only its own agent is offered it.
-    if (watch != null && !isSubagent && agent.id === watch.agentId) {
+    // Following a pull request continues this conversation, so only its own agent is offered it,
+    // and one with the `subscribe` tools follows with those, or not at all where they may not.
+    if (
+      watch != null &&
+      !isSubagent &&
+      agent.id === watch.agentId &&
+      !isSubscribeTool(agent.toolRegistry?.get(FIND_SUBSCRIPTIONS))
+    ) {
       graphTools = [...(graphTools ?? []), ...watch.tools];
     }
     if (
@@ -5000,7 +5034,7 @@ export async function createRun({
     attachedCodeEnvironment: attachedCodeEnvironmentAgentIds.size > 0,
     ownerApproval: grantExecution?.mayAsk === true,
     skillLearning: skillLearning?.layer,
-    asks: sessionSendApprovalAsks(builderApproval.asks, ...sessionTools.map(({ entry }) => entry)),
+    asks: sessionSendApprovalAsks(runApproval.asks, ...sessionTools.map(({ entry }) => entry)),
   });
   // Every caller needs the policy hooks, including API-key ingresses. Only
   // AgentClient supports pause/resume; the SDK blocks `ask` without HITL enabled.
@@ -5064,12 +5098,12 @@ export async function createRun({
       ...(skillLearning ? [{ hook: skillLearning.hook(hitlCapable === true) }] : []),
     ],
     nativeEditFileAgentIds,
-    sessionTools.length > 0
+    sessionTools.length > 0 || automationReview != null
       ? (input, signal) => {
           const found = sessionTools.find(
             ({ entry }) => (entry.name ?? SEND_MESSAGE) === input.toolName,
           );
-          return found?.hook(input, signal) ?? {};
+          return (found?.hook ?? automationReview)?.(input, signal) ?? {};
         }
       : undefined,
     (input) => signInTools.covers(input),
@@ -5108,7 +5142,7 @@ export async function createRun({
   }
   registerResolvedMCPToolAliases = (resolvedAgent) => {
     /** The policy was fixed at run start; a write tool it does not ask about cannot arrive. */
-    removeAgentBuilderTools([resolvedAgent], builderApproval.removed);
+    removeRunTools([resolvedAgent], runApproval.removed);
     /**
      * The machine policy hook exists only if a machine was known when the run was built,
      * and adding to its collections below does nothing without it. An agent that reaches a
@@ -5298,6 +5332,7 @@ export async function createRun({
       ),
     };
   }
+  runHandlers = countSubagents(runHandlers, toolHandler, signal);
   if (protection != null) {
     runHandlers = {
       ...runHandlers,
@@ -5512,6 +5547,7 @@ export async function createRun({
   }
   if (approvalWiring != null) bindRunToolApprovalSession(run, agentApprovalSession);
   runMCPToolAliases.set(run, mcpToolAliases);
+  registerA2APausedTasks(run, a2aChildPauses);
 
   if (compactionControl != null) {
     try {

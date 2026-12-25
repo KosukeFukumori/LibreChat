@@ -3679,6 +3679,7 @@ class GenerationJobManagerClass {
         // Surface the pending review so status/resume routes built on the
         // facade can render the prompt for a `requires_action` job.
         pendingAction: jobData.pendingAction,
+        a2aPausedTasks: jobData.a2aPausedTasks,
         resolvedAskUserQuestions: jobData.resolvedAskUserQuestions,
       },
       readyPromise: runtime.readyPromise,
@@ -5790,6 +5791,7 @@ class GenerationJobManagerClass {
               conversationId: jobData.conversationId,
               text: jobData.userMessage.text ?? '',
               quotes: jobData.userMessage.quotes,
+              imageEdit: jobData.userMessage.imageEdit,
               privacyRevision: jobData.userMessage.privacyRevision,
               isCreatedByUser: true,
               ...(jobData.userMessage.trigger != null && { trigger: jobData.userMessage.trigger }),
@@ -9322,6 +9324,8 @@ class GenerationJobManagerClass {
         text: message.text,
         quotes: message.quotes,
         privacyRevision: message.privacyRevision,
+        /** A turn paused for approval applies the same image area when it resumes. */
+        ...(message.imageEdit != null && { imageEdit: message.imageEdit }),
         // Persist the turn's uploaded files so a HITL resume sources them from the job
         // (this authoritative writer), not a user DB row whose save can still be racing
         // the approval prompt.
@@ -9468,6 +9472,44 @@ class GenerationJobManagerClass {
         );
         if (owner) owner.retryDrain = undefined;
         return marked;
+      } catch (error) {
+        if (owner && !isPrivateScheduleStream(streamId)) {
+          if (this._isRedis && !terminalPersistencePending && isRedisOutage(error)) {
+            owner.retryDrain ??= async () => {
+              try {
+                const current = await this.jobStore.getJob(streamId);
+                if (
+                  current?.createdAt === expectedCreatedAt &&
+                  current.providerExecutionId === providerExecutionId &&
+                  current.status === 'running'
+                ) {
+                  if (
+                    current.preserveForScheduleReconcile === true &&
+                    current.scheduleOutcome == null
+                  ) {
+                    await this.updateMetadata(
+                      streamId,
+                      {
+                        scheduleOutcome: 'interrupted',
+                        scheduleOutcomeError: 'Generation interrupted',
+                      },
+                      expectedCreatedAt,
+                    );
+                  }
+                  await this.completeJob(streamId, 'Generation interrupted', expectedCreatedAt, {
+                    expectedProviderExecutionId: providerExecutionId,
+                  });
+                }
+                return await drain();
+              } finally {
+                owner.drain = undefined;
+              }
+            };
+          } else {
+            owner.retryDrain = undefined;
+          }
+        }
+        throw error;
       } finally {
         confirm?.(marked);
         if (owner) owner.drain = undefined;
@@ -10451,6 +10493,11 @@ class GenerationJobManagerClass {
     options?: {
       durableOnly?: boolean;
       validateEarlyBufferRecovery?: boolean;
+      /**
+       * Keeps the empty slots of rebuilt content. A run that resumes numbers its new parts after
+       * this content, so without them a new part can get an index that an open page already uses.
+       */
+      keepSlots?: boolean;
       /** Synchronous eligibility guard on both canonical reads; false means no snapshot. */
       readIf?: (job: Readonly<SerializableJobData>) => boolean;
       onContentSnapshot?: (snapshot: Awaited<ReturnType<IJobStore['getContentParts']>>) => void;
@@ -10574,11 +10621,12 @@ class GenerationJobManagerClass {
       }
     }
     const reconstructedContent = result?.content ?? [];
+    const slots = options?.keepSlots === true ? result?.slots : undefined;
     const effectiveRunSteps = this.withBufferedRunSteps(
       streamId,
       jobData.createdAt,
       runSteps,
-      reconstructedContent,
+      slots ?? reconstructedContent,
       remotePause,
     );
     let titleEvent: t.ResumeState['titleEvent'];
@@ -10641,7 +10689,10 @@ class GenerationJobManagerClass {
     /** Redis reconstruction has no completion event for ask_user_question or an approval.
      * Apply their stamps from the generation-fenced job read so reload,
      * status, resume, and abort all expose the same authoritative content. */
-    const aggregatedContent = attachResolvedDecisions(reconstructedContent, verifiedJob);
+    const decidedContent = attachResolvedDecisions(reconstructedContent, verifiedJob);
+    /** `map` skips the empty slots and leaves them empty. */
+    let position = 0;
+    const aggregatedContent = slots?.map(() => decidedContent[position++]) ?? decidedContent;
 
     logger.debug(`[GenerationJobManager] getResumeState:`, {
       streamId,

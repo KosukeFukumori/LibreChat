@@ -76,7 +76,10 @@ type AgentLookup = (filter: { id: string }) => Promise<Agent | null | undefined>
 /** The initializer's reads that are functions of the app rather than of its database. */
 type AppInitialization = Pick<
   RemoteAgentDeps['initializerDb'],
-  'checkSessionsAlive' | 'loadCodeApiKey' | 'getAccessibleMcpServerNames'
+  | 'checkSessionsAlive'
+  | 'loadCodeApiKey'
+  | 'getAccessibleMcpServerNames'
+  | 'getAccessibleMCPServers'
 >;
 
 type FileAccessFilter = NonNullable<RemoteAgentDeps['initializerDb']['filterFilesByAgentAccess']>;
@@ -131,6 +134,7 @@ export interface RemoteAgentWiring extends AppDeps, AppInitialization {
   balance: Pick<AgentRunBalance, 'admit' | 'takeDecision'>;
   prepareGrant: AgentKeyMCPGrantHost['prepare'];
   skillLearningDeps?: ResponseRuntimeOptions['skillLearningDeps'];
+  cancelPausedA2A?: ResponseRuntimeOptions['cancelPausedA2A'];
   canCreateSkill(params: Pick<Http, 'req'>): Promise<boolean>;
   getSkillToolDeps(): ReturnType<RemoteAgentDeps['getSkillToolDeps']> & SkillPrimeDeps;
   getEndpointModels(
@@ -426,7 +430,7 @@ function bindResponsesOutput(
         });
       },
     summarization: (isStreaming) => wiring.summarization({ isStreaming, res }),
-    retire: () => retireWorkerResponse(req, GenerationJobManager),
+    retire: () => retireWorkerResponse(req, GenerationJobManager, wiring.cancelPausedA2A),
     createRuntime: (options) =>
       createResponseExecutionRuntime(req, res, {
         ...options,
@@ -437,6 +441,7 @@ function bindResponsesOutput(
         addConvoToolApprovalAllows: wiring.db.addConvoToolApprovalAllows,
         skillLearningDeps: wiring.skillLearningDeps,
         getAgentApiKeyById: wiring.db.getAgentApiKeyById,
+        cancelPausedA2A: wiring.cancelPausedA2A,
       }),
     transport: (stream) =>
       stream ? { type: 'stream', response: res, ...stream } : { type: 'json', response: res },
@@ -481,6 +486,7 @@ function createDeps(wiring: RemoteAgentWiring): RemoteAgentDeps {
       getUserKey: db.getUserKey,
       getMessages: db.getMessages,
       getAccessibleMcpServerNames: wiring.getAccessibleMcpServerNames,
+      getAccessibleMCPServers: wiring.getAccessibleMCPServers,
       recordFilesUsage: db.recordFilesUsage,
       getUserKeyValues: db.getUserKeyValues,
       getUserCodeFiles: db.getUserCodeFiles,

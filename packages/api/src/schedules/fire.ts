@@ -8,9 +8,9 @@ import {
   createAgentTriggerEnvelope,
   getAgentTriggerIdempotencyKey,
 } from '../agents/triggers/envelope';
+import { hasEnd, onceAt, readCadence, computeNextRunAt, cadenceIntervalMinutes } from './cadence';
 import { AgentTriggerServiceUnavailableError } from '../agents/triggers/service';
 import { AgentTriggerDeliveryError } from '../agents/triggers/delivery';
-import { computeNextRunAt, cadenceIntervalMinutes } from './cadence';
 import { PreflightError } from '~/agents/authority/preflight';
 import { skipUnready } from '~/agents/authority/readiness';
 import { renderSchedulePrompt } from './placeholders';
@@ -56,6 +56,7 @@ function buildScheduleTriggerEnvelope(
   files: Awaited<ReturnType<ScheduleEngineDeps['resolveFiles']>>,
   conversationId: string,
   manual: boolean,
+  startedAt: Date,
   chatProjectId?: string,
   /** MCP servers that were not ready, which the run is started without, among those checked. */
   skipped: ReturnType<typeof skippedMCPServers> = { skip: [], servers: [], signIn: [] },
@@ -94,6 +95,8 @@ function buildScheduleTriggerEnvelope(
       at: scheduledFor,
       timezone: schedule.timezone,
       name: schedule.name,
+      // Only a one-time schedule is told: it may run hours late, a repeating one waits briefly.
+      ...(!manual && onceAt(schedule.cadence) != null && { startedAt }),
     }),
     run: {
       conversationId,
@@ -159,6 +162,7 @@ export async function fireSchedule(
     cadence: schedule.cadence,
     timezone: schedule.timezone,
     scheduleId: schedule.id,
+    endsAt: schedule.endsAt,
     after: new Date(Math.max(now.getTime(), scheduledFor.getTime())),
   });
   // Every worker-side schedule write is fenced on the claim token so a stale
@@ -254,7 +258,8 @@ export async function fireSchedule(
     return { fired: false, skipped: 'workspace_enable_required' };
   }
 
-  if (nextRunAt == null) {
+  // For a schedule that ends, no next occurrence means that this is the last one.
+  if (nextRunAt == null && !hasEnd(schedule)) {
     await methods.disableSchedule(schedule.id, 'invalid_schedule', claimToken);
     await advance();
     return { fired: false, error: 'No next occurrence computable' };
@@ -306,7 +311,8 @@ export async function fireSchedule(
     // question: spring-forward compresses a pair that straddles it, and the structured
     // branches ignore the argument entirely.
     if (
-      cadenceIntervalMinutes(schedule.cadence, schedule.timezone) < ownerLimits.minIntervalMinutes
+      cadenceIntervalMinutes(readCadence(schedule.cadence, schedule.timezone), schedule.timezone) <
+      ownerLimits.minIntervalMinutes
     ) {
       await methods.disableSchedule(schedule.id, 'invalid_schedule', claimToken);
       await advance();
@@ -425,7 +431,7 @@ export async function fireSchedule(
         );
     }
 
-    if (await deps.isOutOfBalance(user)) {
+    if (await deps.isOutOfBalance(user, schedule.agent_id)) {
       // Revalidate BEFORE writing the skip. Everything above (user, config, permission
       // and balance lookups) can outlast the 5-minute lease, and a skip is not a no-op:
       // it stamps the card and walks the balance-skip streak toward auto-disable. Under
@@ -500,7 +506,7 @@ export async function fireSchedule(
     // would POST at a refusing socket — a definite connect failure that terminalizes
     // as `error` and walks a healthy schedule toward auto-disable for nothing more
     // than a restart. Nothing is reserved yet, so stepping aside leaves the
-    // occurrence due for the restarted process (within the misfire grace).
+    // occurrence due for the restarted process (until its latest start).
     if (deps.isShuttingDown?.() === true) {
       logger.info(`[schedules] shutdown in progress; releasing claim on ${schedule.id}`);
       return stepAsideSuperseded();
@@ -582,6 +588,7 @@ export async function fireSchedule(
         files,
         conversationId,
         options?.manual === true,
+        now,
         chatProjectId,
         skippedMCPServers(mcp),
         anchor ?? undefined,
@@ -794,7 +801,7 @@ export async function fireSchedule(
     // capacity allocation, and claim revalidation all run after it and can overlap
     // SIGTERM, leaving the listener closing by the time the POST goes out. Roll the
     // reservation back (status-fenced) and step aside without advancing: the
-    // occurrence stays due for the restarted process within the misfire grace.
+    // occurrence stays due for the restarted process until its latest start.
     if (deps.isShuttingDown?.() === true) {
       logger.info(
         `[schedules] shutdown in progress; rolling back reserved dispatch of ${schedule.id}`,

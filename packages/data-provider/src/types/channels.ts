@@ -31,12 +31,11 @@ export const SLACK_CHANNEL_BOT_EVENTS = [
   'reaction_added',
   'reaction_removed',
 ] as const;
-/** Slack sends these only for agent sessions, which only an app declared as an agent can open. */
-export const SLACK_CHANNEL_SESSION_EVENTS = [
-  'agent_session_stopped',
-  'assistant_thread_started',
-  'assistant_thread_context_changed',
-] as const;
+/**
+ * Slack sends these only for agent sessions, which only an app declared as an agent can open. It
+ * refuses a manifest that asks for the older `assistant_thread_*` events beside `agent_view`.
+ */
+export const SLACK_CHANNEL_SESSION_EVENTS = ['agent_session_stopped'] as const;
 
 /** The bot scopes a Slack app needs under the deployment's native-sessions setting. */
 export function slackBotScopes(nativeSessions: boolean): string[] {
@@ -324,7 +323,27 @@ export interface SlackAgentChannel extends AgentChannelBase {
   installationId?: never;
   /** Shared app installation; credentials remain owned by the workspace. */
   workspaceId?: string;
-  slack?: { teamId: string; appId: string; botUserId: string };
+  slack?: {
+    teamId: string;
+    appId: string;
+    botUserId: string;
+    /** For a channel with its own token: whether Slack names this app for it. Absent until it answers. */
+    appIdVerified?: boolean;
+  };
+}
+
+/** Whether Slack vouches for the channel's app: an installed shared app, or its own bot token. */
+export function isSlackAppVerified(
+  channel: Pick<SlackAgentChannel, 'workspaceId' | 'slack'>,
+): boolean {
+  return Boolean(channel.slack && (channel.workspaceId || channel.slack.appIdVerified === true));
+}
+
+/** Whether Slack has yet to name the app of a channel with its own bot token. */
+export function isSlackAppUnanswered(
+  channel: Pick<SlackAgentChannel, 'workspaceId' | 'slack'>,
+): boolean {
+  return Boolean(channel.slack && !channel.workspaceId && channel.slack.appIdVerified == null);
 }
 
 export interface DiscordDestination {

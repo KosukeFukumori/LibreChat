@@ -127,6 +127,7 @@ const {
   updateChatTurnState,
   isConcurrencyExempt,
   bindViolationReporter,
+  imageAreaMessageFields,
 } = require('@librechat/api');
 const { disposeClient } = require('~/server/cleanup');
 const {
@@ -330,6 +331,7 @@ function getPreliminaryUserMessage(
   },
   conversationId,
   subagentTriggerProjection,
+  areaFields,
 ) {
   if (typeof messageId !== 'string' || messageId.length === 0) {
     return null;
@@ -349,6 +351,7 @@ function getPreliminaryUserMessage(
     conversationId,
     text,
     ...(referencedQuotes != null && { quotes: referencedQuotes }),
+    ...areaFields,
     // Persist the turn's uploaded files on this AWAITED preliminary write so they land on
     // job.metadata.userMessage BEFORE the run can reach its first interrupt. onStart's
     // later writes are fire-and-forget, so a fast approval could otherwise read the job
@@ -517,6 +520,7 @@ async function saveErrorTurn(
                 req.body,
                 conversationId,
                 readChatTurnState(req).projection,
+                imageAreaMessageFields(req),
               ),
             );
       if (!userMessage) {
@@ -1788,10 +1792,12 @@ async function continueRequest({
   const scheduleOwner = () => ({ streamId, jobCreatedAt, providerExecutionId });
   const {
     settle: settleScheduledRun,
-    terminalRecorded,
+    settleUnclaimed,
+    settleFailure,
     shouldSettleInitialization,
   } = dispatch.outcome({
     scheduled: isScheduledFire,
+    triggered: isTriggered(req),
     isNew: isNewConvo,
     read: () => ({
       ...scheduleOwner(),
@@ -1876,6 +1882,7 @@ async function continueRequest({
               { ...req.body, messageId: preallocatedUserMessageId },
               conversationId,
               readChatTurnState(req).projection,
+              imageAreaMessageFields(req),
             ),
           ),
         );
@@ -2633,6 +2640,7 @@ async function continueRequest({
                 conversationId: userMsg.conversationId,
                 text: userMsg.text,
                 quotes: userMsg.quotes,
+                imageEdit: userMsg.imageEdit,
                 privacyRevision: userMsg.privacyRevision,
                 reasoningOverride: userMsg.reasoningOverride,
                 trigger: userMsg.trigger,
@@ -3223,12 +3231,16 @@ async function continueRequest({
               reconciliationError,
             );
           }
-          await settleStoppedTurn(settleTriggeredRun, req, {
-            aborted: job.abortController.signal.aborted,
-            current: () => GenerationJobManager.getJob(streamId),
-            conversationId,
-            jobCreatedAt,
-          });
+          await settleUnclaimed(
+            () => finalization.jobLost(),
+            () =>
+              settleStoppedTurn(settleTriggeredRun, req, {
+                aborted: job.abortController.signal.aborted,
+                current: () => GenerationJobManager.getJob(streamId),
+                conversationId,
+                jobCreatedAt,
+              }),
+          );
           /** This controller lost terminal persistence ownership, so it cannot
            * prove the winning Stop/replacement has written the unfinished
            * response yet. Keep the conversation fence closed; a HITL resume
@@ -3538,6 +3550,7 @@ async function continueRequest({
         // reconciliation on any required-write/final-construction failure,
         // then release exactly that claim.
         let ownsScheduledFailure = false;
+        let finalizationError = null;
         let legacyEventActorErrorHistoryDurable = false;
         if (terminalClaim && !terminalClaimFinished) {
           ownsScheduledFailure = true;
@@ -3593,6 +3606,7 @@ async function continueRequest({
              * let a checkpoint fork rebuild past this legacy turn. */
             legacyEventActorErrorHistoryDurable = ownsScheduledFailure;
           } catch (completeErr) {
+            finalizationError = completeErr;
             logger.warn(
               '[ResumableAgentController] completeJob failed during generation-error cleanup',
               completeErr,
@@ -3609,10 +3623,14 @@ async function continueRequest({
           await eventActorTurn?.historyPersisted();
         }
 
-        if (ownsScheduledFailure && !terminalRecorded()) {
-          const scheduledFailure = classifyTurnFailure(error, abortedBeforeFailure);
-          await settleScheduledRun(scheduledFailure);
-        }
+        await settleFailure({
+          finalized: ownsScheduledFailure,
+          pausePersistenceFailed,
+          error,
+          finalizationError,
+          aborted: abortedBeforeFailure,
+          jobLost: (err) => finalization.jobLost(err),
+        });
 
         try {
           await finishResumableRequest(req);
@@ -3642,6 +3660,7 @@ async function continueRequest({
             generationProtocolVersion,
           );
         }
+        let bgFinalizationError = null;
         const errorFinalized =
           (await finalization
             .failBackground(
@@ -3653,18 +3672,20 @@ async function continueRequest({
               },
             )
             .catch((completeErr) => {
+              bgFinalizationError = completeErr;
               logger.warn(
                 '[ResumableAgentController] completeJob failed during background-error cleanup',
                 completeErr,
               );
               return false;
             })) === true;
-        if (
-          (errorFinalized || (pausePersistenceFailed && pausePersistenceFailureFinalized)) &&
-          !terminalRecorded()
-        ) {
-          await settleScheduledRun(classifyTurnFailure(err));
-        }
+        await settleFailure({
+          finalized: errorFinalized || (pausePersistenceFailed && pausePersistenceFailureFinalized),
+          pausePersistenceFailed,
+          error: err,
+          finalizationError: bgFinalizationError,
+          jobLost: (e) => finalization.jobLost(e),
+        });
         try {
           await finishResumableRequest(req);
         } finally {

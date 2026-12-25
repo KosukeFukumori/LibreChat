@@ -50,6 +50,8 @@ export type TriggerRun = {
   /** When the generation job running the run was created, on a subscription's row. */
   jobCreatedAt?: Date;
   stopItem?: string;
+  /** Set when a person stopped the run, which nothing else that interrupts one does. */
+  stopped?: true;
   /** How posting the run's answer back went, on a subscription's row that replies. */
   reply?: { state: 'sending' | 'sent' | 'failed'; code?: string };
 };
@@ -162,6 +164,8 @@ export type TriggerRunOutcome = Replay &
     /** Erases the conversation the row reserved, in the same write: it was never created. */
     clearConversationId?: boolean;
     durationMs?: number;
+    /** Settle only while the row is still `started`, never overwriting a paused or ended run. */
+    onlyStarted?: boolean;
   };
 
 /** What the row of a run takes when the run pauses for its owner. */
@@ -178,11 +182,12 @@ export type TriggerRunSkip = TriggerRunRow & {
 };
 
 /**
- * The row of a subscription's run that never starts: left out by its hourly cap, or refused
- * before it began, in which case the row's `error` holds the stable code for why.
+ * The row of a subscription's run that never starts: left out by its hourly cap, refused before
+ * it began, or missed because it could not start in time. For the last two the row's `error`
+ * holds the stable code for why.
  */
 export type EventRunSkip = TriggerRunRow & {
-  status: TriggerRunSkip['status'] | 'skipped_cap' | 'refused';
+  status: TriggerRunSkip['status'] | 'skipped_cap' | 'refused' | 'missed';
 };
 
 /**
@@ -201,6 +206,8 @@ export type TriggerRunOrigin = {
  */
 export type TriggerRunSettlement = TriggerRunOrigin & {
   fixedSchedule?: boolean;
+  /** Set when a person stopped it. */
+  stopped?: true;
   status: TriggerRunEnd;
   error?: string;
   mcp?: ScheduleMCPOutcome[];

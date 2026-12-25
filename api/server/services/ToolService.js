@@ -20,6 +20,7 @@ const {
   resolveActionDomains,
   setWebSearchContext,
   buildImageToolContext,
+  imageAreaToolContext,
   hasOpenAIImageEditTool,
   hasImageEditResourceTool,
   buildToolClassification,
@@ -547,6 +548,8 @@ async function loadToolDefinitionsWrapper({
     tools: filteredTools,
     agentBuilderEnabled,
     artifactToolsEnabled,
+    scheduleToolsEnabled,
+    subscribeToolsEnabled,
   } = resolveMarkerTools({
     tools: agent.tools,
     config: req.config,
@@ -1204,6 +1207,11 @@ async function loadToolDefinitionsWrapper({
     }
   }
 
+  const areaContext = imageAreaToolContext(req, filteredTools);
+  if (areaContext) {
+    dynamicToolContextMap.image_area = areaContext;
+  }
+
   approvalMetadata.attach(toolDefinitions);
   return {
     toolRegistry,
@@ -1217,6 +1225,8 @@ async function loadToolDefinitionsWrapper({
     deferredToolsEnabled,
     agentBuilderEnabled,
     artifactToolsEnabled,
+    scheduleToolsEnabled,
+    subscribeToolsEnabled,
     mcpToolAliases,
     mcpSignIns,
     actionsEnabled,

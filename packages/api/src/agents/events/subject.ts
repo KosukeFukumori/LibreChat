@@ -17,6 +17,7 @@ import type {
   Subscriptions,
   TriggerRuns,
   EventStops,
+  Watches,
   IUser,
 } from '@librechat/data-schemas';
 import type {
@@ -26,6 +27,7 @@ import type {
   SubscriptionIdentity,
   Subscription,
   Connection,
+  ScheduleRunStatus,
 } from 'librechat-data-provider';
 import type {
   RunGrantExecution,
@@ -60,6 +62,7 @@ import {
 import { MANUAL_SUBSCRIPTION_EVENT, SUBSCRIPTION_SOURCE } from '~/agents/authority/context';
 import { createRunGrantService, RunGrantError } from '~/agents/authority/service';
 import { replyInstructions, deliverReply, replies, replyTarget } from './reply';
+import { START_EXPIRED, START_NO_CAPACITY } from '~/agents/triggers/wait';
 import { JobCreationDeadlineError } from '~/stream/interfaces/IJobStore';
 import { AgentTriggerExecutionError } from '~/agents/triggers/host';
 import { admitEventProject, restoreEventProject } from './project';
@@ -70,6 +73,7 @@ import { createRunGrantOffer } from '~/agents/authority/offer';
 import { createReadyCache } from '~/agents/authority/ready';
 import { getAppConfigOptionsFromUser } from '~/app/service';
 import { manualIdentity, manualRevision } from './manual';
+import { getA2AFailureCode } from '~/agents/a2a/errors';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { isTriggered } from '~/agents/chat/origin';
 import { checkAccess } from '~/middleware/access';
@@ -163,19 +167,40 @@ export type SubscriptionPreflight = (
   options: Omit<PreflightOptions<SubscriptionIdentity>, 'identity'> & { subscriptionId: string },
 ) => Promise<ScheduleMCPOutcome[]>;
 
-/** The refusals of a turn whose followed conversation could not take it. */
-const FOLLOW_REFUSALS: readonly string[] = ['WATCH_GONE', 'WATCH_STALE', 'WATCH_NOT_ALLOWED'];
 /** The codes of a chat route's refusal that named none itself, as its access checks do. */
 const UNNAMED_REFUSALS: readonly string[] = ['FIRE_REJECTED', 'CONTINUE_REJECTED'];
 
 type StartFailure = Pick<AgentTriggerDeliveryFailure, 'code' | 'status'>;
-type UnrunReason = RunRefusalCode | 'not_started';
+interface Unrun {
+  status: 'refused' | 'missed';
+  error: RunRefusalCode | 'not_started' | 'no_capacity';
+}
 
-/** What the row says of an event whose delivery failed for good, in words its owner knows. */
-function reasonFor({ code, status }: StartFailure): UnrunReason {
-  if (FOLLOW_REFUSALS.includes(code)) return 'binding_mismatch';
-  if (UNNAMED_REFUSALS.includes(code) && (status === 403 || status === 404)) return 'rbac_denied';
-  return 'not_started';
+/** What the row says of an event whose delivery failed for good, by the delivery's code. */
+const UNRUN: Readonly<Record<string, Unrun>> = {
+  [START_NO_CAPACITY]: { status: 'missed', error: 'no_capacity' },
+  [START_EXPIRED]: { status: 'missed', error: 'not_started' },
+  START_CHANGED: { status: 'refused', error: 'changed' },
+  START_OFF: { status: 'refused', error: 'binding_mismatch' },
+  START_DENIED: { status: 'refused', error: 'rbac_denied' },
+  WATCH_GONE: { status: 'refused', error: 'binding_mismatch' },
+  WATCH_STALE: { status: 'refused', error: 'changed' },
+  WATCH_NOT_ALLOWED: { status: 'refused', error: 'binding_mismatch' },
+};
+
+/** What a row says of an event that got no run. */
+const NO_RUN: ReadonlySet<ScheduleRunStatus> = new Set([
+  'skipped_cap',
+  'skipped_balance',
+  'skipped_overlap',
+  'refused',
+  'missed',
+]);
+
+function unrunOf({ code, status }: StartFailure): Unrun {
+  if (UNRUN[code] != null) return UNRUN[code];
+  const denied = UNNAMED_REFUSALS.includes(code) && (status === 403 || status === 404);
+  return { status: 'refused', error: denied ? 'rbac_denied' : 'not_started' };
 }
 
 /** The grant failure each refusal by the run record reads as to the run host. */
@@ -185,6 +210,7 @@ const RECORD = {
   capped: 'binding_mismatch',
   ended: 'binding_mismatch',
   stopped: 'binding_mismatch',
+  changed: 'binding_mismatch',
   project_unavailable: 'binding_mismatch',
 } as const satisfies Record<string, RunGrantFailureReason>;
 
@@ -201,8 +227,9 @@ const recorded = (code: RunRefusalCode): code is keyof typeof RECORD => code in 
  * A turn of a subscription's run that the subscription's host refused, by its own code.
  * From the run record: `blocked`, the record cannot hold the run's row yet; `duplicate`, this
  * delivery already has a run; `capped`, the subscription has started as many runs this hour
- * as it may; `ended`, the run a resume would continue is no longer active on record. From
- * the subscription and its grant: the grant failure's own reason, such as `binding_mismatch`
+ * as it may; `changed`, the subscription was edited after the event was queued; `ended`, the
+ * run a resume would continue is no longer active on record. From the subscription and its
+ * grant: the grant failure's own reason, such as `binding_mismatch`
  * for one that is off or edited since its grant, `provider_missing` for a connection that is
  * not active, `rbac_denied` for an owner who lost the agent or whom the subscription's
  * connection is no longer shared with.
@@ -283,7 +310,7 @@ const REASONS: Readonly<Record<string, string>> = {
  */
 export function runReason(error?: string): string | undefined {
   if (!error) return undefined;
-  const fixed = REASONS[error] ?? REFUSED.exec(error)?.[1];
+  const fixed = REASONS[error] ?? getA2AFailureCode(error) ?? REFUSED.exec(error)?.[1];
   if (fixed) return fixed;
   return readScheduleMCPOutcomes(error).find((outcome) => outcome.reason)?.reason ?? 'run_failed';
 }
@@ -353,8 +380,10 @@ export interface SubscriptionHost extends Pick<Adapter, 'resolve'> {
   checkManualGrant: (subscription: Subscription) => Promise<void>;
   skipForBalance: NonNullable<AgentTriggerExecutionHostDeps['skipForBalance']>;
   /**
-   * Puts an event on record that will never get a run. Nothing is written for a delivery that
-   * has a run on record. A write that fails is thrown, and may be tried again.
+   * Puts an event on record that will never get a run: an item that waits on an answer is told,
+   * and a conversation the run was to start for a group is given up, so the next event starts
+   * one. Nothing is written for a delivery that has a run on record. A write that fails is
+   * thrown, and may be tried again.
    */
   giveUp: (envelope: unknown, failure: StartFailure) => Promise<void>;
   restoreEventProject: (
@@ -417,8 +446,10 @@ export function createSubscriptionHost(deps: {
    * the tenant is usable, as before sharing.
    */
   usable?: (connection: Connection, user: IUser) => Promise<boolean>;
-  isOutOfBalance?: (owner: IUser) => Promise<boolean>;
+  isOutOfBalance?: (owner: IUser, agentId?: string) => Promise<boolean>;
   stops?: Pick<EventStops, 'covers' | 'cutoff'>;
+  /** The claims subscriptions hold on their groups' conversations. */
+  watches?: Pick<Watches, 'list' | 'remove'>;
   generation?: {
     getEpoch: (id: string) => Promise<number>;
     getJob: (id: string) => Promise<
@@ -725,9 +756,23 @@ export function createSubscriptionHost(deps: {
     return job == null ? undefined : { conversationId: id, jobCreatedAt: new Date(job.createdAt) };
   }
 
-  const eventConfig = async () =>
-    (await deps.enrollment.getAppConfig({ baseOnly: true }))?.endpoints?.agents?.events;
+  const agentsConfig = async () =>
+    (await deps.enrollment.getAppConfig({ baseOnly: true }))?.endpoints?.agents;
+  const eventConfig = async () => (await agentsConfig())?.events;
   const settings = async (): Promise<RunSettings> => runSettings(await eventConfig());
+  /**
+   * The runs an hour a subscription may start now. One the `subscribe` tool made is held to the
+   * operator's present limit for that tool as well, whatever it was made with.
+   */
+  const hourly = (subscription: Subscription, config: Awaited<ReturnType<typeof agentsConfig>>) => {
+    const bounds = runSettings(config?.events);
+    const made = subscription.madeBy === 'agent' ? config?.subscribe?.maxPerHour : undefined;
+    return Math.min(
+      subscription.cap?.perHour ?? bounds.perHour,
+      bounds.maxPerHour,
+      made ?? bounds.maxPerHour,
+    );
+  };
   const checkManualGrant: SubscriptionHost['checkManualGrant'] = async (subscription) => {
     const identity = manualIdentity(subscription);
     requireCurrentGrant(identity, subscription.revision, await deps.storage.readRunGrant(identity));
@@ -799,8 +844,14 @@ export function createSubscriptionHost(deps: {
       const own =
         subscription?.user === user.id &&
         (subscription.tenantId ?? null) === (user.tenantId ?? null);
-      if (own) await decline(ref, subscription, 'binding_mismatch', req);
-      throw refusal('binding_mismatch', identity);
+      const edited =
+        own &&
+        subscription.enabled &&
+        subscription.agentId === context?.agentId &&
+        (fire == null || manualRevision(metadata) != null);
+      const reason = edited ? 'changed' : 'binding_mismatch';
+      if (own) await decline(ref, subscription, reason, req);
+      throw refusal(reason, identity);
     }
     const scope = { id: subscription.connection, tenantId: subscription.tenantId };
     const original = recoveryOrigin(metadata);
@@ -942,8 +993,7 @@ export function createSubscriptionHost(deps: {
       ...(reply != null && { reply }),
       ...(stopItem != null && { stopItem }),
     };
-    const bounds = await settings();
-    const perHour = Math.min(subscription.cap?.perHour ?? bounds.perHour, bounds.maxPerHour);
+    const perHour = hourly(subscription, await agentsConfig());
     const reserved = await deps.runs.reserve(ref, row);
     if ('conflict' in reserved) {
       const code = reserved.conflict === 'blocked' ? 'blocked' : 'duplicate';
@@ -993,8 +1043,8 @@ export function createSubscriptionHost(deps: {
     signal?: AbortSignal,
   ): Promise<void> {
     const identity = manualIdentity(subscription);
-    const [generation, config] = await Promise.all([generating(req), eventConfig()]);
-    if (!generation || config?.enabled !== true || config.manualRuns !== true)
+    const [generation, config] = await Promise.all([generating(req), agentsConfig()]);
+    if (!generation || config?.events?.enabled !== true || config.events.manualRuns !== true)
       throw refusal('binding_mismatch', identity);
     signal?.throwIfAborted();
     const reserved = await deps.runs.reserve(ref, {
@@ -1007,8 +1057,7 @@ export function createSubscriptionHost(deps: {
     });
     if ('conflict' in reserved)
       throw refusal(reserved.conflict === 'blocked' ? 'blocked' : 'duplicate', identity);
-    const bounds = runSettings(config);
-    const perHour = Math.min(subscription.cap?.perHour ?? bounds.perHour, bounds.maxPerHour);
+    const perHour = hourly(subscription, config);
     const usage = await deps.usage.takeManual(
       identity,
       { ...binding, revision: subscription.revision },
@@ -1066,10 +1115,8 @@ export function createSubscriptionHost(deps: {
     manual = false,
   ): Promise<void> {
     try {
-      await recordUnrun(ref, subscription, manual ? undefined : eventDetail(req), {
-        status: 'refused',
-        error: reason,
-      });
+      const outcome = { status: 'refused', error: reason } as const;
+      await recordUnrun(ref, subscription, manual ? undefined : eventDetail(req), outcome);
     } catch (error) {
       logger.warn(
         '[events] a refused delivery could not be put on record',
@@ -1082,14 +1129,14 @@ export function createSubscriptionHost(deps: {
    * The one step that puts an event no run will come for on record, and tells an item that waits
    * on an answer, such as a Linear session told an agent took it up. The row owes that answer
    * until the post is claimed, so the sweep posts one a crash left out. A delivery that already
-   * has a row keeps it.
+   * has a row keeps it; answers whether the row says the event got no run.
    */
   async function recordUnrun(
     ref: RunRef,
     subscription: Subscription,
     detail: unknown,
-    outcome: { status: 'refused'; error: UnrunReason },
-  ): Promise<void> {
+    outcome: Unrun,
+  ): Promise<boolean> {
     const waiting = await awaited(subscription, detail);
     const written = await deps.runs.skip(ref, {
       user: subscription.user as never,
@@ -1098,10 +1145,11 @@ export function createSubscriptionHost(deps: {
       ...outcome,
       ...(waiting != null && { reply: waiting }),
     });
-    if (written == null) return;
+    if (written == null) return false;
     if ('conflict' in written) throw new Error('The event cannot be put on record yet');
     if (waiting != null) await answer(ref, subscription.user, outcome.status);
     await deps.runs.settled(ref);
+    return true;
   }
 
   const giveUp: SubscriptionHost['giveUp'] = (value, failure) => {
@@ -1116,17 +1164,28 @@ export function createSubscriptionHost(deps: {
   ): Promise<void> {
     const { source, occurredAt, payload } = envelope.event;
     if (source.type !== SUBSCRIPTION_SOURCE || envelope.mode === 'steer') return;
-    const subscription = await deps.getSubscription(source.id, envelope.principal.userId);
+    const owner = envelope.principal.userId;
+    const subscription = await deps.getSubscription(source.id, owner);
     if (subscription == null) return;
     const ref: RunRef = {
       subject: { kind: 'subscription', id: source.id },
       delivery: { key: getAgentTriggerIdempotencyKey(envelope), event: { occurredAt } },
     };
     const manual = envelope.event.type === MANUAL_SUBSCRIPTION_EVENT;
-    await recordUnrun(ref, subscription, manual ? undefined : payload, {
-      status: 'refused',
-      error: reasonFor(failure),
-    });
+    const outcome = unrunOf(failure);
+    const unrun = await recordUnrun(ref, subscription, manual ? undefined : payload, outcome);
+    const conversationId = envelope.mode === 'fire' ? envelope.run?.conversationId : undefined;
+    if (conversationId == null) return;
+    // A row from before may say so as well, as for an event over its trigger's hourly limit.
+    const status = unrun ? undefined : (await deps.runs.get(ref, ['status']))?.status;
+    if (!unrun && (status == null || !NO_RUN.has(status))) return;
+    // The conversation it was to start for a group will not be: the next event starts another.
+    const claims = (await deps.watches?.list(owner, conversationId)) ?? [];
+    await Promise.all(
+      claims.flatMap(({ id, origin }) =>
+        origin === envelope.event.id ? [deps.watches?.remove(id, owner)] : [],
+      ),
+    );
   }
 
   /**
@@ -1267,6 +1326,7 @@ export function createSubscriptionHost(deps: {
       ...(reason && { error: reason }),
       ...(run.conversationId && { conversationId: run.conversationId }),
       ...(run.clearConversationId && { clearConversationId: true }),
+      ...(run.onlyStarted && { onlyStarted: true }),
       generation,
     });
     if (ended == null) return !(await own(ref, generation));
@@ -1386,12 +1446,15 @@ export function createSubscriptionHost(deps: {
       subscription.agentId !== envelope.target.agentId
     )
       return false;
+    // An event queued before an edit is refused as such where it would start.
+    const queuedFor = envelope.mode === 'fire' ? manualRevision(envelope.run?.metadata) : undefined;
+    if (!manual && queuedFor != null && queuedFor !== subscription.revision) return false;
     if (existing != null) {
       if (existing.revision !== subscription.revision) return false;
       await accountSkip(existing.revision);
       return true;
     }
-    if (!(await check(owner))) return false;
+    if (!(await check(owner, subscription.agentId))) return false;
 
     const [connection, allowed] = await Promise.all([
       deps.getConnection(subscription.connection),
@@ -1525,7 +1588,7 @@ export function createSubscriptionHost(deps: {
           typeof event === 'object' &&
           !matchesWatchRevision('detail' in event ? event.detail : undefined, subscription.revision)
         )
-          return refuse('binding_mismatch', subscription);
+          return refuse('changed', subscription);
         const fire = req.body?.agentTrigger;
         const metadata =
           fire != null && typeof fire === 'object' && 'metadata' in fire
@@ -1541,7 +1604,19 @@ export function createSubscriptionHost(deps: {
           metadata.watchRecovery === true &&
           manualRevision(metadata) !== subscription.revision
         )
-          return refuse('binding_mismatch', subscription);
+          return refuse('changed', subscription);
+        // An event waits under the settings it was queued for. A permission the owner renewed
+        // for the edited ones was never given to it. An older server queued no revision.
+        const queuedFor = manualRevision(metadata);
+        if (
+          ref != null &&
+          !manual &&
+          !source.resumed &&
+          isTriggered(req) &&
+          queuedFor != null &&
+          queuedFor !== subscription.revision
+        )
+          return refuse('changed', subscription);
         if (freshManual) {
           if (
             !source.manual ||

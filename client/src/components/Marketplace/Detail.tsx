@@ -356,7 +356,7 @@ function Back() {
   const from = (state as Origin | null)?.from;
   return (
     <div className="flex items-center gap-3">
-      {small && <OpenSidebar className="size-9 shrink-0" />}
+      {small && <OpenSidebar className="shrink-0" />}
       <Link
         to={`${MARKETPLACE_PATH}${from ?? ''}`}
         className="text-text-secondary hover:text-text-primary inline-flex w-fit items-center gap-1 text-sm"
@@ -386,7 +386,7 @@ export default function Detail() {
         <span className="sr-only" role="status">
           {localize('com_ui_loading')}
         </span>
-        <Skeleton className="h-5 w-16" />
+        <Back />
         <div className="flex items-center gap-3">
           <Skeleton className="size-12 rounded-xl" />
           <Skeleton className="h-7 w-1/2" />

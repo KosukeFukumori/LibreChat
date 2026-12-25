@@ -84,6 +84,8 @@ const scheduleSchema: Schema<IScheduleDocument> = new Schema(
           return !isStructuredCadence.call(this);
         },
       },
+      /** The one moment a one-time schedule runs; see `StoredCadence`. */
+      at: { type: Date, default: undefined },
     },
     timezone: {
       type: String,
@@ -151,7 +153,22 @@ const scheduleSchema: Schema<IScheduleDocument> = new Schema(
         'project_deleted',
         'project_required',
         'sign_in_required',
+        'missed',
       ],
+    },
+    endsAt: {
+      type: Date,
+    },
+    finishedAt: {
+      type: Date,
+    },
+    origin: {
+      type: {
+        conversationId: { type: String, required: true },
+        place: { type: Number },
+      },
+      default: undefined,
+      _id: false,
     },
     nextRunAt: {
       type: Date,
@@ -253,6 +270,7 @@ const scheduleSchema: Schema<IScheduleDocument> = new Schema(
         status: { type: String, required: true },
         error: { type: String },
         mcp: { type: [mcpOutcomeSchema], default: undefined },
+        stopped: { type: Boolean },
         firedAt: { type: Date, required: true },
         scheduledFor: { type: Date },
       },
@@ -337,6 +355,26 @@ scheduleSchema.index(
 scheduleSchema.index(
   { user: 1, clientRequestId: 1 },
   { unique: true, partialFilterExpression: { clientRequestId: { $exists: true } } },
+);
+
+// How many unfinished schedules agents may make from one chat, held like the slots above.
+scheduleSchema.index(
+  { user: 1, 'origin.conversationId': 1, 'origin.place': 1 },
+  {
+    unique: true,
+    partialFilterExpression: { deleting: false, 'origin.place': { $exists: true } },
+  },
+);
+
+// The sweep that finishes schedules with no run left, and the one that removes them later.
+scheduleSchema.index(
+  { 'cadence.at': 1 },
+  { partialFilterExpression: { 'cadence.at': { $exists: true } } },
+);
+scheduleSchema.index({ endsAt: 1 }, { partialFilterExpression: { endsAt: { $exists: true } } });
+scheduleSchema.index(
+  { finishedAt: 1 },
+  { partialFilterExpression: { finishedAt: { $exists: true } } },
 );
 
 // Erasure sweeps read `deleting: true` ordered by last attempt (rotation).

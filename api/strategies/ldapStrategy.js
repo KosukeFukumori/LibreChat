@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { createRequire } = require('module');
 const LdapStrategy = require('passport-ldapauth');
 const { logger, getTenantId } = require('@librechat/data-schemas');
 const { ErrorTypes } = require('librechat-data-provider');
@@ -7,8 +8,10 @@ const {
   findLdapUser,
   createLdapVerify,
   getBalanceConfig,
+  enableLdapUpgrade,
   provisionLdapUser,
   isEmailDomainAllowed,
+  shouldVerifyLdapCertificate,
   resolvePreAuthAppConfig,
   resolveAppConfigForUser,
 } = require('@librechat/api');
@@ -67,7 +70,6 @@ if (LDAP_USERNAME) {
 if (LDAP_EMAIL) {
   searchAttributes.push(LDAP_EMAIL);
 }
-const rejectUnauthorized = isEnabled(LDAP_TLS_REJECT_UNAUTHORIZED);
 const startTLS = isEnabled(LDAP_STARTTLS);
 
 const ldapOptions = {
@@ -80,7 +82,7 @@ const ldapOptions = {
     searchAttributes: [...new Set(searchAttributes)],
     ...(LDAP_CA_CERT_PATH && {
       tlsOptions: {
-        rejectUnauthorized,
+        rejectUnauthorized: shouldVerifyLdapCertificate(LDAP_TLS_REJECT_UNAUTHORIZED),
         ca: (() => {
           try {
             return [fs.readFileSync(LDAP_CA_CERT_PATH)];
@@ -91,7 +93,7 @@ const ldapOptions = {
         })(),
       },
     }),
-    ...(startTLS && { starttls: true }),
+    ...enableLdapUpgrade(startTLS, createRequire(require.resolve('passport-ldapauth'))),
   },
   usernameField: 'email',
   passwordField: 'password',

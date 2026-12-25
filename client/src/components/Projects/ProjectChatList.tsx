@@ -75,10 +75,13 @@ const LoadingRow = memo(() => {
 
 LoadingRow.displayName = 'ProjectWorkspaceLoadingRow';
 
+/** The height of one chat row, in rem. */
+const ROW_REM = 2.25;
+
 const CHAT_SKELETON_ROWS = ['w-44', 'w-56', 'w-40', 'w-52', 'w-36', 'w-48'];
 
 const ChatListSkeleton = () => (
-  <div className="flex flex-col gap-1" role="status" aria-busy="true">
+  <div className="flex flex-col" role="status" aria-busy="true">
     {CHAT_SKELETON_ROWS.map((widthClass, index) => (
       <div key={index} className="flex items-center gap-2.5 px-2 py-2.5" aria-hidden="true">
         <Skeleton className="size-4 shrink-0 rounded" />
@@ -379,7 +382,10 @@ const ProjectChatList = ({
   }
 
   return (
-    <div className="flex min-h-[17.5rem] flex-1 flex-col overflow-hidden">
+    <div
+      className="flex flex-1 flex-col overflow-hidden"
+      style={{ minHeight: `min(21.5rem, ${flattenedItems.length * ROW_REM + 0.5}rem)` }}
+    >
       <div className="min-h-0 flex-1 overflow-hidden">
         <AutoSizer>
           {({ width, height }) => (
@@ -396,6 +402,7 @@ const ProjectChatList = ({
               overscanRowCount={8}
               onRowsRendered={handleRowsRendered}
               className="outline-none"
+              tabIndex={-1}
             />
           )}
         </AutoSizer>

@@ -162,6 +162,8 @@ export default function Row({
         icon: <Pencil aria-hidden="true" />,
         onClick: () => onOpen(rowButtonRef.current),
       });
+    }
+    if (canWrite && item.finished !== true) {
       entries.push({
         id: `automation-toggle-${item.id}`,
         label: localize(
@@ -210,6 +212,7 @@ export default function Row({
     item.id,
     item.enabled,
     item.kind,
+    item.finished,
     item.subscription,
     canWrite,
     canDelete,
@@ -284,14 +287,14 @@ export default function Row({
               {item.name}
             </span>
             <span dir="auto" className="text-text-secondary truncate text-xs font-normal">
-              {item.when} · {agentName}
+              {[item.when, agentName].filter(Boolean).join(' · ')}
             </span>
           </span>
         </span>
       </Button>
       <span className="me-2 flex max-w-36 shrink-0 items-center gap-1">
         <span id={statusId} className="truncate text-xs">
-          {scheduled && <span className="sr-only">{state} </span>}
+          {scheduled && item.finished !== true && <span className="sr-only">{state} </span>}
           {renderStatus()}
         </span>
         {hasMenu && (
@@ -329,6 +332,7 @@ export default function Row({
         id={item.id}
         name={item.name}
         agentId={item.agentId}
+        followed={item.subscription?.madeBy === 'agent'}
         triggerRef={deleteItemRef}
         onOpenChange={setDeleting}
         onDeleted={() => {

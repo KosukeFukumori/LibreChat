@@ -673,6 +673,60 @@ describe('createEndpointsConfigService', () => {
       expect(capabilities).toContain(AgentCapabilities.artifacts);
     });
 
+    it.each([
+      ['schedules', { schedules: true }, true],
+      ['no schedules', {}, false],
+      ['schedules that nobody may use', { schedules: { use: false } }, false],
+    ])('with %s, schedule is advertised: %s', async (_case, interfaceConfig, isAdvertised) => {
+      const deps = createMockDeps({
+        loadDefaultEndpointsConfig: jest.fn().mockResolvedValue({
+          [EModelEndpoint.agents]: { userProvide: false, order: 0 },
+        }),
+        getAppConfig: jest.fn().mockResolvedValue(
+          appConfig({
+            interfaceConfig,
+            endpoints: {
+              [EModelEndpoint.agents]: {
+                capabilities: [AgentCapabilities.schedule],
+                schedule: { maxPerChat: 3, maxDays: 30, unattended: true },
+              },
+            },
+          }),
+        ),
+      });
+      const service = createEndpointsConfigService(deps);
+      const agents = (await service.getEndpointsConfig(fakeReq()))?.[EModelEndpoint.agents];
+      expect(agents?.capabilities?.includes(AgentCapabilities.schedule)).toBe(isAdvertised);
+      /** The Agent Builder shows the limits; who may run unattended is the operator's matter. */
+      expect(agents?.schedule).toEqual({ maxPerChat: 3, maxDays: 30 });
+    });
+
+    it.each([
+      [true, { maxPerChat: 5, maxDays: 7, maxPerHour: 20 }],
+      [false, undefined],
+    ])('with events %s, subscribe is advertised with its limits', async (enabled, limits) => {
+      const deps = createMockDeps({
+        loadDefaultEndpointsConfig: jest.fn().mockResolvedValue({
+          [EModelEndpoint.agents]: { userProvide: false, order: 0 },
+        }),
+        getAppConfig: jest.fn().mockResolvedValue(
+          appConfig({
+            endpoints: {
+              [EModelEndpoint.agents]: {
+                capabilities: [AgentCapabilities.subscribe],
+                events: { enabled },
+                subscribe: { maxPerChat: 9, maxDays: 7, unattended: true },
+              },
+            },
+          }),
+        ),
+      });
+      const service = createEndpointsConfigService(deps);
+      const agents = (await service.getEndpointsConfig(fakeReq()))?.[EModelEndpoint.agents];
+      expect(agents?.capabilities?.includes(AgentCapabilities.subscribe)).toBe(enabled);
+      expect(agents?.subscribe).toEqual(limits);
+    });
+
     it.each([undefined, false, true])(
       'public approval metadata preserves attached runtime wiring with endpoint enabled=%s',
       async (enabled) => {

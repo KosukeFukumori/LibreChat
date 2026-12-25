@@ -28,7 +28,6 @@ import {
   FileUpload,
   InfoHoverCard,
   OGDialog,
-  Skeleton,
   TooltipAnchor,
   labelVariants,
   OGDialogTemplate,
@@ -93,6 +92,7 @@ import { getResponseErrorCode } from '~/utils/errors';
 import ProjectFileDialog from './ProjectFileDialog';
 import ProjectSummary from './ProjectSummary';
 import { formatProjectCount } from './format';
+import { FilesSkeleton } from './Skeletons';
 import { formatFileSize } from '~/utils';
 import { measureImage } from './image';
 
@@ -243,20 +243,6 @@ function FileKindIcon({
   }
   return <FileGlyph className={className} aria-hidden="true" />;
 }
-
-const FilesSkeleton = () => (
-  <div className="flex flex-col gap-2" role="status" aria-busy="true">
-    {[0, 1, 2].map((index) => (
-      <div key={index} className="flex items-center gap-3 py-1.5" aria-hidden="true">
-        <Skeleton className="size-4 shrink-0 rounded" />
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <Skeleton className="h-3.5 w-32 rounded" />
-          <Skeleton className="h-3 w-24 rounded" />
-        </div>
-      </div>
-    ))}
-  </div>
-);
 
 /** アップロードする前に、ファイルの形式から選べるモードを求める。 */
 const getUploadModes = (file: File): TChatProjectFileMode[] => {

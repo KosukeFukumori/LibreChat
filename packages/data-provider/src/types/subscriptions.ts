@@ -9,6 +9,16 @@ import { subscriptionWhenSchema } from '../events/fields';
 import { renewRunGrantSchema } from './runGrant';
 import { partialWithoutDefaults } from '../zod';
 
+/** The tools behind the `subscribe` capability. */
+export const FIND_SUBSCRIPTIONS = 'find_subscriptions';
+export const SUBSCRIBE = 'subscribe';
+export const UNSUBSCRIBE = 'unsubscribe';
+/** Starts the description of a `subscribe` approval, before the name of the agent. The agent
+ *  reads it too, as the answer to a call that the person refused. */
+export const SUBSCRIBE_AGENT_LABEL = 'Follows only with approval. Agent: ';
+/** Longest instructions an agent may leave itself for the events of one item. */
+export const SUBSCRIBE_INSTRUCTIONS_MAX = 2000;
+
 /**
  * Where a subscription's turn lands: a new conversation. Which conversation is `group`'s
  * choice; this stays as the stored shape every subscription has.
@@ -409,6 +419,11 @@ export interface Subscription {
   enabled: boolean;
   /** Whether the agent may follow a pull request from a conversation under this subscription. */
   watch: boolean;
+  /**
+   * Set on the one the `subscribe` tool made, with the person's approval, to follow items from
+   * chats: at most one for a person, an agent and a connection. Absent on one a person made.
+   */
+  madeBy?: 'agent';
   /** Moves forward with every edit, so a run can tell it started under an older one. */
   revision: number;
   /** Present while the server holds it turned off. */
@@ -477,6 +492,8 @@ export interface SubscriptionRun {
   firedAt: string;
   /** A stable code for why it ended as it did, where one was kept. */
   reason?: string;
+  /** Set when a person stopped it, in its chat or on the item it answers. */
+  stopped?: true;
   /** A stable code for why it ran without tools its agent has, where it did. */
   withheld?: string;
   /** The conversation it ran in, when one was created. */
@@ -523,7 +540,10 @@ export interface EventActivity {
   /** For an event a condition turned away: the index of the rule it failed. */
   rule?: number;
   /** The run it started, once one is on record. */
-  run?: Pick<SubscriptionRun, 'status' | 'reason' | 'withheld' | 'conversationId' | 'reply'>;
+  run?: Pick<
+    SubscriptionRun,
+    'status' | 'reason' | 'stopped' | 'withheld' | 'conversationId' | 'reply'
+  >;
   /** In a list across subscriptions: the subscription the event was for. */
   subscription?: string;
   /** In a list across subscriptions: that subscription's agent. */

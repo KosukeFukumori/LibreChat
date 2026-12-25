@@ -10,11 +10,13 @@ export * from './themes';
 export * from './langchain';
 export * from './filters';
 export * from './file-config';
+export * from './imageEdit';
 export * from './resolve-llm-delivery-path';
 export * from './projectFiles';
 /* messages  */
 export * from './messages';
 export * from './previews';
+export * from './command';
 export * from './errors';
 /* run steps */
 export * from './runSteps';

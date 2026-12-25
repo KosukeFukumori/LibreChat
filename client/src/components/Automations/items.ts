@@ -8,8 +8,12 @@ import type {
 } from 'librechat-data-provider';
 import type { WeekStartDay } from '~/utils/clock';
 import type { LocalizeFunction } from '~/common';
-import { eventLabels, grantLabels } from '~/components/SidePanel/Agents/Events/labels';
-import { describeCadence } from '~/components/SidePanel/Schedules/cadence';
+import {
+  eventLabels,
+  grantLabels,
+  runsAsApproved,
+} from '~/components/SidePanel/Agents/Events/labels';
+import { describeSchedule } from '~/components/SidePanel/Schedules/cadence';
 import { scheduleRowState } from '~/components/SidePanel/Schedules/state';
 import { getMessageTimestamp } from '~/utils';
 import { resultWords } from './results';
@@ -30,6 +34,8 @@ export interface AutomationItem {
   provider?: ConnectionProvider;
   when: string;
   enabled: boolean;
+  /** No run is left. Only a new time turns it on again, so nothing offers to do that alone. */
+  finished?: boolean;
   attention?: AttentionState;
   next?: string;
   codeWorkspaces?: boolean;
@@ -43,11 +49,12 @@ export interface GroupedAutomations {
   events: AutomationItem[];
 }
 
-/** Derived title for an event subscription from its event types. */
+/** Derived title for an event subscription: what it is for, or its event types. */
 export function subscriptionTitle(
-  subscription: Pick<Subscription, 'events'>,
+  subscription: Pick<Subscription, 'events' | 'madeBy'>,
   localize: LocalizeFunction,
 ): string {
+  if (subscription.madeBy === 'agent') return localize('com_ui_events_followed_title');
   return subscription.events
     .map((type) =>
       type in eventLabels ? localize(eventLabels[type as keyof typeof eventLabels]) : type,
@@ -67,7 +74,10 @@ export function scheduleItem(
   if (rowState.tone === 'error') {
     attention = {
       tone: 'error',
-      label: localize(resultWords.failed),
+      label:
+        schedule.disabledReason === 'missed' && rowState.label != null
+          ? rowState.label
+          : localize(resultWords.failed),
       detail: rowState.label ?? localize('com_ui_automations_last_run_failed'),
     };
   } else if (rowState.tone === 'warning') {
@@ -81,20 +91,23 @@ export function scheduleItem(
     };
   }
 
-  const next =
-    schedule.enabled && schedule.nextRunAt != null
-      ? getMessageTimestamp(schedule.nextRunAt, locale, hour12)?.relative
-      : undefined;
+  let next: string | undefined;
+  if (schedule.waiting) {
+    next = localize(resultWords.waiting);
+  } else if (schedule.enabled && schedule.nextRunAt != null) {
+    next = getMessageTimestamp(schedule.nextRunAt, locale, hour12)?.relative;
+  }
 
   return {
     id: schedule.id,
     kind: 'schedule',
     name: schedule.name,
     agentId: schedule.agent_id,
-    when: describeCadence(schedule.cadence, localize, locale, hour12, weekStartsOn),
+    when: describeSchedule(schedule, localize, locale, hour12, weekStartsOn),
     enabled: schedule.enabled,
+    finished: schedule.finishedAt != null,
     attention,
-    next,
+    next: rowState.tone === 'finished' ? (rowState.label ?? undefined) : next,
     schedule,
   };
 }
@@ -110,7 +123,7 @@ export function eventItem(
   const connection = connections.find((choice) => choice.id === subscription.connection);
   const undecided = decided != null && !decided.includes(subscription.actors);
   const grantWarningKey =
-    grantState != null && grantState in grantLabels
+    grantState != null && !runsAsApproved(subscription, grantState) && grantState in grantLabels
       ? grantLabels[grantState as keyof typeof grantLabels]
       : undefined;
   let attention: AttentionState | undefined;

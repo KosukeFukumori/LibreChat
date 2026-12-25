@@ -80,7 +80,7 @@ test.describe('agent events', () => {
     const reviews = 'A pull request review is submitted';
 
     const region = await openEvents(page, staged.agent.name);
-    await expect(region.getByText('This agent is not subscribed to any events.')).toBeVisible();
+    await expect(region.getByText('This agent is not subscribed to any events')).toBeVisible();
 
     /** Add: starts from Agent Builder's Automations section, opening the unified side-panel editor. */
     await page.getByTestId('agent-automations').getByTestId('automations-new').click();
@@ -177,8 +177,8 @@ test.describe('agent events', () => {
     await expect.poll(async () => (await grantOf(request, token, id)).state).toBe('active');
     await expect(editor.getByText('Changed: allow tools again')).toBeHidden();
 
-    /** Off, from the editor's Active switch. */
-    await editor.getByRole('switch', { name: 'Active' }).click();
+    /** Off, from the editor's Enabled switch. */
+    await editor.getByRole('switch', { name: 'Enabled' }).click();
     await expect.poll(async () => (await stored())[0]?.enabled).toBe(false);
 
     /** Expand to full-page editor and verify accessibility there too. */
@@ -197,9 +197,7 @@ test.describe('agent events', () => {
 
     await page.goto('/c/new');
     const afterRemove = await openEvents(page, staged.agent.name);
-    await expect(
-      afterRemove.getByText('This agent is not subscribed to any events.'),
-    ).toBeVisible();
+    await expect(afterRemove.getByText('This agent is not subscribed to any events')).toBeVisible();
     expect(await stored()).toEqual([]);
   });
 });

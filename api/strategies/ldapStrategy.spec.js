@@ -15,6 +15,8 @@ jest.mock('@librechat/api', () => ({
   findLdapUser: jest.requireActual('@librechat/api').findLdapUser,
   createLdapVerify: jest.requireActual('@librechat/api').createLdapVerify,
   provisionLdapUser: jest.requireActual('@librechat/api').provisionLdapUser,
+  enableLdapUpgrade: jest.requireActual('@librechat/api').enableLdapUpgrade,
+  shouldVerifyLdapCertificate: jest.requireActual('@librechat/api').shouldVerifyLdapCertificate,
   isEnabled: jest.fn(() => false),
   isEmailDomainAllowed: jest.fn(() => true),
   getBalanceConfig: jest.fn(() => ({ enabled: false })),
@@ -45,7 +47,7 @@ jest.mock('passport-ldapauth', () => {
 });
 
 const { ErrorTypes } = require('librechat-data-provider');
-const { isEmailDomainAllowed, resolveAppConfigForUser } = require('@librechat/api');
+const { isEnabled, isEmailDomainAllowed, resolveAppConfigForUser } = require('@librechat/api');
 const {
   findUser,
   updateProviderUser: updateUser,
@@ -95,6 +97,44 @@ describe('ldapStrategy', () => {
     jest.isolateModules(() => {
       require('./ldapStrategy');
     });
+  });
+
+  it.each([
+    [undefined, true],
+    ['', true],
+    ['true', true],
+    ['invalid', true],
+    [' false ', false],
+  ])(
+    'configures certificate verification with a custom CA and override %p',
+    (override, expected) => {
+      process.env.LDAP_URL = 'ldaps://example.com';
+      process.env.LDAP_CA_CERT_PATH = __filename;
+      if (override !== undefined) process.env.LDAP_TLS_REJECT_UNAUTHORIZED = override;
+
+      let strategy;
+      jest.isolateModules(() => {
+        strategy = require('./ldapStrategy');
+      });
+
+      expect(strategy.options.server.tlsOptions).toEqual({
+        rejectUnauthorized: expected,
+        ca: [expect.any(Buffer)],
+      });
+    },
+  );
+
+  it('waits for the encrypted connection when StartTLS is on', () => {
+    process.env.LDAP_STARTTLS = 'true';
+    isEnabled.mockImplementation((value) => value === 'true');
+    let strategy;
+    jest.isolateModules(() => {
+      strategy = require('./ldapStrategy');
+    });
+    isEnabled.mockImplementation(() => false);
+
+    expect(strategy.options.server.upgrade).toBe(true);
+    expect(strategy.options.server).not.toHaveProperty('starttls');
   });
 
   it('uses the first email when LDAP returns multiple emails (array)', async () => {

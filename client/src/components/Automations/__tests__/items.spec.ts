@@ -60,6 +60,49 @@ describe('Automations items', () => {
     ).toBe('com_ui_events_type_github_issue_opened, com_ui_events_type_review');
   });
 
+  it('names a subscription an agent made for what chats follow under it', () => {
+    expect(subscriptionTitle({ events: ['github.issues.closed'], madeBy: 'agent' }, localize)).toBe(
+      'com_ui_events_followed_title',
+    );
+  });
+
+  it('asks for no attention to a follow that runs without tools, as it was approved', () => {
+    const attention = (madeBy: Subscription['madeBy'], state: 'missing' | 'changed') =>
+      eventItem(
+        { ...baseSubscription, ...(madeBy != null && { madeBy }) },
+        connections,
+        ['write', 'any'],
+        (c) => c.provider,
+        localize,
+        state,
+      ).attention;
+    expect(attention('agent', 'missing')).toBeUndefined();
+    expect(attention('agent', 'changed')).toBeDefined();
+    expect(attention(undefined, 'missing')).toBeDefined();
+  });
+
+  it('keeps a failed schedule under Needs attention while its next run waits', () => {
+    const waiting: TSchedule = {
+      ...baseSchedule,
+      waiting: true,
+      nextRunAt: '2026-12-01T08:00:00Z',
+    };
+    const failed = scheduleItem(
+      { ...waiting, lastRun: { status: 'error', firedAt: '2026-11-30T08:00:00Z' } },
+      localize,
+      'en',
+      true,
+      0,
+    );
+
+    expect(groupItems([failed]).attention).toHaveLength(1);
+    expect(failed.attention?.label).toBe('com_ui_automations_result_failed');
+    expect(scheduleItem(waiting, localize, 'en', true, 0)).toMatchObject({
+      attention: undefined,
+      next: 'com_ui_automations_result_waiting',
+    });
+  });
+
   it('places failed schedules and suspended subscriptions into Needs attention', () => {
     const healthySchedule = scheduleItem(baseSchedule, localize, 'en', true, 0);
     const failedSchedule = scheduleItem(
@@ -99,6 +142,31 @@ describe('Automations items', () => {
     expect(grouped.events.map((i) => i.id)).toEqual(['sub-1']);
     expect(suspendedEvent.enabled).toBe(false);
     expect(suspendedEvent.attention?.tone).toBe('error');
+  });
+
+  it('shows a finished schedule as done and a missed one as needing attention', () => {
+    const at = '2026-12-01T08:00:00Z';
+    const once: TSchedule = {
+      ...baseSchedule,
+      cadence: { frequency: 'once', at },
+      enabled: false,
+      finishedAt: at,
+    };
+    const done = scheduleItem(
+      { ...once, lastRun: { status: 'success', firedAt: at } },
+      localize,
+      'en',
+      true,
+      0,
+    );
+    const missed = scheduleItem({ ...once, disabledReason: 'missed' }, localize, 'en', true, 0);
+    expect(done.when).toContain('com_ui_schedule_runs_once');
+    expect(done).toMatchObject({ finished: true, next: 'com_ui_schedule_finished' });
+    expect(done.attention).toBeUndefined();
+    expect(missed.attention).toMatchObject({
+      tone: 'error',
+      label: 'com_ui_automations_result_missed',
+    });
   });
 
   it('filters by query across name, agent name, and source, plus optional agent filter', () => {

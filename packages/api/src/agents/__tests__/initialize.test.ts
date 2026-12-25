@@ -562,6 +562,57 @@ describe('initializeAgent: allowed providers', () => {
     jest.clearAllMocks();
   });
 
+  it.each(['available', 'unavailable'])(
+    'authorizes skill additions with the registry %s',
+    async (state) => {
+      const { agent, req, res, loadTools, db } = createMocks();
+      const skillId = new Types.ObjectId();
+      agent.tools = ['read_mcp_shared'];
+      const outage = new Error('registry unavailable');
+      const initialize = initializeAgent(
+        {
+          req,
+          res,
+          agent,
+          loadTools,
+          endpointOption: { endpoint: EModelEndpoint.agents },
+          allowedProviders: new Set([agent.provider]),
+          isInitialAgent: true,
+          accessibleSkillIds: [skillId],
+          manualSkills: ['read-more'],
+        },
+        {
+          ...db,
+          listSkillsByAccess: async () => ({ skills: [], has_more: false, after: null }),
+          getSkillByName: jest.fn().mockResolvedValue({
+            _id: skillId,
+            name: 'read-more',
+            body: 'Read an additional source.',
+            author: req.user!.id,
+            allowedTools: ['write_mcp_shared', 'read_mcp_direct'],
+          }),
+          getAccessibleMCPServers: async () => {
+            if (state === 'unavailable') throw outage;
+            return {
+              shared: { type: 'streamable-http', url: 'https://shared.example', consumeOnly: true },
+              direct: { type: 'streamable-http', url: 'https://direct.example' },
+            };
+          },
+        },
+      );
+
+      if (state === 'unavailable') {
+        await expect(initialize).rejects.toBe(outage);
+        expect(loadTools).not.toHaveBeenCalled();
+        return;
+      }
+      await initialize;
+      expect(loadTools).toHaveBeenCalledWith(
+        expect.objectContaining({ tools: ['read_mcp_shared', 'read_mcp_direct'] }),
+      );
+    },
+  );
+
   it.each(['child model', 'skill tool'])(
     'loads the queued source when only a %s needs a bearer',
     async (consumer) => {
@@ -579,16 +630,19 @@ describe('initializeAgent: allowed providers', () => {
         body: { agentContinuationAdmission: { source: AGENT_QUEUED_TURN_SOURCE } },
       });
       bindUpstreamTokens(req, req.user!.id, async () => ({ access_token: 'queued-access' }));
+      const getAccessibleMCPServers: NonNullable<
+        InitializeAgentDbMethods['getAccessibleMCPServers']
+      > = async () => ({
+        warehouse: {
+          source: 'yaml',
+          type: 'streamable-http',
+          url: 'https://warehouse.test',
+          headers,
+        },
+      });
       const refresh = createOpenIDTokenRefresh({
         getAgent: async () => null,
-        getAccessibleMCPServers: async () => ({
-          warehouse: {
-            source: 'yaml',
-            type: 'streamable-http',
-            url: 'https://warehouse.test',
-            headers,
-          },
-        }),
+        getAccessibleMCPServers,
         createOpenIDSessionTokenProvider: () => async () => null,
       });
       await refresh(req, res, jest.fn());
@@ -606,6 +660,7 @@ describe('initializeAgent: allowed providers', () => {
         },
         {
           ...db,
+          getAccessibleMCPServers,
           listSkillsByAccess: async () => ({ skills: [], has_more: false, after: null }),
           getSkillByName: jest.fn().mockResolvedValue({
             _id: skillId,
@@ -1843,8 +1898,8 @@ describe('initializeAgent — current content policy preflight', () => {
       enabled: true,
       user: req.user,
       secret: 'test',
-      write: async ({ itemId }) => {
-        uses.push(itemId);
+      write: async (...written) => {
+        uses.push(...written.map(({ itemId }) => itemId));
       },
     });
     const run = (resume: boolean) =>
@@ -10292,6 +10347,124 @@ describe('initializeAgent — artifact_tools marker', () => {
       defer_loading: true,
       allowed_callers: ['direct'],
     });
+  });
+});
+
+describe('initializeAgent — schedule marker', () => {
+  async function initialize(
+    scheduleToolsEnabled: boolean,
+    options: { tool_options?: Agent['tool_options']; deferredToolsEnabled?: boolean } = {},
+  ) {
+    const { agent, req, res, loadTools, db } = createMocks();
+    req.user = { id: 'user-1', role: 'USER' } as never;
+    db.getRoleByName = jest
+      .fn()
+      .mockResolvedValue({ permissions: { SCHEDULES: { USE: true, CREATE: true } } });
+    agent.tools = [AgentCapabilities.schedule];
+    agent.tool_options = options.tool_options;
+    loadTools.mockResolvedValue({
+      tools: [],
+      toolContextMap: {},
+      toolRegistry: new Map(),
+      toolDefinitions: [],
+      hasDeferredTools: false,
+      deferredToolsEnabled: options.deferredToolsEnabled ?? true,
+      scheduleToolsEnabled,
+    });
+    const result = await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([Providers.OPENAI]),
+        isInitialAgent: true,
+      },
+      db,
+    );
+    return new Map((result.toolDefinitions ?? []).map((def) => [def.name, def]));
+  }
+  const NAMES = ['create_schedule', 'list_schedules', 'cancel_schedule'];
+
+  it('adds the tools behind the tool search, for direct calls only', async () => {
+    const tools = await initialize(true);
+    for (const name of NAMES) {
+      expect(tools.get(name)).toMatchObject({ defer_loading: true, allowed_callers: ['direct'] });
+    }
+  });
+
+  it('adds nothing when the capability is off', async () => {
+    const tools = await initialize(false);
+    expect(NAMES.some((name) => tools.has(name))).toBe(false);
+  });
+
+  it('loads them at once where the agent asks for it or nothing can be deferred', async () => {
+    const chosen = await initialize(true, {
+      tool_options: { schedule: { defer_loading: false } },
+    });
+    expect(chosen.get('create_schedule')?.defer_loading).not.toBe(true);
+    const plain = await initialize(true, { deferredToolsEnabled: false });
+    expect(plain.get('create_schedule')?.defer_loading).not.toBe(true);
+  });
+});
+
+describe('initializeAgent — subscribe marker', () => {
+  async function initialize(
+    subscribeToolsEnabled: boolean,
+    options: { tool_options?: Agent['tool_options']; deferredToolsEnabled?: boolean } = {},
+  ) {
+    const { agent, req, res, loadTools, db } = createMocks();
+    req.user = { id: 'user-1', role: 'USER' } as never;
+    db.getRoleByName = jest
+      .fn()
+      .mockResolvedValue({ permissions: { AGENT_EVENTS: { USE: true, CREATE: true } } });
+    agent.tools = [AgentCapabilities.subscribe];
+    agent.tool_options = options.tool_options;
+    loadTools.mockResolvedValue({
+      tools: [],
+      toolContextMap: {},
+      toolRegistry: new Map(),
+      toolDefinitions: [],
+      hasDeferredTools: false,
+      deferredToolsEnabled: options.deferredToolsEnabled ?? true,
+      subscribeToolsEnabled,
+    });
+    const result = await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([Providers.OPENAI]),
+        isInitialAgent: true,
+      },
+      db,
+    );
+    return new Map((result.toolDefinitions ?? []).map((def) => [def.name, def]));
+  }
+  const NAMES = ['find_subscriptions', 'subscribe', 'unsubscribe'];
+
+  it('adds the tools behind the tool search, for direct calls only', async () => {
+    const tools = await initialize(true);
+    for (const name of NAMES) {
+      expect(tools.get(name)).toMatchObject({ defer_loading: true, allowed_callers: ['direct'] });
+    }
+  });
+
+  it('adds nothing when the capability is off', async () => {
+    const tools = await initialize(false);
+    expect(NAMES.some((name) => tools.has(name))).toBe(false);
+  });
+
+  it('loads them at once where the agent asks for it or nothing can be deferred', async () => {
+    const chosen = await initialize(true, {
+      tool_options: { subscribe: { defer_loading: false } },
+    });
+    expect(chosen.get('subscribe')?.defer_loading).not.toBe(true);
+    const plain = await initialize(true, { deferredToolsEnabled: false });
+    expect(plain.get('subscribe')?.defer_loading).not.toBe(true);
   });
 });
 

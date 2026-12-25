@@ -96,6 +96,7 @@ import { CallArgs, writesArgs } from '~/stream/internal/args';
 import { createToolTimingTracker } from '~/agents/toolTiming';
 import { parseRunTrigger } from '~/agents/authority/trigger';
 import { retryRedisFinalization } from '../redisOutage';
+import { parseA2APausedTasks } from '~/agents/a2a/run';
 import { reconnectOnReadonly } from '~/cache/recovery';
 import { evalScript } from '~/cache/redisScript';
 
@@ -4932,6 +4933,7 @@ export class RedisJobStore implements IJobStoreV2 {
     options?: { durableOnly?: boolean },
   ): Promise<{
     content: Agents.MessageContentComplex[];
+    slots?: Agents.MessageContentComplex[];
     reconstructedEventCount?: number;
     durableEventCount?: number;
     frontier?: ChunkFrontier;
@@ -5241,15 +5243,18 @@ export class RedisJobStore implements IJobStoreV2 {
 
     // Filter out undefined entries
     const filtered: Agents.MessageContentComplex[] = [];
-    for (const part of contentParts) {
+    const slots: Agents.MessageContentComplex[] = [];
+    contentParts.forEach((part, index) => {
       if (part !== undefined) {
         filtered.push(part);
+        slots[index] = part;
       }
-    }
+    });
 
     const frontier = readChunkFrontier(chunks);
     return {
       content: filtered,
+      slots,
       attachments,
       ...(argsStamped && { writtenArgs: callArgs.written }),
       ...(frontier != null && { frontier }),
@@ -6483,6 +6488,7 @@ export class RedisJobStore implements IJobStoreV2 {
       contextUsage: data.contextUsage || undefined,
       tokenUsage: data.tokenUsage || undefined,
       pendingAction: this.parsePendingAction(data.pendingAction),
+      a2aPausedTasks: parseA2APausedTasks(data.a2aPausedTasks),
       resolvedAskUserQuestions: this.parseResolvedAskUserQuestions(data.resolvedAskUserQuestions),
       resolvedToolApprovals: parseResolvedToolApprovals(data.resolvedToolApprovals),
       pendingActionId: data.pendingActionId || undefined,

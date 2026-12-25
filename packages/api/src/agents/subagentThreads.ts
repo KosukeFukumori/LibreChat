@@ -64,6 +64,7 @@ import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
 import type { HostSubagentTaskConfig } from './subagentDelivery';
 import type { ActivitySnapshot, ActivityTree } from './digest';
 import type { AppliedSubagentSteer } from './activity';
+import type { TurnUsage } from '~/insights/record';
 import type { AgentUsage } from '~/insights/runs';
 import {
   SubagentPublicRecorder,
@@ -95,6 +96,7 @@ import { WorkspaceToolHttpError } from '~/code/workspace';
 import { retainMCPRequestContext } from '~/mcp/request';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { recordPayload } from '~/telemetry/memory';
+import { settleSubagent } from '~/insights/tools';
 import { InMemoryEventTransport } from '~/stream';
 import { aggregateEmittedUsage } from './usage';
 import { omitEnclosures } from './enclosure';
@@ -224,6 +226,7 @@ interface PreparedThread {
 
 interface HostSubagentTaskStartRequest extends SubagentTaskStartRequest {
   agentUsage?: AgentUsage;
+  turnUsage?: TurnUsage;
   requestScopedConnections?: RequestScopedMCPConnectionStore;
   scheduleMCPIdentity?: ScheduledMCPIdentity | null;
   trigger?: RunTrigger;
@@ -1732,6 +1735,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     let started: SubagentTaskStartResult;
     const releaseUsage = (request as HostSubagentTaskStartRequest).agentUsage?.hold();
     let executionStarted = false;
+    let childStarted = false;
     let releaseContext: (() => void) | undefined;
     try {
       if (context) releaseContext = retainMCPRequestContext(context);
@@ -2011,9 +2015,10 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
                   canDispatchDetached: () => (completed || ownsLease()) && canDetach(),
                 },
                 () =>
-                  runWithDetachedSubagentUsage(detachedUsage, () =>
-                    request.run(activityRuntime, preparedThread.initialMessages),
-                  ),
+                  runWithDetachedSubagentUsage(detachedUsage, () => {
+                    childStarted = true;
+                    return request.run(activityRuntime, preparedThread.initialMessages);
+                  }),
               );
               if (runtime.signal.aborted) {
                 throw runtime.signal.reason ?? new Error('Subagent task was cancelled.');
@@ -2160,6 +2165,10 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
             () => undefined,
           );
           lease.execution = settlement;
+          settleSubagent((request as HostSubagentTaskStartRequest).turnUsage, execution, {
+            signal: runtime.signal,
+            started: () => childStarted,
+          });
           if (!releaseContext && !releaseUsage) return execution;
           return execution.finally(() => {
             releaseUsage?.();
@@ -4441,10 +4450,16 @@ function completionWakeupStore(
   completionWakeups = true,
   trigger?: RunTrigger,
   agentUsage?: AgentUsage,
+  turnUsage?: TurnUsage,
 ): CompletionWakeupStore {
   const captured = identity && Object.freeze(structuredClone(identity));
   const cacheable =
-    !agentUsage && !captured && !trigger && !requestScopedConnections && completionWakeups;
+    !agentUsage &&
+    !turnUsage &&
+    !captured &&
+    !trigger &&
+    !requestScopedConnections &&
+    completionWakeups;
   const existing = cacheable ? completionWakeupStores.get(store) : undefined;
   if (existing != null) {
     return existing;
@@ -4455,6 +4470,7 @@ function completionWakeupStore(
       const hostRequest: HostSubagentTaskStartRequest = {
         ...request,
         agentUsage,
+        turnUsage,
         completionDelivery: completionWakeups ? SUBAGENT_COMPLETION_DELIVERY : undefined,
         requestScopedConnections,
         scheduleMCPIdentity: captured ?? null,
@@ -4485,6 +4501,7 @@ export function buildSubagentThreadTaskConfig(
   options: {
     completionWakeups?: boolean;
     agentUsage?: AgentUsage;
+    turnUsage?: TurnUsage;
     scheduleMCPIdentity?: ScheduledMCPIdentity;
     requestScopedConnections?: RequestScopedMCPConnectionStore;
     /** The context the host built for this run. Its tasks keep the run's trigger from it. */
@@ -4492,7 +4509,10 @@ export function buildSubagentThreadTaskConfig(
   } = {},
 ): HostSubagentTaskConfig {
   const taskStore =
-    options.completionWakeups === true || options.requestScopedConnections || options.agentUsage
+    options.completionWakeups === true ||
+    options.requestScopedConnections ||
+    options.agentUsage ||
+    options.turnUsage
       ? completionWakeupStore(
           store,
           options.scheduleMCPIdentity,
@@ -4500,6 +4520,7 @@ export function buildSubagentThreadTaskConfig(
           options.completionWakeups === true,
           captureTrigger(options.runContext),
           options.agentUsage,
+          options.turnUsage,
         )
       : store;
   return {

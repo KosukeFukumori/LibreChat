@@ -39,6 +39,10 @@ export interface BuildCatalogInputs {
     agentBuilder: boolean;
     /** `ARTIFACTS.USE`, which the artifact library card needs on top of its capability. */
     artifacts: boolean;
+    /** `SCHEDULES.USE`, which the schedule card needs on top of its capability. */
+    schedules: boolean;
+    /** `AGENT_EVENTS.USE`, which the subscriptions card needs on top of its capability. */
+    events: boolean;
   };
   /**
    * Id of the signed-in user. When provided, skills authored by this user are
@@ -211,6 +215,26 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
       iconKey: 'artifact_tools',
       name: 'com_ui_artifact_library',
       description: 'com_agents_artifact_library_info',
+    });
+  }
+
+  if (enabled.has(AgentCapabilities.schedule) && inputs.permissions.schedules) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.schedule,
+      iconKey: 'schedule',
+      name: 'com_agents_schedule',
+      description: 'com_agents_schedule_info',
+    });
+  }
+
+  if (enabled.has(AgentCapabilities.subscribe) && inputs.permissions.events) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.subscribe,
+      iconKey: 'subscribe',
+      name: 'com_agents_subscribe',
+      description: 'com_agents_subscribe_info',
     });
   }
 

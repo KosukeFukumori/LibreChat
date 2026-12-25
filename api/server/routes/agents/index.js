@@ -4,6 +4,7 @@ const {
   agentStartupTelemetryMiddleware,
   isEnabled,
   GenerationJobManager,
+  createActiveJobsHandler,
   handleQueuedCompactionRequest,
   createBackgroundChildAbortGuard,
   TERMINAL_PUBLICATION_RECONNECT_ERROR,
@@ -40,6 +41,7 @@ const {
   attachReplayStream,
   closeReconnectableStream,
   toClientResumeState,
+  rejectImageArea,
 } = require('@librechat/api');
 const {
   bindProtectedTelemetry,
@@ -75,7 +77,7 @@ const {
   getServerGenerationProtocol,
   negotiateExistingGenerationProtocol,
 } = require('~/server/controllers/agents/protocol');
-const { getFiles, getConvoCodeApprovalMode } = require('~/models');
+const { getFiles, getConvoCodeApprovalMode, getScheduledChat } = require('~/models');
 const stop = require('~/server/services/Agents/stop');
 const responses = require('./responses');
 const a2a = require('./a2a');
@@ -457,17 +459,15 @@ router.get('/chat/stream/:streamId', rejectPrivateScheduleStream, async (req, re
 
 /**
  * @route GET /chat/active
- * @desc Get all active generation job IDs for the current user
+ * @desc Get all active generation job IDs for the current user; with `?scheduled=<conversationId>`
+ * also what schedules plan for that chat
  * @access Private
- * @returns { activeJobIds: string[] }
+ * @returns { activeJobIds: string[], scheduled?: TScheduledChat }
  */
-router.get('/chat/active', async (req, res) => {
-  const activeJobIds = await GenerationJobManager.getActiveJobIdsForUser(
-    req.user.id,
-    req.user.tenantId,
-  );
-  res.json({ activeJobIds });
-});
+router.get(
+  '/chat/active',
+  createActiveJobsHandler({ jobs: GenerationJobManager, getScheduledChat }),
+);
 
 /**
  * @route GET /chat/status/:conversationId
@@ -810,6 +810,7 @@ router.post(
 router.post(
   '/chat/steer',
   chatConfigMiddleware,
+  rejectImageArea,
   rejectProtectedAssistantSteer,
   ...steerLimiters,
   createMessageFilterPii({
@@ -832,6 +833,7 @@ router.post(
 router.post(
   '/chat/steer/deliver',
   chatConfigMiddleware,
+  rejectImageArea,
   rejectProtectedAssistantSteer,
   ...steerLimiters,
   createMessageFilterPii({
@@ -874,6 +876,7 @@ router.post(
 router.post(
   '/chat/queued-turns',
   chatConfigMiddleware,
+  rejectImageArea,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
@@ -887,6 +890,7 @@ router.post(
 router.post(
   ['/chat/queued-turns/v2', '/chat/queued-turns/v3'],
   chatConfigMiddleware,
+  rejectImageArea,
   ...steerLimiters,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,

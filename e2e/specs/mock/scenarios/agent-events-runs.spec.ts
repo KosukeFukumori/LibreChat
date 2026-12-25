@@ -109,7 +109,9 @@ test.describe('agent events that start runs', () => {
     await expect(page.getByText(`E2E watch called for ${outside}`).first()).toBeVisible();
     await sendMessageAndWaitForCompletion(page, `Follow this one. E2E_WATCH:${item}`);
     await expect(page.getByText(`E2E watch called for ${item}`).first()).toBeVisible();
-    const follows = page.getByRole('list', { name: 'Pull requests this conversation follows' });
+    const follows = page.getByRole('list', {
+      name: 'Pull requests and issues this conversation follows',
+    });
     await expect(follows).toContainText(`Watching ${item}`);
     await expect(follows.getByRole('listitem')).toHaveCount(1);
     const conversations = await conversationIds(staged.userId);
@@ -408,7 +410,7 @@ test.describe('agent events that start runs', () => {
     /** Nothing has arrived, and the deployment can record a run: no notice about an upgrade. */
     expect((await listSubscriptions(request, token, staged.agent.id)).recorded).not.toBe(false);
     let editor = await openAgentEventEditor(page, staged.agent.name);
-    await expect(editor.getByText('No event has arrived yet.')).toBeVisible();
+    await expect(editor.getByText('No event has arrived yet')).toBeVisible();
     await expect(editor.getByText('Events cannot start runs on this deployment')).toHaveCount(0);
 
     /** An event that runs to the end. */
@@ -481,7 +483,7 @@ test.describe('agent events that start runs', () => {
     await page.goto(`/c/${encodeURIComponent(started)}`);
     await expect(page.getByText(EVENT_REPLY, { exact: true })).toHaveCount(2);
     await expect(
-      page.getByRole('list', { name: 'Pull requests this conversation follows' }),
+      page.getByRole('list', { name: 'Pull requests and issues this conversation follows' }),
     ).toContainText(`Watching ${item}`);
   });
 });

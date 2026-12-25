@@ -2,10 +2,11 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TSchedule } from 'librechat-data-provider';
 import { useLocalize, useClockFormat, useWeekStart } from '~/hooks';
+import { resultWords } from '~/components/Automations/results';
 import { useGetAgentByIdQuery } from '~/data-provider';
 import { useAgentsMapContext } from '~/Providers';
 import { getMessageTimestamp } from '~/utils';
-import { describeCadence } from './cadence';
+import { describeSchedule } from './cadence';
 
 /** What a schedule reads as to its owner: who runs it, how often and when next. One
  *  derivation, so a list row and the page that opens from it cannot disagree. */
@@ -21,17 +22,15 @@ export default function useScheduleView(schedule: TSchedule) {
   });
   const agentName = mappedAgent?.name || fetchedAgent?.name || schedule.agent_id;
 
-  const cadenceText = describeCadence(
-    schedule.cadence,
-    localize,
-    i18n.language,
-    hour12,
-    weekStartsOn,
-  );
+  const cadenceText = describeSchedule(schedule, localize, i18n.language, hour12, weekStartsOn);
 
   const nextRun = useMemo(() => {
     if (!schedule.enabled || schedule.nextRunAt == null) {
       return null;
+    }
+    if (schedule.waiting) {
+      const waiting = localize(resultWords.waiting);
+      return { relative: waiting, full: waiting };
     }
     const timestamp = getMessageTimestamp(schedule.nextRunAt, i18n.language, hour12);
     if (!timestamp) {
@@ -41,7 +40,7 @@ export default function useScheduleView(schedule: TSchedule) {
       relative: timestamp.relative,
       full: localize('com_ui_schedule_next_run', { time: timestamp.relative }),
     };
-  }, [schedule.enabled, schedule.nextRunAt, i18n.language, hour12, localize]);
+  }, [schedule.enabled, schedule.waiting, schedule.nextRunAt, i18n.language, hour12, localize]);
 
   return { agentName, cadenceText, nextRun, agentsMap };
 }

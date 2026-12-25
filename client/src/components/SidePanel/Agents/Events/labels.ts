@@ -7,13 +7,15 @@ import type {
   ConditionOp,
   ScheduleRunStatus,
   SubscriptionActors,
+  Subscription,
   AgentEventType,
   RunGrantView,
   SubscriptionRun,
   SubscriptionRunReply,
+  WatchPause,
 } from 'librechat-data-provider';
 import type { TranslationKeys } from '~/hooks';
-import { passedReason, resultWords } from '~/components/Automations/results';
+import { passedReason, passedReasonLabels, resultWords } from '~/components/Automations/results';
 import { hookRefusal, needLabels } from '~/components/Events/needs';
 
 /**
@@ -79,6 +81,16 @@ export const eventLabels: Record<AgentEventType, TranslationKeys> = {
   'linear.comment.create': 'com_ui_events_type_issue_comment',
   'linear.agent_session.created': 'com_ui_events_type_session_created',
   'linear.agent_session.prompted': 'com_ui_events_type_session_prompted',
+};
+
+/** Why a followed item brings a chat nothing for now, as its owner reads it. */
+export const watchPauses: Record<WatchPause, TranslationKeys> = {
+  subscription_off: 'com_ui_events_watch_paused_off',
+  watching_off: 'com_ui_events_watch_paused_watching',
+  unbound: 'com_ui_events_watch_paused_unbound',
+  access_lost: 'com_ui_events_watch_paused_access',
+  account_unlinked: 'com_ui_events_watch_paused_unlinked',
+  account_unset: 'com_ui_events_watch_paused_unset',
 };
 
 /** Each filter dimension's field, as an owner reads it. */
@@ -192,6 +204,17 @@ export const grantLabels: Partial<Record<RunGrantView['state'], TranslationKeys>
 };
 
 /**
+ * Whether a subscription runs without tools as someone approved: the agent set it up from a
+ * chat, and nobody has allowed any since. That is no fault to warn about.
+ */
+export function runsAsApproved(
+  { madeBy }: Pick<Subscription, 'madeBy'>,
+  state: RunGrantView['state'] | undefined,
+): boolean {
+  return madeBy === 'agent' && state === 'missing';
+}
+
+/**
  * The same for one grant read in full. An agent with nothing to allow runs as it is, so a
  * grant it lacks is not a warning.
  */
@@ -234,7 +257,7 @@ export const CHAT_RUNS: ReadonlySet<ScheduleRunStatus> = new Set([
 /** What happened to an event, as its subscription's activity names it. */
 export const outcomeLabels: Record<EventActivityOutcome, TranslationKeys> = {
   pending: 'com_ui_events_activity_pending',
-  queued: 'com_ui_events_activity_queued',
+  queued: resultWords.waiting,
   duplicate: 'com_ui_events_activity_duplicate',
   skipped: 'com_ui_events_activity_skipped',
   failed: 'com_ui_events_activity_failed',
@@ -259,10 +282,13 @@ export const skipLabels: Record<string, TranslationKeys> = {
   installation: 'com_ui_events_skip_installation',
   watch: 'com_ui_events_skip_watch',
   unavailable: 'com_ui_events_skip_unavailable',
+  queue_full: 'com_ui_events_skip_queue_full',
 };
 
 export const reasonLabels: Record<string, TranslationKeys> = {
   binding_mismatch: 'com_ui_events_reason_changed',
+  changed: 'com_ui_events_reason_edited',
+  ...passedReasonLabels,
   project_unavailable: 'com_ui_events_project_unavailable',
   provider_missing: 'com_ui_events_reason_connection',
   rbac_denied: 'com_ui_events_reason_access',
@@ -271,6 +297,18 @@ export const reasonLabels: Record<string, TranslationKeys> = {
   stopped: 'com_ui_events_reason_stopped',
   step_limit: 'com_ui_events_reason_step_limit',
   error_response: 'com_ui_events_reason_error_response',
+  a2a_unavailable: 'com_error_a2a_unavailable',
+  a2a_task_failed: 'com_error_a2a_task_failed',
+  a2a_rejected: 'com_error_a2a_rejected',
+  a2a_too_large: 'com_error_a2a_too_large',
+  a2a_files_unsupported: 'com_error_a2a_files_unsupported',
+  a2a_question_unsupported: 'com_error_a2a_question_unsupported',
+  a2a_history_unsupported: 'com_error_a2a_history_unsupported',
+  sdk_runtime_forbidden: 'com_error_sdk_runtime_forbidden',
+  sdk_runtime_unavailable: 'com_error_sdk_runtime_unavailable',
+  sdk_runtime_invalid: 'com_error_sdk_runtime_invalid',
+  sdk_runtime_tools_unsupported: 'com_error_sdk_runtime_tools_unsupported',
+  sdk_runtime_composition_unsupported: 'com_error_sdk_runtime_composition_unsupported',
 };
 
 /** Why a run went without its agent's tools, by the server's code. */
@@ -282,19 +320,32 @@ const withheldLabels: Record<string, TranslationKeys> = {
   rbac_denied: 'com_ui_events_withheld_access',
 };
 
-type RanRun = Pick<SubscriptionRun, 'status' | 'reason' | 'withheld'>;
+type RanRun = Pick<SubscriptionRun, 'status' | 'reason' | 'stopped' | 'withheld'>;
+
+/** Whether a run was passed over with nothing wrong: its automation was edited after the event,
+ *  or the run before it was still waiting. */
+export const wasSkipped = ({ status, reason }: RanRun): boolean =>
+  (status === 'refused' && reason === 'changed') || reason === 'previous_waiting';
 
 /** Whether a run finished, but without tools its agent has: never shown as one that just ran. */
 export const ranWithoutTools = ({ status, withheld }: RanRun): boolean =>
   status === 'success' && withheld != null;
 
-/** An event run's result, in the words every list of runs uses. */
-export const runLabel = (run: RanRun): TranslationKeys =>
-  ranWithoutTools(run) ? resultWords.withoutTools : activityRunLabels[run.status];
+/** A run's result, in the words every list of runs uses. */
+export const runLabel = (run: RanRun): TranslationKeys => {
+  if (run.stopped) return resultWords.stopped;
+  if (wasSkipped(run)) return resultWords.skipped;
+  return ranWithoutTools(run) ? resultWords.withoutTools : activityRunLabels[run.status];
+};
 
 /** Why a run ended as it did, or went without tools, where the server's code has words. */
-export const runReason = ({ status, reason, withheld }: RanRun): TranslationKeys | undefined =>
-  (reason != null ? reasonLabels[reason] : undefined) ??
+export const runReason = ({
+  status,
+  reason,
+  stopped,
+  withheld,
+}: RanRun): TranslationKeys | undefined =>
+  (reason != null && !stopped ? reasonLabels[reason] : undefined) ??
   (withheld != null ? withheldLabels[withheld] : undefined) ??
   passedReason({ status });
 

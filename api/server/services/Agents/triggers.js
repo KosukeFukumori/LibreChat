@@ -3,6 +3,8 @@ const {
   createSessionStartAuthorization,
   createSessionRunBudgetReader,
   isEnabled,
+  onPlaceFreed,
+  bindEventRunSettings,
   createManualActivity,
   createDeadLetters,
   createCheckpointDeletionReclaimer,
@@ -75,6 +77,7 @@ const backgroundToolCompletionAdapter = createBackgroundToolCompletionWakeupReso
 const watchContinueAdapter = createWatchContinueResolver({
   watches: createWatches(mongoose),
   subscriptions,
+  people: { allowed: (...args) => require('../Events/people').allowed(...args) },
   getMessages: methods.getMessages,
   recovery: {
     runs: createTriggerRuns(mongoose),
@@ -84,6 +87,7 @@ const watchContinueAdapter = createWatchContinueResolver({
     getEpoch: (id) => GenerationJobManager.getGenerationEpoch(id),
   },
   getGenerationJob: (conversationId) => GenerationJobManager.getJob(conversationId),
+  getLast: methods.getLastAgentTriggerLaneDelivery,
 });
 const eventActorAdapter = createAgentEventContinueResolver({
   methods,
@@ -133,6 +137,10 @@ service = createAgentTriggerService({
   skipForBalance: (...args) => require('../Events/subject').skipForBalance(...args),
   settleGivenUp: (...args) => require('../Events/subject').giveUp(...args),
   authorizeKey: (...args) => require('../Responses').authorizeKey(...args),
+  subscribePlaceFreed: (listener) => onPlaceFreed(listener),
+  getEventRuns: bindEventRunSettings((options) =>
+    require('~/server/services/Config/app').getAppConfig(options),
+  ),
   reclaimCheckpointDeletions: createCheckpointDeletionReclaimer((userId, tenantId) =>
     GenerationJobManager.getAccountCleanupJobIdsForUser(userId, tenantId),
   ),
