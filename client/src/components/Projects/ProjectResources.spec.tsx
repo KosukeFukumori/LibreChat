@@ -272,7 +272,7 @@ describe('ProjectResources', () => {
     fireEvent.change(input, { target: { files: [new File(['x'], 'reference.txt')] } });
     expect(screen.getByText('Processing')).toBeInTheDocument();
 
-    /* 「常に渡す」で追加するファイルは、検索用に登録しない。 */
+    /* 既定（「必要なときに読む」）で追加するファイルは、検索用に登録しない。 */
     const formData = mockUploadMutateAsync.mock.calls[0][0] as FormData;
     expect(formData.get('tool_resource')).toBeNull();
 
@@ -895,7 +895,7 @@ describe('ProjectResources', () => {
     };
 
     it('can be the default, with or without File Search', async () => {
-      renderResources();
+      renderResources('context');
       const user = userEvent.setup();
       await user.click(screen.getByRole('combobox', { name: 'Default for files' }));
       expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual([
@@ -1073,7 +1073,7 @@ describe('ProjectResources', () => {
 
     it('says so when the default could not be changed', async () => {
       mockUpdateDefaultMutateAsync.mockRejectedValueOnce(new Error('down'));
-      renderResources();
+      renderResources('context');
       const user = userEvent.setup();
       await user.click(screen.getByRole('combobox', { name: 'Default for files' }));
       await user.click(screen.getByRole('option', { name: 'Read when needed' }));

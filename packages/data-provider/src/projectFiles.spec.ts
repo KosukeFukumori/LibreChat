@@ -20,9 +20,9 @@ describe('project file modes', () => {
     expect(getProjectFileMode({}, 'a')).toBe('search');
   });
 
-  it('takes "context" as the default until one is chosen', () => {
-    expect(getProjectDefaultFileMode({})).toBe('context');
-    expect(getProjectDefaultFileMode({ default_file_mode: 'read' })).toBe('read');
+  it('takes "read" as the default until one is chosen', () => {
+    expect(getProjectDefaultFileMode({})).toBe('read');
+    expect(getProjectDefaultFileMode({ default_file_mode: 'context' })).toBe('context');
   });
 
   it('picks the preferred mode, or the first one the file can use', () => {

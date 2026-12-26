@@ -1741,7 +1741,7 @@ describe('project file modes', () => {
     expect(marked.map((file) => String(file.user))).toEqual([other]);
 
     const back = await methods.setChatProjectFileModes(owner, projectId, ['same-id'], 'default');
-    expect(back).toMatchObject({ context_file_ids: ['same-id'], default_file_ids: ['same-id'] });
+    expect(back).toMatchObject({ read_file_ids: ['same-id'], default_file_ids: ['same-id'] });
   });
 
   it('drops a removed file from context_file_ids too', async () => {
@@ -1799,25 +1799,27 @@ describe('project file modes', () => {
     const follow = (projectId: string, fileId: string, adder = owner) =>
       methods.addChatProjectFile(owner, projectId, fileId, undefined, adder, 'default');
 
-    it('are "context" until a default is chosen, and move with it', async () => {
+    it('are "read" until a default is chosen, and move with it', async () => {
       const projectId = await newProject();
       await upload('a');
       await upload('own');
-      await methods.addChatProjectFile(owner, projectId, 'own', undefined, undefined, 'context');
+      await methods.addChatProjectFile(owner, projectId, 'own', undefined, undefined, 'read');
       expect(await follow(projectId, 'a')).toMatchObject({
-        context_file_ids: ['own', 'a'],
+        read_file_ids: ['own', 'a'],
         default_file_ids: ['a'],
       });
 
-      expect(await methods.setChatProjectDefaultFileMode(owner, projectId, 'read')).toMatchObject({
-        default_file_mode: 'read',
-        context_file_ids: ['own'],
-        read_file_ids: ['a'],
+      expect(
+        await methods.setChatProjectDefaultFileMode(owner, projectId, 'context'),
+      ).toMatchObject({
+        default_file_mode: 'context',
+        read_file_ids: ['own'],
+        context_file_ids: ['a'],
         default_file_ids: ['a'],
       });
 
       await upload('b');
-      expect((await follow(projectId, 'b'))?.read_file_ids).toEqual(['a', 'b']);
+      expect((await follow(projectId, 'b'))?.context_file_ids).toEqual(['a', 'b']);
     });
 
     it('are marked for lazy indexing when the default is "search"', async () => {
@@ -1837,7 +1839,7 @@ describe('project file modes', () => {
       await upload('deck', { type: PPTX });
       await upload('photo', { type: 'image/png' });
       await follow(projectId, 'deck');
-      expect((await follow(projectId, 'photo'))?.context_file_ids).toEqual(['photo']);
+      expect((await follow(projectId, 'photo'))?.read_file_ids).toEqual(['photo']);
 
       const searched = await methods.setChatProjectDefaultFileMode(owner, projectId, 'search');
       expect(searched?.context_file_ids).toEqual(['photo']);
@@ -1880,11 +1882,12 @@ describe('project file modes', () => {
       jest
         .spyOn(File, 'updateOne')
         .mockImplementationOnce(((...args: never[]) =>
-          ChatProject.updateOne({ _id: projectId }, { $set: { default_file_mode: 'read' } }).then(
-            () => (updateOne as (...rest: never[]) => unknown)(...args),
-          )) as never);
+          ChatProject.updateOne(
+            { _id: projectId },
+            { $set: { default_file_mode: 'context' } },
+          ).then(() => (updateOne as (...rest: never[]) => unknown)(...args))) as never);
       expect(await follow(projectId, 'a')).toMatchObject({
-        read_file_ids: ['a'],
+        context_file_ids: ['a'],
         default_file_ids: ['a'],
       });
     });
@@ -1901,27 +1904,27 @@ describe('project file modes', () => {
         query.lean = (() => follow(projectId, 'late').then(() => lean())) as never;
         return query;
       }) as never);
-      const project = await methods.setChatProjectDefaultFileMode(owner, projectId, 'read');
-      expect(project?.context_file_ids).toEqual([]);
-      expect([...(project?.read_file_ids ?? [])].sort()).toEqual(['a', 'late']);
+      const project = await methods.setChatProjectDefaultFileMode(owner, projectId, 'context');
+      expect(project?.read_file_ids).toEqual([]);
+      expect([...(project?.context_file_ids ?? [])].sort()).toEqual(['a', 'late']);
     });
 
     it('take the new default when it changes while they return to it', async () => {
       const projectId = await newProject();
       await upload('a');
-      await methods.addChatProjectFile(owner, projectId, 'a', undefined, undefined, 'context');
+      await methods.addChatProjectFile(owner, projectId, 'a', undefined, undefined, 'read');
       const find = File.find.bind(File);
       jest.spyOn(File, 'find').mockImplementationOnce(((...args: never[]) => {
         const query = (find as (...rest: never[]) => ReturnType<typeof File.find>)(...args);
         const lean = query.lean.bind(query);
         query.lean = (() =>
           methods
-            .setChatProjectDefaultFileMode(owner, projectId, 'read')
+            .setChatProjectDefaultFileMode(owner, projectId, 'context')
             .then(() => lean())) as never;
         return query;
       }) as never);
       const project = await methods.setChatProjectFileModes(owner, projectId, ['a'], 'default');
-      expect(project).toMatchObject({ context_file_ids: [], read_file_ids: ['a'] });
+      expect(project).toMatchObject({ read_file_ids: [], context_file_ids: ['a'] });
     });
 
     it('leave the revision alone when there are none', async () => {

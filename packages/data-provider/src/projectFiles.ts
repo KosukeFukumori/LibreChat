@@ -108,11 +108,11 @@ export function getProjectFileMode(
   return project.read_file_ids?.includes(fileId) === true ? 'read' : 'search';
 }
 
-/** プロジェクトの既定の渡し方。選んだことがなければ「常に渡す」。 */
+/** プロジェクトの既定の渡し方。選んだことがなければ「必要なときに読む」。 */
 export function getProjectDefaultFileMode(project: {
   default_file_mode?: TChatProjectFileMode | null;
 }): TChatProjectFileMode {
-  return project.default_file_mode ?? 'context';
+  return project.default_file_mode ?? 'read';
 }
 
 /**

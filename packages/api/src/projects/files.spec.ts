@@ -492,11 +492,11 @@ describe('the mode of a project file', () => {
     const projectId = await withBoth();
     const both = ['of-owner', 'of-editor'];
 
-    const read = await change(user, projectId, both);
-    expect(read.statusCode).toBe(200);
-    expect(read.body).toMatchObject({ read_file_ids: both });
+    const context = await change(user, projectId, both, 'context');
+    expect(context.statusCode).toBe(200);
+    expect(context.body).toMatchObject({ context_file_ids: both });
     const followed = await change(user, projectId, both, 'default');
-    expect(followed.body).toMatchObject({ context_file_ids: both, default_file_ids: both });
+    expect(followed.body).toMatchObject({ read_file_ids: both, default_file_ids: both });
   });
 
   it('tells an editor nothing about the chats of the owner', async () => {
