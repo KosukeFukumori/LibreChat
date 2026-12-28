@@ -9,10 +9,10 @@ import {
   selectMockEndpoint,
   sendMessage,
 } from '../helpers';
+import { closeContext, expect, test } from '../fixtures';
 import { deleteConversations, withMongo } from '../db';
 import { getE2EUser } from '../../../setup/user';
 import cleanupUser from '../../../setup/cleanupUser';
-import { expect, test } from '../fixtures';
 
 test.describe.configure({ timeout: 120_000 });
 
@@ -379,6 +379,9 @@ test.describe('chat list properties menu', () => {
     if (!sidebarWaitsForConfig) {
       await openEndpointFacet();
       await expect(endpoints.first()).toHaveAttribute('aria-disabled', 'true');
+      /* A disabled row needs a forced click, which would not wait for the opening menu to stand
+       * still and could land on the next row. The hover waits for that. */
+      await endpoints.first().hover();
       await endpoints.first().click({ force: true });
       await expect(endpoints.first()).toHaveAttribute('aria-checked', 'false');
 
@@ -566,7 +569,7 @@ test.describe('chat list properties menu', () => {
       await expect(trigger(page)).toHaveAttribute('aria-label', 'Filter and sort chats');
       await expect(trigger(page)).toHaveAttribute('aria-pressed', 'false');
     } finally {
-      await context.close().catch(() => undefined);
+      await closeContext(context).catch(() => undefined);
       await cleanupUser(user);
     }
   });
@@ -742,7 +745,7 @@ test.describe('chat list properties menu', () => {
 
       expect(tagRequests).toBe(settledRequests);
     } finally {
-      await context.close().catch(() => undefined);
+      await closeContext(context).catch(() => undefined);
       await cleanupUser(user);
       await withMongo((db) => db.collection('roles').deleteOne({ name: roleName }));
     }

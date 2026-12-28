@@ -1,19 +1,22 @@
-import { UNKNOWN_TOOL } from 'librechat-data-provider';
 import { Constants, GraphEvents, createToolSearch } from '@librechat/agents';
+import { StepEvents, ContentTypes, UNKNOWN_TOOL } from 'librechat-data-provider';
 import type {
   EventHandler,
   ToolCallRequest,
   ToolExecuteResult,
   ToolExecuteBatchRequest,
 } from '@librechat/agents';
-import type { ToolExecuteOptions } from '~/agents/handlers';
+import type { ToolRating, TMessageContentParts } from 'librechat-data-provider';
+import type { SkillHost, ToolExecuteOptions } from '~/agents/handlers';
+import type { ToolRater } from '~/agents/rating/rater';
 import { createMemoryTool, createDeleteMemoryTool } from '~/agents/memory';
 import { createAttachedWorkspaceBashTool } from '~/code/command';
 import { SteerToolInterrupt } from '~/agents/steering/tools';
 import { createToolExecuteHandler } from '~/agents/handlers';
 import { WorkspaceToolHttpError } from '~/code/workspace';
-import { countSubagents, settleSubagent } from './tools';
+import { reportCauses, settleSubagent } from './tools';
 import { createBatchLoader } from '~/agents/batch';
+import { stampToolRating } from './rating';
 import { createTurnUsage } from './record';
 
 const later = () => new Promise((resolve) => setImmediate(resolve));
@@ -32,9 +35,21 @@ function recorder(isResume = false, write = jest.fn().mockResolvedValue(undefine
     await later();
     return write.mock.calls
       .flat()
+      .filter(({ kind }) => kind !== 'call')
       .map(({ itemId, uses = 1, cause = 'fine' }) => [itemId, uses, cause].join(' '));
   };
-  return { usage, write, stored };
+  /** The same for the counts of each agent: the agent, the tool, its uses and what went wrong. */
+  const calls = async () => {
+    await later();
+    await later();
+    return write.mock.calls
+      .flat()
+      .filter(({ kind }) => kind === 'call')
+      .map(({ agentId = '-', itemId, uses = 1, cause = 'fine', fault }) =>
+        [agentId, itemId, uses, cause, fault].filter((part) => part != null).join(' '),
+      );
+  };
+  return { usage, write, stored, calls };
 }
 
 type Invoke = (args: unknown, config: { signal?: AbortSignal }) => Promise<object>;
@@ -42,7 +57,8 @@ type Invoke = (args: unknown, config: { signal?: AbortSignal }) => Promise<objec
 function handlerFor(
   usage: ToolExecuteOptions['turnUsage'],
   tools: Record<string, Invoke | object>,
-  options: Partial<ToolExecuteOptions> & { configurable?: Record<string, unknown> } = {},
+  options: Partial<ToolExecuteOptions> &
+    SkillHost & { configurable?: Record<string, unknown> } = {},
 ) {
   const { configurable, ...rest } = options;
   const loadedTools = Object.entries(tools).map(([name, tool]) =>
@@ -101,6 +117,21 @@ describe('how a tool call ended', () => {
     expect((await stored()).sort()).toEqual(['file_search 1 empty', 'lookup 1 fine']);
   });
 
+  it.each([
+    ['web_search', 'Search failed: No key', 'failed'],
+    ['web_search', 'Search failed: Request timed out', 'timeout'],
+    ['web_search', '', 'empty'],
+    ['web_search', '=== Web Results, Turn 0 ===', 'fine'],
+    ['tool_search', 'Tool search failed: Bad pattern', 'failed'],
+    ['lookup', 'Search failed: No key', 'fine'],
+    ['toString', 'Search failed: No key', 'fine'],
+  ])('reads the answer of %s: "%s"', async (name, content, cause) => {
+    const { usage, stored } = recorder();
+    const artifact = { [name]: { organic: [] } };
+    await run(handlerFor(usage, { [name]: returns(content, { artifact }) }), [{ name }]);
+    expect(await stored()).toEqual([`${name} 1 ${cause}`]);
+  });
+
   it('reads what the tool search really answers', async () => {
     const { usage, stored } = recorder();
     const tool = createToolSearch({
@@ -139,7 +170,8 @@ describe('how a tool call ended', () => {
     it('names the tools the agent was given when loading fails', async () => {
       const { usage, stored, write } = recorder();
       const loadTools = loading(() => Promise.reject(new Error('Tracker is down')));
-      await expect(run(handlerFor(usage, {}, { loadTools }), calls)).rejects.toThrow('is down');
+      const results = await run(handlerFor(usage, {}, { loadTools }), calls);
+      expect(results.map((result) => result.status)).toEqual(['error', 'error']);
       const line = ' 1 unstarted';
       expect(await stored()).toEqual([calls[0].name + line, UNKNOWN_TOOL + line]);
       expect(JSON.stringify(write.mock.calls)).not.toContain('secret_words');
@@ -166,6 +198,49 @@ describe('how a tool call ended', () => {
     ]);
     expect(await stored()).toHaveLength(2);
     expect(JSON.stringify(write.mock.calls)).not.toContain('private');
+  });
+
+  it('counts a call for its agent too, in the same write', async () => {
+    const { usage, write, calls } = recorder();
+    const tools = { lookup: returns('Found it'), send: rejects(new Error('Unauthorized')) };
+    const handler = handlerFor(usage, tools);
+    const batch = [{ name: 'lookup' }];
+    await run(handler, batch, { agentId: 'agent_support' });
+    expect(await calls()).toEqual(['agent_support lookup 1 fine']);
+    expect(write).toHaveBeenCalledTimes(1);
+    // A second member of a graph has the same agent, and a chat without a saved agent has none.
+    await run(handler, [{ name: 'send' }], { agentId: 'agent_support____1' });
+    await run(handler, [{ name: 'made up' }], { agentId: 'openAI__a-model___Ann' });
+    expect((await calls()).slice(1)).toEqual([
+      'agent_support send 1 failed auth',
+      `- ${UNKNOWN_TOOL} 1 unstarted`,
+    ]);
+    expect(JSON.stringify(write.mock.calls)).not.toMatch(/a-model|made up|Unauthorized/);
+  });
+
+  it('stores nothing of an error it does not know', async () => {
+    const { usage, write, calls } = recorder();
+    const error = new Error('private-text for ann@example.com in /home/ann/private.txt');
+    await run(
+      handlerFor(usage, { lookup: rejects(error) }),
+      [{ name: 'lookup', args: { q: 'private-args' } }],
+      { agentId: 'agent_support' },
+    );
+    expect(await calls()).toEqual(['agent_support lookup 1 failed other']);
+    const [, call] = write.mock.calls[0];
+    expect(call).toEqual({
+      at: expect.any(Date),
+      kind: 'call',
+      agentId: 'agent_support',
+      itemId: 'lookup',
+      cause: 'failed',
+      fault: 'other',
+      failed: false,
+      userId: 'user-1',
+      secret: 'key',
+      tenantId: undefined,
+      retentionDays: undefined,
+    });
   });
 
   it('gives a call stopped by the user no cause', async () => {
@@ -352,7 +427,7 @@ describe('subagent calls', () => {
     const execute = handlerFor(usage, {});
     const step = jest.fn();
     const update = jest.fn();
-    const handlers = countSubagents(
+    const handlers = reportCauses(
       {
         [GraphEvents.ON_RUN_STEP_COMPLETED]: { handle: step },
         [GraphEvents.ON_SUBAGENT_UPDATE]: { handle: update },
@@ -376,7 +451,7 @@ describe('subagent calls', () => {
     ['Subagent error: Provider unavailable', 'failed'],
   ])('counts "%s" in a stopped run as %s', async (output, expected) => {
     const { usage, stored } = recorder();
-    const handlers = countSubagents(
+    const handlers = reportCauses(
       { [GraphEvents.ON_RUN_STEP_COMPLETED]: { handle: jest.fn() } },
       handlerFor(usage, {}),
       AbortSignal.abort(new SteerToolInterrupt()),
@@ -396,9 +471,187 @@ describe('subagent calls', () => {
     settleSubagent(usage, fails(), { signal: AbortSignal.abort(), started: () => true });
     expect(await stored()).toEqual(['subagent 0 failed', 'subagent 0 unstarted']);
   });
+});
 
-  it('leaves the handlers as they are while usage is off', () => {
-    const handlers = { [GraphEvents.ON_RUN_STEP_COMPLETED]: { handle: jest.fn() } };
-    expect(countSubagents(handlers, handlerFor(undefined, {}))).toBe(handlers);
+/** Usage is not recorded in these runs: the chat shows how a call ended either way. */
+describe('the cause on the event that closes a step', () => {
+  function closing(tools: Record<string, Invoke>) {
+    const execute = handlerFor(undefined, tools);
+    const closed = jest.fn();
+    const update = jest.fn();
+    const handlers = reportCauses(
+      {
+        [GraphEvents.ON_RUN_STEP_COMPLETED]: { handle: jest.fn() },
+        [GraphEvents.ON_RUN_STEP_CLOSED]: { handle: (_event, data) => closed(data) },
+        [GraphEvents.ON_SUBAGENT_UPDATE]: { handle: (_event, data) => update(data) },
+      },
+      execute,
+    )!;
+    const emit = (event: string, data: object) => handlers[event].handle(event, data as never);
+    return { execute, closed, update, emit };
+  }
+
+  it('says why each call gave no result, and nothing for a call that did', async () => {
+    const { execute, closed, emit } = closing({
+      slow: rejects(new Error('Request timed out')),
+      list: returns('[]'),
+      find: returns('Found it'),
+    });
+    const names = ['slow', 'list', 'find', 'nobody_has'];
+    await run(
+      execute,
+      names.map((name) => ({ name, stepId: 'step-' + name })),
+    );
+    for (const name of names) {
+      await emit(GraphEvents.ON_RUN_STEP_CLOSED, { id: 'step-' + name, status: 'completed' });
+    }
+    expect(closed.mock.calls.flat()).toEqual([
+      { id: 'step-slow', status: 'completed', cause: 'timeout' },
+      { id: 'step-list', status: 'completed', cause: 'empty' },
+      { id: 'step-find', status: 'completed' },
+      { id: 'step-nobody_has', status: 'completed', cause: 'unstarted' },
+    ]);
+  });
+
+  it('sends a rating after the close, only for a call that gave a result', async () => {
+    const rater: ToolRater = {
+      rate: jest.fn(async (_call, show) => void show({ verdict: 'yes', probability: 0.97 })),
+      finish: jest.fn(),
+    };
+    const execute = handlerFor(undefined, { find: returns('Found it'), list: returns('[]') });
+    const seen: unknown[] = [];
+    const handle = (event: string, data: unknown) => void seen.push([event, data]);
+    const handlers = reportCauses(
+      {
+        [GraphEvents.ON_RUN_STEP_COMPLETED]: { handle: () => undefined },
+        [GraphEvents.ON_RUN_STEP_CLOSED]: { handle },
+        [StepEvents.ON_TOOL_RATING]: { handle },
+      },
+      execute,
+      undefined,
+      rater,
+    )!;
+    await run(execute, [
+      { name: 'list', stepId: 'step-list' },
+      { name: 'find', stepId: 'step-find' },
+    ]);
+    const close = (id: string) =>
+      handlers[GraphEvents.ON_RUN_STEP_CLOSED].handle(GraphEvents.ON_RUN_STEP_CLOSED, {
+        id,
+      } as never);
+    const call = { name: 'find', args: '{"intent":"Finding it"}', output: 'Found it' };
+    for (const name of ['list', 'find']) {
+      handlers[GraphEvents.ON_RUN_STEP_COMPLETED].handle(GraphEvents.ON_RUN_STEP_COMPLETED, {
+        result: { id: 'step-' + name, tool_call: { ...call, id: 'call-' + name, name } },
+      } as never);
+      await close('step-' + name);
+    }
+    await close('step-find');
+    expect(rater.rate).toHaveBeenCalledTimes(1);
+    expect(rater.rate).toHaveBeenCalledWith(
+      { ...call, id: 'call-find', stepId: 'step-find' },
+      expect.any(Function),
+    );
+    expect(seen.map((entry) => (entry as [string])[0])).toEqual([
+      GraphEvents.ON_RUN_STEP_CLOSED,
+      GraphEvents.ON_RUN_STEP_CLOSED,
+      StepEvents.ON_TOOL_RATING,
+      GraphEvents.ON_RUN_STEP_CLOSED,
+    ]);
+    expect(seen.slice(2, 3)).toEqual([
+      [
+        StepEvents.ON_TOOL_RATING,
+        { id: 'step-find', rating: { verdict: 'yes', probability: 0.97 } },
+      ],
+    ]);
+  });
+
+  it('counts a rating for the agent and the tool of its call', async () => {
+    const { usage, calls, write } = recorder();
+    const rating: ToolRating = { verdict: 'no', probability: 0.1, reason: 'nothing_relevant' };
+    const rater: ToolRater = { rate: async (_call, show) => void show(rating), finish: jest.fn() };
+    const execute = handlerFor(usage, { find: returns('Nothing here') });
+    const handle = () => undefined;
+    const handlers = reportCauses(
+      {
+        [GraphEvents.ON_RUN_STEP_COMPLETED]: { handle },
+        [GraphEvents.ON_RUN_STEP_CLOSED]: { handle },
+        [StepEvents.ON_TOOL_RATING]: { handle },
+      },
+      execute,
+      undefined,
+      rater,
+    )!;
+    const emit = (event: string, data: object) => handlers[event].handle(event, data as never);
+    await run(execute, [{ name: 'find', stepId: 'step-find' }], { agentId: 'agent_support' });
+    /** A subagent's call names no agent here, so its rating is not counted. */
+    for (const name of ['find', Constants.SUBAGENT]) {
+      const tool_call = { id: name, name, args: '{"intent":"Finding it"}', output: 'Nothing here' };
+      await emit(GraphEvents.ON_RUN_STEP_COMPLETED, { result: { id: 'step-' + name, tool_call } });
+      await emit(GraphEvents.ON_RUN_STEP_CLOSED, { id: 'step-' + name });
+    }
+    expect(await calls()).toEqual(['agent_support find 1 fine', 'agent_support find 0 fine']);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0].at(-1)).toMatchObject({
+      agentId: 'agent_support',
+      ratings: { rated: 1, nothing_relevant: 1 },
+    });
+  });
+
+  it.each([
+    ['with its own tools', handlerFor(undefined, {})],
+    ['without tools', undefined],
+  ])('names no event to the SDK that a remote runtime refuses, %s', (_name, execute) => {
+    const handle = () => undefined;
+    const handlers = reportCauses(
+      {
+        [GraphEvents.ON_RUN_STEP_CLOSED]: { handle },
+        [StepEvents.ON_TOOL_RATING]: { handle },
+      },
+      execute,
+    );
+    expect(Object.keys(handlers ?? {})).toEqual([GraphEvents.ON_RUN_STEP_CLOSED]);
+  });
+
+  it('keeps a rating on the part of its call', () => {
+    const call = (id: string): TMessageContentParts => ({
+      type: ContentTypes.TOOL_CALL,
+      tool_call: { id, name: 'find', args: '' },
+    });
+    const contentParts = [call('one'), call('two')];
+    const stepMap = new Map([['step', { index: 1 }]]);
+    stampToolRating({ contentParts, stepMap }, { id: 'step', rating: { verdict: 'yes' } });
+    stampToolRating({ contentParts, stepMap }, { id: 'other', rating: { verdict: 'no' } });
+    expect(contentParts).toEqual([
+      call('one'),
+      {
+        type: 'tool_call',
+        tool_call: { id: 'two', name: 'find', args: '', rating: { verdict: 'yes' } },
+      },
+    ]);
+  });
+
+  it('says nothing for a step that made several calls', async () => {
+    const { execute, closed, emit } = closing({ list: returns('[]') });
+    await run(execute, [
+      { name: 'list', stepId: 'step' },
+      { name: 'list', stepId: 'step' },
+    ]);
+    await emit(GraphEvents.ON_RUN_STEP_CLOSED, { id: 'step', status: 'completed' });
+    expect(closed).toHaveBeenCalledWith({ id: 'step', status: 'completed' });
+  });
+
+  it('says it for a subagent, and for the calls the subagent makes', async () => {
+    const { execute, closed, update, emit } = closing({ list: returns('') });
+    await emit(GraphEvents.ON_RUN_STEP_COMPLETED, {
+      result: { id: 'sub', tool_call: { name: Constants.SUBAGENT, output: 'Task completed' } },
+    });
+    await emit(GraphEvents.ON_RUN_STEP_CLOSED, { id: 'sub' });
+    expect(closed).toHaveBeenCalledWith({ id: 'sub', cause: 'empty' });
+
+    await run(execute, [{ name: 'list', stepId: 'inner' }]);
+    const nested = { phase: 'run_step_closed', subagentRunId: 'child' };
+    await emit(GraphEvents.ON_SUBAGENT_UPDATE, { ...nested, data: { id: 'inner' } });
+    expect(update).toHaveBeenCalledWith({ ...nested, data: { id: 'inner', cause: 'empty' } });
   });
 });

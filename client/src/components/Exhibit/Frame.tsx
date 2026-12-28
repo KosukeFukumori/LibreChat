@@ -3,20 +3,21 @@ import { v4 } from 'uuid';
 import { Button } from '@librechat/client';
 import type { TArtifactFindings } from 'librechat-data-provider';
 import type { ReactNode } from 'react';
-import type { FrameLink, HostContext } from './bridge';
+import type { Fit, FrameLink, HostContext, Marked, MarkLink } from './bridge';
 import type { SlotWords, Slots } from './embed/slots';
+import type { Follow, Places } from './follow';
 import type { AnswerCall } from './live/desk';
 import type { NoticeReason } from './Notice';
 import { buildHostStyleVariables, readHostTheme } from '~/hooks/MCP/styles';
+import { Away, useAway } from '~/components/Away';
 import useLocalize from '~/hooks/useLocalize';
 import { connectSlots } from './embed/slots';
 import { connectFrame } from './bridge';
 import { whenSeen } from './live/desk';
 import LinkDialog from './LinkDialog';
-import { useAway } from './focus';
+import useFollow from './follow';
 import Loading from './Loading';
 import Notice from './Notice';
-import Away from './Away';
 
 type Phase = 'loading' | 'shown' | Extract<NoticeReason, 'failed' | 'expired' | 'silent' | 'busy'>;
 
@@ -66,6 +67,13 @@ export interface FrameProps {
   slots: Slots;
   /** Loads the page again each time it is another number. */
   round?: number;
+  /**
+   * Drawn over the page and below it, while the page is there. It stays when the page is closed to
+   * keep the focus in LibreChat, as somebody may be writing in it.
+   */
+  layer?: (link: MarkLink, isAway: boolean) => ReactNode;
+  /** For a page that a link shows: it goes on only for as long as the link does. */
+  follow?: Follow;
 }
 
 /**
@@ -82,6 +90,8 @@ export default function Frame({
   onCall,
   slots,
   round = 0,
+  layer,
+  follow,
 }: FrameProps) {
   const localize = useLocalize();
   const words = useMemo<SlotWords>(
@@ -97,6 +107,7 @@ export default function Frame({
   const frame = useRef<HTMLIFrameElement>(null);
   const end = useRef<HTMLSpanElement>(null);
   const link = useRef<FrameLink | null>(null);
+  const places = useRef<Places | null>(null);
   const renewed = useRef(false);
   const quietUntil = useRef(0);
   const renewableAt = useRef(0);
@@ -107,6 +118,24 @@ export default function Frame({
   const [isRefused, setRefused] = useState(false);
   const [phase, setPhase] = useState<Phase>('loading');
   const isAway = useAway();
+  const [stage, setStage] = useState<HTMLDivElement | null>(null);
+  const [fit, setFit] = useState<Fit | null>(null);
+  const onMarked = useRef<((answer: Marked) => void) | null>(null);
+  const mark = useMemo<MarkLink | null>(
+    () =>
+      stage && {
+        stage,
+        fit: setFit,
+        send: (question) => link.current?.mark(question),
+        listen: (listener) => {
+          onMarked.current = listener;
+          return () => {
+            onMarked.current = null;
+          };
+        },
+      },
+    [stage],
+  );
 
   const reload = useCallback(async () => {
     const before = latest.current.url;
@@ -141,6 +170,7 @@ export default function Frame({
       }
     };
     let look: number | undefined;
+    let paint = 0;
     /** The last link that was asked for is the one that waits. */
     const onLink = (target: string) => {
       window.clearTimeout(look);
@@ -167,7 +197,7 @@ export default function Frame({
     const { failed, again } = latest.current.words;
     const context = { ...readContext(), places: { failed, again } };
     const { serve } = slots;
-    const places = connectSlots(element, url, context, latest.current.words, {
+    const nested = connectSlots(element, url, context, latest.current.words, {
       ...slots,
       ...(serve && { serve: (member) => answer(serve(member)) }),
       onLink,
@@ -184,10 +214,17 @@ export default function Frame({
       onShown: () => {
         renewed.current = false;
         wasShown.current = true;
-        setPhase('shown');
+        /** The page is there and not painted yet: without the cover, its frame would flash white. */
+        paint = requestAnimationFrame(() => {
+          paint = requestAnimationFrame(() => setPhase('shown'));
+        });
       },
-      onFailed: () => setPhase('failed'),
+      onFailed: () => {
+        cancelAnimationFrame(paint);
+        setPhase('failed');
+      },
       onFindings: (findings) => latest.current.onFindings(findings, renderId),
+      onMarked: (answer) => onMarked.current?.(answer),
       onSilent: (isReachable) => {
         const isExpired = Date.now() > latest.current.expiresAt;
         if (isReachable && !isExpired) {
@@ -206,22 +243,28 @@ export default function Frame({
       onLink,
       onLinkRefused,
     });
+    places.current = nested;
     link.current = {
+      mark: page.mark,
       send(next) {
         page.send({ ...next, places: context.places });
-        places.send(next);
+        nested.send(next);
       },
       close() {
         page.close();
-        places.close();
+        nested.close();
       },
     };
     return () => {
       window.clearTimeout(look);
+      cancelAnimationFrame(paint);
       link.current?.close();
       link.current = null;
+      places.current = null;
     };
   }, [url, attempt, round, isAway, onCall, slots]);
+
+  useFollow(follow, url, places);
 
   useEffect(() => {
     let last = JSON.stringify(readContext());
@@ -254,20 +297,36 @@ export default function Frame({
           {localize('com_ui_exhibit_skip')}
         </button>
       )}
-      {isAway ? (
-        <Away />
-      ) : (
-        <iframe
-          key={`${attempt}:${round}:${url}`}
-          ref={frame}
-          src={url}
-          title={title}
-          referrerPolicy="no-referrer"
-          inert={isShown ? undefined : ''}
-          className="min-h-0 w-full flex-1 border-0"
-        />
-      )}
+      <div ref={setStage} className="relative flex min-h-0 w-full flex-1 flex-col overflow-hidden">
+        {isAway ? (
+          <Away />
+        ) : (
+          /* Around the frame: `useAway` takes a frame that is `inert` itself for one that loads. */
+          <div inert={fit?.isInert ? '' : undefined} className="min-h-0 w-full flex-1">
+            <iframe
+              key={`${attempt}:${round}:${url}`}
+              ref={frame}
+              src={url}
+              title={title}
+              referrerPolicy="no-referrer"
+              inert={isShown ? undefined : ''}
+              className="block h-full w-full border-0"
+              style={
+                fit
+                  ? {
+                      width: fit.width,
+                      height: fit.height,
+                      transform: `scale(${fit.scale})`,
+                      transformOrigin: '0 0',
+                    }
+                  : undefined
+              }
+            />
+          </div>
+        )}
+      </div>
       <span ref={end} tabIndex={-1} className="sr-only" />
+      {(isShown || isAway) && mark && layer?.(mark, isAway)}
       {isRefused && isShown && (
         <div className="border-border-light bg-surface-primary flex shrink-0 items-center gap-2 border-t py-1 ps-3 pe-1 text-sm">
           <p role="status" className="min-w-0 grow py-1">

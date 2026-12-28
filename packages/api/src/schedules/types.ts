@@ -25,6 +25,8 @@ export interface ScheduleLimits {
     /** From then on a never-authorized schedule can no longer use MCP tools. */
     requireAfterMs?: number;
     declaredServers?: readonly string[];
+    /** Grants are left to run out rather than renewed when their owner signs in. */
+    renewOnSignIn?: false;
   };
   maxPerUser: number;
   minIntervalMinutes: number;
@@ -36,6 +38,9 @@ export interface ScheduleLimits {
   startWithinMinutes: number;
   /** Maximum MCP readiness probes active during one schedule admission. */
   mcpPreflightConcurrency: number;
+  /** How long an automatic run waits for a server that cannot be reached, before it runs
+   *  without it. Unset or 0, it does not wait. */
+  mcpWaitMinutes?: number;
   /** Maximum wall-clock time for one unattended MCP readiness admission. */
   mcpPreflightTimeoutMs: number;
   /** Every schedule must be filed under a chat project. A pinned `projectId`
@@ -63,6 +68,7 @@ export const DEFAULT_SCHEDULE_LIMITS: ScheduleLimits = {
   admissionConcurrency: 20,
   fireConcurrency: 5,
   startWithinMinutes: 60,
+  mcpWaitMinutes: 5,
   mcpPreflightConcurrency: 3,
   mcpPreflightTimeoutMs: 5 * 60_000,
   requireProject: false,
@@ -368,6 +374,10 @@ export interface FireResult {
     | 'balance'
     | 'capacity'
     | 'duplicate'
+    /** A server could not be reached: the run stays due and checks again shortly. */
+    | 'server_wait'
+    /** The run would not go without a server, or its owner skipped it while it waited. */
+    | 'mcp'
     | 'superseded'
     | 'agent_deleted'
     | 'user_missing'

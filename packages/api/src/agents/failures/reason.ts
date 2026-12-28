@@ -13,8 +13,10 @@ import {
 } from '../errors';
 import { preflightCode, mcpFailure, MCPRefusal } from '../authority/readiness';
 import { getContentFilterError } from '~/middleware/contentFilter';
+import { SubmissionRefusedError } from '../hooks/refusal';
 import { isMCPInitializationError } from '~/mcp/errors';
 import { getProviderStatus } from '~/utils/errors';
+import { isProviderRateLimit } from './sentence';
 
 const TOOL_FAILURES: Record<Exclude<ScheduleMCPStatus, 'ready'>, ChannelRunFailureCode> = {
   mcp_reauth_required: 'tool_sign_in',
@@ -62,7 +64,7 @@ function providerFailure(upstream: object): ChannelRunFailureCode | undefined {
     return 'model_unavailable';
   if (status === 413 || (upstream as { code?: unknown }).code === 'context_length_exceeded')
     return 'input_too_long';
-  if (status === 429 || (status != null && status >= 500)) return 'model_busy';
+  if (isProviderRateLimit(upstream) || (status != null && status >= 500)) return 'model_busy';
   return getModelStreamFailure(upstream) ? 'model_busy' : undefined;
 }
 
@@ -77,6 +79,7 @@ export function getRunFailureReason(
   if (error instanceof MCPRefusal) return getToolFailure(error.outcomes);
   /** A run that is not strict ends with the server's own error; its state is judged the same. */
   if (isMCPInitializationError(error)) return TOOL_FAILURES[mcpFailure({ error }).status];
+  if (error instanceof SubmissionRefusedError) return error.body.code;
   if (error instanceof AgentRunBalanceError) return 'insufficient_quota';
   if (error instanceof AgentModelPolicyError) return 'model_unavailable';
   if (getContentFilterError(error)) return 'content_blocked';

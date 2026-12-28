@@ -1,7 +1,12 @@
 import { logger, runAsSystem } from '@librechat/data-schemas';
 import { projectScheduleMCPReceipt, readScheduleMCPReceipts } from 'librechat-data-provider';
-import type { IScheduleRun, ISchedule, PendingMissedRun } from '@librechat/data-schemas';
-import type { RunMissedReason } from 'librechat-data-provider';
+import type {
+  ISchedule,
+  IScheduleRun,
+  PendingMissedRun,
+  PassedOccurrence,
+} from '@librechat/data-schemas';
+import type { RunMissedReason, RunRefusedReason } from 'librechat-data-provider';
 import type { ScheduleEngineDeps, ScheduleLimits, JobState } from './types';
 import type { Waiting } from '~/agents/limits/turn';
 import { hasEnd, onceAt, isPastEnd, computeNextRunAt, SCHEDULE_JITTER_WINDOW_MS } from './cadence';
@@ -10,7 +15,10 @@ import { isShutdownInProgress, registerShutdownTask } from '~/app/shutdown';
 import { fireSchedule, BALANCE_SKIP_DISABLE_THRESHOLD } from './fire';
 import { withDetachedTelemetry } from '~/protection/detached';
 import { cancelUnstartedFixedOccurrence } from './occurrence';
+import { lostAccess } from '~/agents/triggers/refused';
+import { START_EXPIRED } from '~/agents/triggers/wait';
 import { byTurn } from '~/agents/limits/turn';
+import { ON_TIME_MS } from './wait';
 
 const TICK_MS = 30_000;
 const TICK_JITTER_MS = 2_000;
@@ -28,8 +36,9 @@ const LINE_LIMIT = 1000;
 const SLOW_ADMISSION_MS = 2_000;
 /** The most occurrences put on record as passed over when a late one starts. */
 const PASSED_OVER_LIMIT = 12;
-// How long after its moment a tick may pick a one-time schedule up without it being late.
-const ON_TIME_MS = 2 * 60_000;
+// How long after a full deployment was seen the waiting is taken to have gone on: passes come
+// every TICK_MS, so a longer silence means that nothing was watching.
+const WAIT_SIGHTING_MS = 3 * TICK_MS;
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 
@@ -53,6 +62,25 @@ function missedReason(
 ): RunMissedReason {
   const seen = capacityFullAt?.getTime() ?? 0;
   return seen >= scheduledFor.getTime() && now - seen <= LEASE_MS ? 'no_capacity' : 'not_started';
+}
+
+/**
+ * Why `at` was passed over when the occurrence due at `scheduledFor` started late. The run
+ * before it was still waiting only where a server kept finding every place taken; a stopped
+ * server leaves no sighting, so anything else was simply not started in time.
+ */
+function passedReason(
+  { capacityWaits }: ISchedule,
+  scheduledFor: Date,
+  at: Date,
+): PassedOccurrence['reason'] {
+  const waited = capacityWaits?.some(
+    ({ from, to }) =>
+      to.getTime() >= scheduledFor.getTime() &&
+      at.getTime() >= from.getTime() &&
+      at.getTime() <= to.getTime() + WAIT_SIGHTING_MS,
+  );
+  return waited ? 'previous_waiting' : 'not_started';
 }
 
 /**
@@ -142,7 +170,13 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
             // All transitions go through recordRunOutcome so the schedule's lastRun
             // (and the card's status chip) tracks the run, including the pause.
             const finalize = async (
-              status: 'success' | 'interrupted' | 'error' | 'requires_action' | 'skipped_balance',
+              status:
+                | 'success'
+                | 'interrupted'
+                | 'error'
+                | 'missed'
+                | 'requires_action'
+                | 'skipped_balance',
               error?: string,
               opts?: { omitConversationId?: boolean },
             ) => {
@@ -345,10 +379,21 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
                 // Definitively failed before a generation ever existed. Record the error
                 // PROMPTLY from the durable lastError and release capacity through the
                 // ordinary outcome path — no need to wait the 30-minute orphan age.
-                await finalize(
-                  'error',
-                  delivery?.lastError?.message ?? 'Scheduled delivery failed before running',
-                );
+                const failure = delivery?.lastError;
+                /** The chat of a run that never began was only reserved. */
+                const unstarted = { omitConversationId: run.fixedScheduleTarget == null };
+                if (failure?.code === START_EXPIRED) {
+                  const reason: RunMissedReason = 'not_started';
+                  await finalize('missed', reason, unstarted);
+                } else if (failure != null && lostAccess(failure)) {
+                  const reason: RunRefusedReason = 'no_access';
+                  await finalize('error', reason, unstarted);
+                } else {
+                  await finalize(
+                    'error',
+                    failure?.message ?? 'Scheduled delivery failed before running',
+                  );
+                }
                 continue;
               }
               // `succeeded` (a generation ran; its own job/outcome evidence is the
@@ -402,8 +447,10 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
                 | 'success'
                 | 'error'
                 | 'interrupted'
+                | 'missed'
                 | 'skipped_balance'
-                | 'skipped_overlap',
+                | 'skipped_overlap'
+                | 'skipped_mcp',
               conversationId: run.conversationId,
               error: run.error,
               mcp: run.mcp,
@@ -532,7 +579,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
     scheduledFor: Date,
     until: number,
   ): Promise<void> => {
-    const passed: Date[] = [];
+    const passed: PassedOccurrence[] = [];
     let after = scheduledFor;
     for (;;) {
       const next = computeNextRunAt({
@@ -543,7 +590,7 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
         after,
       });
       if (next == null || next.getTime() > until) break;
-      passed.push(next);
+      passed.push({ scheduledFor: next, reason: passedReason(schedule, scheduledFor, next) });
       after = next;
     }
     if (passed.length === 0) return;
@@ -931,8 +978,10 @@ export function startScheduleEngine(deps: ScheduleEngineDeps): ScheduleEngine {
     // What a schedule given up later for lateness can honestly say it waited for.
     const full = free <= 0 && fired < due.length;
     if (note && (full || capped.length > 0)) {
+      const at = new Date();
+      const continuing = new Date(at.getTime() - WAIT_SIGHTING_MS);
       await runAsSystem(() =>
-        deps.methods.markCapacityFull(new Date(), full ? undefined : capped),
+        deps.methods.markCapacityFull(at, continuing, full ? undefined : capped),
       ).catch((error) => logger.warn('[schedules] could not note a full deployment:', error));
     }
     return fired;

@@ -50,6 +50,7 @@ import { useAllEventSubscriptions } from '~/data-provider/Events';
 import useDrawerViewport from '~/hooks/Nav/useDrawerViewport';
 import useSidebarToggle from '~/hooks/Nav/useSidebarToggle';
 import { activityHref } from '~/components/Workspace/paths';
+import EventAccess, { NewEventAccess } from './EventAccess';
 import BackButton from '~/components/SidePanel/BackButton';
 import Status from '~/components/Workspace/Page/Status';
 import useAgentsMap from '~/hooks/Agents/useAgentsMap';
@@ -59,7 +60,6 @@ import { subscriptionTitle } from './items';
 import EventFollowed from './EventFollowed';
 import { useEventForm } from './eventForm';
 import DeleteDialog from './DeleteDialog';
-import EventAccess from './EventAccess';
 import RunNow from './RunNow';
 import { cn } from '~/utils';
 
@@ -389,6 +389,7 @@ function EventPanelBody({
     if (current == null || isNew) {
       return localize('com_ui_automations_starts_on_create');
     }
+    if (f.replacing) return localize('com_ui_events_connection_gone');
     if (current.suspended != null) {
       return localize(
         current.suspended.failures === 1
@@ -601,7 +602,11 @@ function EventPanelBody({
                 aria-describedby={`${id}-prompt-note`}
               />
               <p id={`${id}-prompt-note`} className="text-text-secondary text-xs">
-                {localize('com_ui_events_prompt_note')}
+                {localize(
+                  current?.madeBy === 'agent'
+                    ? 'com_ui_events_prompt_note_followed'
+                    : 'com_ui_events_prompt_note',
+                )}
               </p>
               {placeholders && (
                 <Placeholders
@@ -669,6 +674,15 @@ function EventPanelBody({
             </div>
           )}
 
+          {f.picksTools && (
+            <section aria-labelledby={`${id}-access`} className="flex min-w-0 flex-col gap-2">
+              <Label id={`${id}-access`} variant="section">
+                {localize('com_ui_events_grant_title')}
+              </Label>
+              <NewEventAccess f={f} />
+            </section>
+          )}
+
           {!isNew && current != null && (
             <>
               <div className="flex items-center justify-between gap-3">
@@ -680,8 +694,8 @@ function EventPanelBody({
                 </div>
                 <Switch
                   id={`${id}-active`}
-                  checked={current.enabled}
-                  disabled={readOnly || removed || f.toggling || f.isSaving}
+                  checked={!f.replacing && current.enabled}
+                  disabled={readOnly || removed || f.replacing || f.toggling || f.isSaving}
                   aria-busy={f.toggling}
                   aria-labelledby={`${id}-active-label`}
                   onCheckedChange={f.toggleEnabled}

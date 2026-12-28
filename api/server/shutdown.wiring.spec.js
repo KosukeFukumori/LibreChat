@@ -1,5 +1,5 @@
 const { readFileSync } = require('node:fs');
-const { resolve, dirname } = require('node:path');
+const { resolve, dirname, join } = require('node:path');
 const { runInNewContext } = require('node:vm');
 const {
   registerShutdownTask,
@@ -10,6 +10,9 @@ const {
 } = require('@librechat/api');
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+/** Built ids have the separator of the system, ids in the source always have "/". */
+const toPosixPath = (value) => value.replaceAll('\\', '/');
 
 describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (entrypoint) => {
   afterEach(() => {
@@ -131,6 +134,7 @@ describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (en
         configureServerTimeouts: () => {},
         setupGracefulShutdown: () => events.push('setupGracefulShutdown'),
         GenerationJobManager: {
+          setExpiryReasonWriter() {},
           setApprovalExpiredHandler() {},
           setAdmissionGuard() {},
           setTerminalHostActionHandler() {},
@@ -182,7 +186,7 @@ describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (en
             return { readFileSync: () => '<html><head><base href="/"></head></html>' };
           }
           if (id === 'path') {
-            return { resolve, dirname, join: (...parts) => parts.join('/') };
+            return { resolve, dirname, join };
           }
           if (id === 'cluster') {
             return { isMaster: false };
@@ -435,7 +439,7 @@ describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (en
       {
         require: (id) => {
           if (id === 'path') {
-            return { resolve, dirname, join: (...parts) => parts.join('/') };
+            return { resolve, dirname, join };
           }
           if (id === 'cluster') {
             return { isMaster: false };
@@ -596,6 +600,7 @@ describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (en
         shellOpenerHeaders: () => ({}),
         configureServerTimeouts: () => {},
         GenerationJobManager: {
+          setExpiryReasonWriter() {},
           setApprovalExpiredHandler() {},
           setAdmissionGuard() {},
           setTerminalHostActionHandler() {},
@@ -621,7 +626,7 @@ describe.each(['index', 'experimental'])('%s recovery loop shutdown wiring', (en
             return { readFileSync: () => '<html><head><base href="/"></head></html>' };
           }
           if (id === 'path') {
-            return { resolve, dirname, join: (...parts) => parts.join('/') };
+            return { resolve, dirname, join };
           }
           if (id === 'cluster') {
             return { isMaster: false };
@@ -855,12 +860,12 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
             return { createConnection: () => ({ setTimeout() {}, once() {}, destroy() {} }) };
           }
           if (id === 'path') {
-            return { resolve, dirname, join: (...parts) => parts.join('/') };
+            return { resolve, dirname, join };
           }
           if (id === 'module-alias') {
             return { addAlias() {} };
           }
-          if (id.endsWith('server/services/Schedules')) {
+          if (toPosixPath(id).endsWith('server/services/Schedules')) {
             return { initializeScheduleEngine: async () => ({ runTick: async () => {} }) };
           }
           if (id === 'mongodb-memory-server') {
@@ -883,6 +888,10 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
               },
             };
           }
+          if (id === './mongo') {
+            const { stopMongo } = require('../../e2e/setup/mongo');
+            return { stopMongo, createFolder: async () => 'librechat-e2e-mongo-test' };
+          }
           if (id === '@librechat/api') {
             return {
               setupGracefulShutdown,
@@ -895,7 +904,7 @@ describe('e2e/setup/start-server.js centralized shutdown wiring', () => {
               GenerationJobManager: streams,
             };
           }
-          if (id.endsWith('api/server/index.js')) {
+          if (toPosixPath(id).endsWith('api/server/index.js')) {
             onApiRequire?.(events);
             return {};
           }

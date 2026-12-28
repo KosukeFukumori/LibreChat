@@ -12,14 +12,14 @@ import type { ServerRequest } from '../types/http';
 import type { ConversationClaim } from './claim';
 import { canSettleScheduleInitialization, registerFixedOccurrenceJob } from './occurrence';
 import { isValidMessageId, MAX_RESPONSE_MESSAGE_ID_LENGTH } from '../utils/message';
-import { classifyTurnFailure } from '../agents/authority/settle';
+import { AGENT_GONE, classifyTurnFailure } from '../agents/authority/settle';
 import { verifyFixedScheduleToken } from '../crypto/jwt';
 import { isRedisOutage } from '../stream/redisOutage';
 import { isManualFire } from '../agents/chat/origin';
 import { isPrivateScheduleStream } from './private';
 import { captureTurnOrigin } from './trigger';
 
-type FixedDispatch = Parameters<ScheduleMethods['getFixedScheduleJob']>[0] & {
+export type FixedDispatch = Parameters<ScheduleMethods['getFixedScheduleJob']>[0] & {
   anchor: string;
   agentId: string;
   configRevision?: number;
@@ -111,6 +111,11 @@ export const authenticateFixedDispatch: RequestHandler = (incoming, res, next) =
   });
   next();
 };
+
+/** Puts back what `authenticateFixedDispatch` verified in the process that took the request. */
+export function restoreFixedDispatch(req: object, dispatch: FixedDispatch): void {
+  requests.set(req, dispatch);
+}
 
 export function readFixedDispatch(req: object): FixedDispatch | undefined {
   return requests.get(req);
@@ -454,7 +459,8 @@ export function createScheduleDispatch(
       const settleOutcome = async ({
         status,
         error,
-        clearConversationId = false,
+        /** A new chat whose agent is gone was never made. */
+        clearConversationId = isNew && error === AGENT_GONE,
         onlyStarted,
       }: Outcome) => {
         const {

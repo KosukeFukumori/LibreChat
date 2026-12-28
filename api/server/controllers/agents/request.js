@@ -9,7 +9,6 @@ const { v5: uuidv5 } = require('uuid');
 const {
   Constants,
   EModelEndpoint,
-  ErrorTypes,
   ViolationTypes,
   isEphemeralAgentId,
 } = require('librechat-data-provider');
@@ -53,7 +52,7 @@ const {
   projectsAccessFor,
   requestProjectReader,
   assertChatProjectInstructions,
-  getChatProjectTurnFailure,
+  getInitializationFailure,
   resolveConversationAnchor,
   attachConversationCreatedAt,
   getConversationWriteContext,
@@ -79,12 +78,10 @@ const {
   canEventActorPause,
   resolveAgentTurnExecutionPlan,
   logAgentMemorySnapshot,
-  getCodeWorkspaceSelectionErrorDetails,
-  getAgentErrorMetadata,
   getSafeErrorMetadata,
   shouldPersistEventInitializationError,
   getInitializedAgentJobMetadata,
-  getStartedCodeApprovalMode,
+  getStartedCodeApproval,
   assistantBatchJob,
   partialAssistantFields,
   ensureEventTurnConversation,
@@ -112,6 +109,7 @@ const {
   createDisconnectSnapshotQueue,
   isTemporaryTurn,
   getPreliminaryResponseMessageId,
+  isAnswerEdit,
   describeCreatedTurn,
 
   admitTurnTitle,
@@ -124,10 +122,13 @@ const {
   isManualFire,
   readEventBinding,
   readChatTurnState,
+  announceTurn,
   updateChatTurnState,
+  admitChatTurn,
   isConcurrencyExempt,
   bindViolationReporter,
   imageAreaMessageFields,
+  isPausedForApproval,
 } = require('@librechat/api');
 const { disposeClient } = require('~/server/cleanup');
 const {
@@ -193,31 +194,6 @@ function sendGenerationJson(res, status, body, generationProtocolVersion) {
     res.setHeader(GENERATION_PROTOCOL_HEADER, String(generationProtocolVersion));
   }
   return res.status(status).json({ ...body, generationProtocolVersion });
-}
-
-function getInitializationFailure(error) {
-  if (error?.code === ErrorTypes.RESOURCE_RECOVERY_REQUIRED) {
-    return {
-      status: 409,
-      code: ErrorTypes.RESOURCE_RECOVERY_REQUIRED,
-      error: error.message || 'Attached resources must be restored before retrying.',
-    };
-  }
-
-  const projectFailure = getChatProjectTurnFailure(error);
-  if (projectFailure) {
-    return projectFailure;
-  }
-
-  const metadata = getAgentErrorMetadata(error);
-  if (!metadata?.status) {
-    return null;
-  }
-  return {
-    ...metadata,
-    ...getCodeWorkspaceSelectionErrorDetails(error),
-    error: error?.message || 'Failed to start generation',
-  };
 }
 
 function resolveConversationCreatedAt({
@@ -328,6 +304,7 @@ function getPreliminaryUserMessage(
     manualSkills,
     alwaysAppliedSkills,
     reasoningOverride,
+    pluginContext,
   },
   conversationId,
   subagentTriggerProjection,
@@ -351,6 +328,7 @@ function getPreliminaryUserMessage(
     conversationId,
     text,
     ...(referencedQuotes != null && { quotes: referencedQuotes }),
+    ...(pluginContext != null && { pluginContext }),
     ...areaFields,
     // Persist the turn's uploaded files on this AWAITED preliminary write so they land on
     // job.metadata.userMessage BEFORE the run can reach its first interrupt. onStart's
@@ -1872,6 +1850,7 @@ async function continueRequest({
     const responseModel = getAgentResponseModel(req, endpointOption);
     const executionContext = createTriggerExecutionContext(req);
     updateChatTurnState(req, { trigger: toMessageTrigger(executionContext, req) });
+    await admitChatTurn(req, { text, conversationId: effectiveConversationId });
     const preliminaryUserMessage = isCompaction
       ? projectCompactionAnchor({ messageId: parentMessageId, conversationId })
       : stampMessageTrigger(
@@ -1879,7 +1858,11 @@ async function continueRequest({
           stampPreliminaryPrivateTextMessage(
             req,
             getPreliminaryUserMessage(
-              { ...req.body, messageId: preallocatedUserMessageId },
+              {
+                ...req.body,
+                messageId: preallocatedUserMessageId,
+                pluginContext: readChatTurnState(req).pluginContext,
+              },
               conversationId,
               readChatTurnState(req).projection,
               imageAreaMessageFields(req),
@@ -1927,7 +1910,7 @@ async function continueRequest({
         agent_id: endpointOption.agent_id ?? req.body?.agent_id,
         // A model-only run's settings, which turns queued or promoted behind it replay.
         ephemeralRun: toEphemeralRun(req.body, req.config?.modelSpecs),
-        codeApprovalMode: getStartedCodeApprovalMode(req.body?.codeApprovalMode),
+        ...getStartedCodeApproval(req),
         // Persist temporary-chat state so a HITL resume keeps the resumed response
         // non-persisted instead of trusting the resume request to re-send the flag.
         ...resolveResumableRetention(req, createChatExpirationDate),
@@ -2086,7 +2069,7 @@ async function continueRequest({
     if (recheckDispatch) await recheckDispatch;
     acceptAgentStartupTelemetry(req, streamId);
     startupTelemetry?.mark('metadata_persisted');
-    updateChatTurnState(req, { streamId });
+    announceTurn(req, res, { streamId, createdAt: jobCreatedAt });
     getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
     let recoveredSteerCommitted = false;
     const commitRecoveredSteer = async () => {
@@ -2545,7 +2528,7 @@ async function continueRequest({
         return terminalClaim != null;
       }
       terminalPersistenceChecked = true;
-      if (client?.pendingApproval) {
+      if (isPausedForApproval(client)) {
         // AgentClient installed a durable pause-persistence barrier in the
         // running→requires_action CAS. BaseClient must not start its ordinary
         // `unfinished:false` response write; the HITL branch persists the
@@ -2640,6 +2623,7 @@ async function continueRequest({
                 conversationId: userMsg.conversationId,
                 text: userMsg.text,
                 quotes: userMsg.quotes,
+                pluginContext: userMsg.pluginContext,
                 imageEdit: userMsg.imageEdit,
                 privacyRevision: userMsg.privacyRevision,
                 reasoningOverride: userMsg.reasoningOverride,
@@ -2700,7 +2684,7 @@ async function continueRequest({
           parentMessageId,
           abortController: job.abortController,
           overrideParentMessageId,
-          isEdited: !!editedContent,
+          isEdited: isAnswerEdit(req.body),
           beforeResponsePersistence: claimBeforeResponsePersistence,
           userMCPAuthMap: result.userMCPAuthMap,
           responseMessageId: editedResponseMessageId,
@@ -3032,7 +3016,7 @@ async function continueRequest({
             try {
               await persistPausedUserMessage({
                 req,
-                edited: !!editedContent,
+                edited: isAnswerEdit(req.body),
                 userId,
                 message: userMessage,
                 client,
@@ -3292,7 +3276,7 @@ async function continueRequest({
           const savedUserMessage = await saveTerminalUserMessage(
             { saveMessage, getPersistedPrivateTextId },
             req,
-            !!editedContent,
+            isAnswerEdit(req.body),
             reqCtx,
             withInputModel(userMessage, response.model),
             getTurnSaveMetadata(

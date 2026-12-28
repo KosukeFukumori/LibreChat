@@ -14,6 +14,7 @@ import {
 } from '~/data-provider/SSE/queries';
 import useScheduledAnswer, { READ_RETRY_LIMIT, READ_RETRY_MS } from '../scheduled';
 import { useGetMessagesByConvoId } from '~/data-provider/Messages/queries';
+import { announceScheduleChange } from '~/data-provider/Schedules/tabs';
 
 jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
@@ -35,6 +36,28 @@ jest.mock('~/data-provider', () => ({
 
 const CHAT = 'chat-1';
 const MINUTE = 60_000;
+
+/** jsdom has none. As in a browser, a message reaches every channel but the one that sent it. */
+class TabChannel {
+  static open = new Set<TabChannel>();
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+
+  constructor() {
+    TabChannel.open.add(this);
+  }
+
+  postMessage(data: unknown) {
+    TabChannel.open.forEach((channel) => {
+      if (channel !== this) {
+        channel.onmessage?.({ data });
+      }
+    });
+  }
+
+  close() {
+    TabChannel.open.delete(this);
+  }
+}
 
 const message = (messageId: string): TMessage => ({
   messageId,
@@ -104,8 +127,12 @@ async function open(id = CHAT, submitting = false) {
   };
 }
 
-/** One jump, for a stretch in which nothing should happen. */
-const skip = (ms: number) => act(() => jest.advanceTimersByTimeAsync(ms));
+/** One jump, for a stretch in which nothing should happen. `act` lets promises settle after it;
+ *  the async advance would wait for a real timer each time, which takes 15 ms on Windows. */
+const skip = (ms: number) =>
+  act(async () => {
+    jest.advanceTimersByTime(ms);
+  });
 /** In steps, so that the page renders in between as it does in a browser. */
 async function pass(ms: number) {
   for (let left = ms; left > 0; left -= 1_000) {
@@ -119,7 +146,12 @@ const at = (ms: number) => new Date(Date.now() + ms).toISOString();
 const asked = () => jobs.mock.calls.flatMap(([params]) => (params ? [params.scheduled] : []));
 const texts = () => screen.getAllByRole('listitem').map((item) => item.textContent);
 
+/** What a mutation in another tab of this browser does: that tab holds none of this one's data. */
+const elsewhere = (chat: string) =>
+  act(async () => announceScheduleChange(new QueryClient(), [chat]));
+
 beforeEach(() => {
+  Object.defineProperty(window, 'BroadcastChannel', { value: TabChannel, configurable: true });
   jest.useFakeTimers();
   resetActiveJobsGrace();
   stored = [message('question')];
@@ -136,6 +168,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  TabChannel.open.clear();
   clients.splice(0).forEach((client) => client.clear());
   focusManager.setFocused(undefined);
   jest.restoreAllMocks();
@@ -186,6 +219,34 @@ it('asks nothing between loading and the planned time, and nothing at all withou
   await open();
   await skip(24 * 60 * MINUTE);
   expect(jobs).toHaveBeenCalledTimes(2);
+});
+
+it('shows the answer of a schedule another tab made after the chat was opened', async () => {
+  await open();
+  scheduled = { nextRunAt: at(2 * MINUTE) };
+  await elsewhere(CHAT);
+  await pass(2 * MINUTE);
+
+  stored = [...stored, message('answer')];
+  scheduled = { nextRunAt: at(60 * MINUTE) };
+  await pass(ACTIVE_JOBS_POLL_MS);
+  expect(texts()).toEqual(['question', 'answer']);
+});
+
+it('shows a run started in another tab that was over before this one asked', async () => {
+  await open();
+  stored = [...stored, message('answer')];
+  await elsewhere(CHAT);
+  await pass(0);
+  expect(texts()).toEqual(['question', 'answer']);
+});
+
+it("leaves a chat alone when another chat's schedule changed", async () => {
+  await open();
+  stored = [...stored, message('answer')];
+  await elsewhere('chat-2');
+  await pass(ACTIVE_JOBS_POLL_MS);
+  expect(texts()).toEqual(['question']);
 });
 
 it('waits for a time further away than one timer reaches', async () => {
@@ -310,7 +371,28 @@ it('waits for the end of an answer the page is receiving', async () => {
   expect(reads).toHaveBeenCalledTimes(2);
 });
 
-it('reads again when the page wrote to the messages during the read', async () => {
+it('reads again when something else wrote to the messages during the read', async () => {
+  scheduled = { running: true };
+  const view = await open();
+  let finish: (messages: TMessage[]) => void = () => undefined;
+  reads.mockImplementationOnce(() => new Promise<TMessage[]>((resolve) => (finish = resolve)));
+  scheduled = {};
+  await pass(ACTIVE_JOBS_POLL_MS);
+  expect(reads).toHaveBeenCalledTimes(2);
+
+  const own = [...stored, message('own')];
+  view.client.setQueryData([QueryKeys.messages, CHAT], own);
+  await pass(0);
+  expect(texts()).toEqual(['question', 'own']);
+
+  stored = [...own, message('answer')];
+  finish([message('question'), message('answer')]);
+  await pass(0);
+  expect(texts()).toEqual(['question', 'own', 'answer']);
+  expect(reads).toHaveBeenCalledTimes(3);
+});
+
+it('reads again when the page starts receiving an answer during the read', async () => {
   scheduled = { running: true };
   const view = await open();
   let finish: (messages: TMessage[]) => void = () => undefined;
@@ -329,6 +411,64 @@ it('reads again when the page wrote to the messages during the read', async () =
   view.show({ submitting: false });
   await pass(0);
   expect(texts()).toEqual(['question', 'own', 'answer']);
+});
+
+/** Keeps the next read of the messages open until the test answers it. */
+const holdRead = () => {
+  let finish: (messages: TMessage[]) => void = () => undefined;
+  reads.mockImplementationOnce(() => new Promise<TMessage[]>((resolve) => (finish = resolve)));
+  return (messages: TMessage[]) => finish(messages);
+};
+
+it('keeps a mark that arrives as the read before it is done', async () => {
+  const view = await open();
+  const finish = holdRead();
+  await elsewhere(CHAT);
+
+  const { client } = view;
+  const invalidate = client.invalidateQueries.bind(client);
+  let marked = false;
+  /** The lists are asked for right after the mark is cleared, before the page renders again. */
+  jest.spyOn(client, 'invalidateQueries').mockImplementation((...args: unknown[]) => {
+    if (!marked && JSON.stringify(args[0]).includes(QueryKeys.allConversations)) {
+      marked = true;
+      announceScheduleChange(new QueryClient(), [CHAT]);
+    }
+    return invalidate(...(args as Parameters<typeof invalidate>));
+  });
+  finish([...stored]);
+  await pass(0);
+  expect(marked).toBe(true);
+
+  stored = [...stored, message('answer')];
+  await elsewhere(CHAT);
+  await pass(0);
+  expect(texts()).toEqual(['question', 'answer']);
+});
+
+it('reads again for a mark that arrives during a read', async () => {
+  await open();
+  const finish = holdRead();
+  await elsewhere(CHAT);
+  const older = [...stored];
+
+  stored = [...stored, message('answer')];
+  await elsewhere(CHAT);
+  finish(older);
+  await pass(0);
+  expect(texts()).toEqual(['question', 'answer']);
+});
+
+it('reads again for a mark that arrives while the chat is first loading', async () => {
+  const finish = holdRead();
+  await open();
+  const older = [...stored];
+
+  stored = [...stored, message('answer')];
+  await elsewhere(CHAT);
+  finish(older);
+  await pass(0);
+  expect(texts()).toEqual(['question', 'answer']);
 });
 
 it('shows the answer in each of two tabs', async () => {
@@ -380,6 +520,11 @@ describe('when the messages cannot be read after a run', () => {
     await endWithFailedRead();
     await pass((READ_RETRY_LIMIT + 5) * READ_RETRY_MS);
     expect(reads).toHaveBeenCalledTimes(2 + READ_RETRY_LIMIT);
+
+    /** A new mark starts anew: its read, and as many tries as the first one had. */
+    await elsewhere(CHAT);
+    await pass((READ_RETRY_LIMIT + 5) * READ_RETRY_MS);
+    expect(reads).toHaveBeenCalledTimes(2 * (1 + READ_RETRY_LIMIT) + 1);
 
     recover();
     focusManager.setFocused(false);

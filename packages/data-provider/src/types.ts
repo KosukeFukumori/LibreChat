@@ -7,6 +7,7 @@ import type {
   TAttachment,
   TMessage,
   TBanner,
+  PluginNote,
   ReasoningResponseKey,
   ReasoningParameterFormat,
 } from './schemas';
@@ -264,6 +265,10 @@ export type TSubmission = {
   /** Client-only carry-through for a receipt-bound queued recovery. */
   recoverySteerId?: string;
   expectedPredecessorCreatedAt?: number;
+  /** The person chose to send the message although a plugin could not check it. */
+  sendUnchecked?: boolean;
+  /** Client-only: the message this one is an edited version of. */
+  editOf?: string;
   /** Opaque client-only queue restoration metadata; intentionally omitted by
    * `createPayload`. */
   queuedMessageOrigin?: unknown;
@@ -354,6 +359,14 @@ export type TUpdateMessageRequest = {
   messageId: string;
   model: string;
   text: string;
+  /** The person chose to save the text although a plugin could not check it. */
+  sendUnchecked?: boolean;
+};
+
+/** What the page cannot know by itself after it saved a text. */
+export type TUpdatedMessage = {
+  /** What plugins added to the new text. Absent: as before. */
+  pluginContext?: PluginNote[];
 };
 
 export type TUpdateMessageContent = {
@@ -361,6 +374,8 @@ export type TUpdateMessageContent = {
   messageId: string;
   index: number;
   text: string;
+  /** The person chose to save the text although a plugin could not check it. */
+  sendUnchecked?: boolean;
 };
 
 export type TUpdateUserKeyRequest = {
@@ -820,7 +835,8 @@ export type TCodeControlPlane = {
 export type TCodeEnvironmentsResponse = {
   environments: TCodeEnvironmentSummary[];
   controlPlanes: TCodeControlPlane[];
-  /** The address `lc-code setup` takes, when this user may approve a computer in the browser. */
+  /** The address `lc-code setup` takes, when this user may approve a computer in the browser
+   *  and Code API can finish it. */
   setupInstance?: string;
 };
 
@@ -1597,6 +1613,12 @@ export type TUpdateFeedbackResponse = {
   messageId: string;
   conversationId: string;
   feedback?: TMinimalFeedback;
+};
+
+/** Names one tool call of a message. A provider may repeat a call id, so its step belongs to it. */
+export type TAcceptRatingRequest = {
+  toolCallId: string;
+  stepId?: string;
 };
 
 export type TBalanceResponse = {

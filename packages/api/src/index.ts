@@ -38,9 +38,11 @@ export * from './mcp/signin';
 export * from './mcp/selection';
 export * from './mcp/oauth';
 export * from './mcp/oauth/routes';
+export { limitExchanges } from './mcp/oauth/exchange';
 export * from './mcp/auth';
 export * from './mcp/zod';
 export * from './mcp/errors';
+export * from './mcp/questions';
 export * from './mcp/audit';
 export * from './mcp/loading';
 export * from './mcp/openid';
@@ -70,6 +72,7 @@ export * from './mcp/reinitialize';
 export * from './mcp/readiness';
 export * from './mcp/saved';
 export * from './mcp/connect';
+export * from './mcp/publish';
 export * from './mcp/icons';
 /* Utilities */
 export * from './mcp/utils';
@@ -127,6 +130,7 @@ export * from './projects';
 export * from './marketplace';
 /* Conversations */
 export * from './conversations';
+export * from './presets';
 export * from './titles';
 /* Messages */
 export * from './messages';
@@ -145,6 +149,7 @@ export * from './plugins';
 export * from './endpoints';
 /* Files */
 export * from './files';
+export { deliverImages } from './files/delivery';
 /* Images */
 export * from './images';
 /* Storage */
@@ -207,6 +212,7 @@ export * from './channels/discord/ingress';
 export * from './channels/discord/execution';
 export { applyDiscordAskMemoryPolicy } from './channels/discord/ask';
 export { applyTurnMemoryPolicy } from './agents/chat/policy';
+export { createTurnSteps } from './agents/chat/steps';
 export { createDiscordAskSender } from './channels/discord/commandAuthority';
 export {
   normalizeDiscordInteraction,
@@ -219,6 +225,7 @@ export * from './channels/discord/personal';
 export * from './channels/discord/keys';
 export * from './channels/workspaces';
 export * from './channels/workspaceHttp';
+export * from './channels/sharing';
 export * from './channels/workspaceRuntime';
 export * from './channels/workspaceBindings';
 export * from './channels/workspaceAdmin';

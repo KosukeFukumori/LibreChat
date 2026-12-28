@@ -16,6 +16,16 @@ import { parseA2APausedTasks } from '../a2a/run';
 import { responseTenantId } from './scope';
 import { pausedOutput } from './segments';
 
+/** What the end of a lost run says to its caller. */
+export const RUN_LOST: ResponseError = {
+  type: 'server_error',
+  code: 'execution_failed',
+  message: 'The server stopped before the Agent finished this request.',
+};
+
+/** Why a run is ended for its caller, where its owner did not stop it. */
+type Ending = { error: ResponseError; lost?: boolean };
+
 export interface ResponseRetirementDependencies {
   getFileCipher?: ResponseFileCipherFactory;
   storage: ResponseStorage;
@@ -33,6 +43,10 @@ export interface ResponseRetirementDependencies {
   releaseDecision?: (record: StoredResponseRecord) => Promise<void>;
   /** Tells paused remote A2A agents to cancel their task when a review stops or expires. */
   cancelPausedA2A?: (tasks: readonly A2APausedTask[], record: StoredResponseRecord) => void;
+  /** Proof that the process of a run without a job here is gone. Left out, no run is lost. */
+  isProcessGone?: (processId: string) => Promise<boolean>;
+  /** Has the key run record of an accepted answer end with its lost response. */
+  claimKeyRun?: (user: string, runId: string, processId: string) => Promise<void>;
   now?: () => number;
 }
 
@@ -55,6 +69,8 @@ function readReviewA2APausedTasks(
 export interface RefusedDelivery {
   record: StoredResponseRecord;
   error: ResponseError;
+  /** Its run did start, in a process that is gone, so nobody else ends it. */
+  lost?: boolean;
 }
 
 const terminal = (record: StoredResponseRecord) =>
@@ -213,15 +229,20 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
         cancelPaused(source);
       }
     };
-    const outcome = ({ cancellationRequestedAt }: StoredResponseRecord) =>
-      refusal && cancellationRequestedAt == null
-        ? { status: 'failed' as const, error: refusal.error }
+    const outcome = (
+      { cancellationRequestedAt }: StoredResponseRecord,
+      why: Ending | undefined = refusal,
+    ) =>
+      why && cancellationRequestedAt == null
+        ? { status: 'failed' as const, error: why.error }
         : { status: 'cancelled' as const };
     /** What the end of a run says that was stopped or refused, and the turn it leaves in the chat.
-     * A run that was stopped or waited too long did not fail, so what it had written is kept. */
-    function ended(current: StoredResponseRecord) {
-      const ending = outcome(current);
-      const kept = ending.status === 'cancelled' || ending.error === REVIEW_EXPIRED;
+     * What a run had written when it paused is kept if it was stopped, waited too long, or its
+     * process died. */
+    function ended(current: StoredResponseRecord, why: Ending | undefined = refusal) {
+      const ending = outcome(current, why);
+      const kept =
+        ending.status === 'cancelled' || ending.error === REVIEW_EXPIRED || why?.lost === true;
       const response = {
         ...buildPendingBackgroundResponse(current),
         model: current.agentId,
@@ -257,6 +278,50 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       }
       return 'pending';
     }
+    /** A run whose process is gone ends here: nobody else does. A pause waits for its owner. */
+    async function isLost(current: StoredResponseRecord): Promise<boolean> {
+      return (
+        current.processId != null &&
+        !(current.review && !current.resume) &&
+        deps.isProcessGone != null &&
+        (await deps.isProcessGone(current.processId))
+      );
+    }
+    async function endLost(current: StoredResponseRecord): Promise<'stopped' | 'pending'> {
+      // Its answer was accepted, and its record says it still waits.
+      if (current.resume && current.processId != null)
+        await deps.claimKeyRun?.(current.userId, current.responseId, current.processId);
+      // The run had its whole answer; only the confirmation that it finished was never given.
+      if (current.preparedTerminal) return terminal(await recover(current)) ? 'stopped' : 'pending';
+      if (current.generationCreatedAt == null) return 'pending';
+      // Also where the queue refused the delivery that would have gone on with it.
+      const ending = ended(current, { error: RUN_LOST, lost: true });
+      const guard = { unstopped: ending.status === 'failed' };
+      // A resumed run keeps what it wrote before its pause.
+      const saved = current.review
+        ? await deps.storage.stageTerminal(
+            owner,
+            responseId,
+            { execution: current, ...guard },
+            {
+              generationCreatedAt: current.generationCreatedAt,
+              providerExecutionId:
+                current.resume?.providerExecutionId ?? current.review.providerExecutionId,
+              ...ending,
+            },
+          )
+        : await deps.storage.publish(
+            owner,
+            responseId,
+            current.revision,
+            { status: ending.status, responseJSON: ending.responseJSON },
+            guard,
+          );
+      // Refused: it changed, or its owner stopped it just now. The next try decides anew.
+      if (!saved.ok || !terminal(await recover(saved.record))) return 'pending';
+      cancelPaused(current);
+      return 'stopped';
+    }
     // Only a Stop records its intent. A refusal tried again must not read its own as the owner's.
     let record = refusal
       ? await deps.storage.read(owner, responseId)
@@ -270,6 +335,13 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       return retired;
     }
     if (!record) throw new Error('Response retirement identity unavailable');
+    // The end was saved by a process that is gone since. Its job has to end before that can count.
+    if (refusal?.lost && (terminal(record) || record.pendingTerminal))
+      await deps.jobs.abortJob(responseId, {
+        expectedCreatedAt: record.generationCreatedAt,
+        awaitProviderDrain: true,
+        retainTerminalPersistence: true,
+      });
     if (terminal(record)) {
       await recover(record);
       cancelStopped(record);
@@ -317,6 +389,7 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       if (refusal) throw new Error('Refused response changed while it was ended');
     }
     const job = await deps.jobs.getJob(responseId);
+    if (!job && (await isLost(record))) return endLost(record);
     if (!job && isReviewExpired(record, (deps.now ?? Date.now)())) return endWithoutJob(record);
     if (!job) {
       // Only an authorized channel Stop may settle a restart orphan. A review, resume,
@@ -356,6 +429,7 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       refusal &&
       (record.resume?.providerExecutionId !== refusal.record.resume?.providerExecutionId ||
         (record.resume &&
+          !refusal.lost &&
           job.metadata.providerExecutionStartedId === record.resume.providerExecutionId))
     )
       return 'stopped';
@@ -382,7 +456,8 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
       const stopped = await deps.jobs.getJob(responseId);
       const proof = stopped?.metadata;
       if (
-        stopped?.status !== 'aborted' ||
+        !stopped ||
+        (stopped.status !== 'aborted' && !(refusal?.lost && stopped.status === 'running')) ||
         !proof ||
         proof.providerDrained !== true ||
         stopped.createdAt !== epoch ||
@@ -447,6 +522,9 @@ export function createResponseRetirement(deps: ResponseRetirementDependencies): 
           throw error;
       }
     }
+    // The servers look for lost runs among the running jobs. With its end saved first, the response
+    // is found again whenever this server dies too: by its job, or by the end that waits.
+    if (refusal?.lost) await stageCancellation();
     const aborted = await deps.jobs.abortJob(responseId, {
       expectedCreatedAt: record.generationCreatedAt,
       // A Stop follows the run wherever it goes. A refusal only ends the attempt it looked at.

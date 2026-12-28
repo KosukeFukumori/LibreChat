@@ -174,6 +174,30 @@ describe('side calls without a settings block', () => {
 });
 
 describe('settings reach the provider', () => {
+  it('keeps Azure title settings within the side-call schema', async () => {
+    process.env.AZURE_API_KEY = 'azure-title-key';
+    process.env.AZURE_OPENAI_API_INSTANCE_NAME = 'trusted-instance';
+    process.env.AZURE_OPENAI_API_DEPLOYMENT_NAME = 'title-deployment';
+    process.env.AZURE_OPENAI_API_VERSION = '2024-10-21';
+    delete process.env.AZURE_OPENAI_BASEURL;
+
+    const options = await title('azureOpenAI', 'gpt-4o-mini', {
+      all: {
+        titleModelParameters: {
+          temperature: 0.2,
+          azureOpenAIBasePath: 'https://unexpected.example',
+          apiKey: 'unexpected-key',
+        },
+      },
+    });
+
+    expect(options.temperature).toBe(0.2);
+    const configured = await title('azureOpenAI', 'gpt-4o-mini', {
+      all: { titleModelParameters: { temperature: 0.2 } },
+    });
+    expect(options).toEqual(configured);
+  });
+
   it('sends effort, temperature and sampling to a custom endpoint and keeps the label cap', async () => {
     const block = {
       reasoning_effort: ReasoningEffort.none,
@@ -519,5 +543,99 @@ describe('which block a label uses', () => {
       (await temperatures({ titleModelParameters: t(0.7) }, { all })).activity,
     ).toBeUndefined();
     expect((await temperatures(all, { all: { titleModelParameters: t(0.7) } })).activity).toBe(0.7);
+  });
+
+  describe('when a higher layer chose the model or endpoint', () => {
+    const none = { activity: undefined, phase: undefined, reasoning: undefined };
+    const own = {
+      activityModelParameters: t(0.1),
+      activityPhaseModelParameters: t(0.2),
+      reasoningLabelModelParameters: t(0.3),
+    };
+    const kept = { activity: 0.1, phase: 0.2, reasoning: 0.3 };
+
+    it.each([
+      ['activityModel', { activityModel: 'gpt-4o-mini' }],
+      ['activityEndpoint', { activityEndpoint: 'openAI' }],
+      ['titleModel, which labels fall back to', { titleModel: 'gpt-4o-mini' }],
+    ])('ignores every lower block below %s', async (_case, choice) => {
+      expect(await temperatures(own, { all: choice })).toEqual(none);
+      expect(await temperatures(own, { agents: choice }, 'agents')).toEqual(none);
+      expect(await temperatures({ ...own, ...choice })).toEqual(kept);
+      expect(await temperatures(choice, { all: own })).toEqual(kept);
+    });
+
+    it.each(['Model', 'Endpoint'])('checks a label against its own %s', async (field) => {
+      const value = field === 'Model' ? 'gpt-4.1' : 'openAI';
+      const phase = { [`activityPhase${field}`]: value };
+      const reasoning = { [`reasoningLabel${field}`]: value };
+      expect(await temperatures(own, { all: phase })).toEqual({ ...kept, phase: undefined });
+      expect(await temperatures(own, { all: reasoning })).toEqual({
+        ...kept,
+        reasoning: undefined,
+      });
+    });
+
+    it('keeps the settings of a label whose own model is named beside them', async () => {
+      const labels = {
+        ...own,
+        activityPhaseModel: 'gpt-4.1',
+        reasoningLabelModel: 'gpt-4.1',
+      };
+      expect(await temperatures(labels, { all: { activityModel: 'gpt-4o-mini' } })).toEqual({
+        ...kept,
+        activity: undefined,
+      });
+    });
+
+    it('checks the model a label falls back to when only its endpoint is its own', async () => {
+      const labels = {
+        ...own,
+        activityPhaseEndpoint: 'openAI',
+        reasoningLabelEndpoint: 'openAI',
+      };
+      expect(await temperatures(labels, { all: { activityModel: 'gpt-4o-mini' } })).toEqual(none);
+    });
+
+    it('uses the settings of the layer that chose instead', async () => {
+      const all = { activityModel: 'gpt-4o-mini', activityModelParameters: t(0.5) };
+      expect(await temperatures(own, { all })).toEqual({
+        activity: 0.5,
+        phase: 0.5,
+        reasoning: 0.5,
+      });
+      const titles = { titleModel: 'gpt-4o-mini', titleModelParameters: t(0.7) };
+      expect(await temperatures(own, { all: titles })).toEqual({
+        activity: 0.7,
+        phase: 0.7,
+        reasoning: 0.7,
+      });
+    });
+
+    it('keeps lower settings when the higher layer chose something the label does not use', async () => {
+      expect(await temperatures(own, { all: { titleModel: 'current_model' } })).toEqual(kept);
+      expect(
+        await temperatures({ ...own, activityModel: 'gpt-4.1' }, { all: { titleModel: 'gpt-4o' } }),
+      ).toEqual(kept);
+    });
+  });
+});
+
+describe('a provider search that the endpoint always switches on', () => {
+  const search = (toolApproval?: Settings) => ({
+    agents: { toolApproval },
+    ...studio({ baseURL: 'https://openrouter.ai/api/v1', addParams: { web_search: true } }),
+  });
+  const plugins = (options: Options) => (options.modelKwargs as Options | undefined)?.plugins;
+  it.each([
+    ['title', title],
+    ['label', label],
+  ])('stays out of a %s when a rule denies it', async (_kind, call) => {
+    const rules = { enabled: true, mode: 'bypass' };
+    expect(plugins(await call('Studio', 'qwen-3', search()))).toEqual([{ id: 'web' }]);
+    const asked = await call('Studio', 'qwen-3', search({ ...rules, ask: ['web_search'] }));
+    expect(plugins(asked)).toEqual([{ id: 'web' }]);
+    const denied = await call('Studio', 'qwen-3', search({ ...rules, deny: ['web_search'] }));
+    expect(plugins(denied)).toBeUndefined();
   });
 });

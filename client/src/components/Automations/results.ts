@@ -18,6 +18,7 @@ export const passedReasonLabels: Record<RunPassedReason, TranslationKeys> = {
   no_capacity: 'com_ui_automations_missed_no_capacity',
   not_started: 'com_ui_automations_missed_not_started',
   previous_waiting: 'com_ui_automations_skipped_previous_waiting',
+  no_access: 'com_ui_automations_refused_no_access',
 };
 
 /** Why a run was skipped, by the status that says it. */
@@ -25,6 +26,7 @@ const skippedReasonLabels: Partial<Record<ScheduleRunStatus, TranslationKeys>> =
   skipped_overlap: 'com_ui_automations_skipped_overlap',
   skipped_balance: 'com_ui_automations_skipped_balance',
   skipped_cap: 'com_ui_automations_skipped_cap',
+  skipped_mcp: 'com_ui_automations_skipped_mcp',
 };
 
 /** Why a run did not take place, for the line below its result. */

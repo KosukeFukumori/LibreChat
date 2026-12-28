@@ -1,7 +1,15 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useSearchParams } from 'react-router-dom';
+import { Navigate, useSearchParams } from 'react-router-dom';
 import { PermissionTypes, Permissions } from 'librechat-data-provider';
+import {
+  Button,
+  Chip,
+  Dropdown,
+  EmptyState,
+  TooltipAnchor,
+  VirtualizedDataTable,
+} from '@librechat/client';
 import {
   CircleCheck,
   Clock,
@@ -12,15 +20,6 @@ import {
   TriangleAlert,
   Workflow,
 } from 'lucide-react';
-import {
-  Alert,
-  Button,
-  Chip,
-  Dropdown,
-  EmptyState,
-  TooltipAnchor,
-  VirtualizedDataTable,
-} from '@librechat/client';
 import type { TableColumn } from '@librechat/client';
 import type { ActivityResultFilter, ActivityRow } from './activityRows';
 import type { WorkspaceTab } from '~/components/Workspace/Tabs';
@@ -30,21 +29,28 @@ import {
   useEventActivityFeed,
   useEventSetupAccess,
 } from '~/data-provider/Events';
+import {
+  useGetRole,
+  useSchedulesQuery,
+  useGetStartupConfig,
+  useScheduleRunHistory,
+} from '~/data-provider';
 import { schedulesEnabled, fixedSchedulesEnabled } from '~/components/SidePanel/Schedules/enabled';
-import { useGetStartupConfig, useScheduleRunHistory, useSchedulesQuery } from '~/data-provider';
 import { useAuthContext, useClockFormat, useHasAccess, useLocalize } from '~/hooks';
 import { buildActivityRows, filterActivityRows } from './activityRows';
 import { WorkspaceActions } from '~/components/Workspace/presentation';
+import { leadingError, useKeptFailure } from '~/hooks/useLoadFailure';
 import useRunSync from '~/components/SidePanel/Schedules/useRunSync';
 import GuardedLink from '~/components/Workspace/Page/GuardedLink';
 import useDrawerViewport from '~/hooks/Nav/useDrawerViewport';
 import { ProviderIcon } from '~/components/Events/Provider';
 import WorkspaceShell from '~/components/Workspace/Shell';
+import { FilterMenu, useRefresh } from '~/components/ui';
 import WorkspaceTabs from '~/components/Workspace/Tabs';
 import useAgentsMap from '~/hooks/Agents/useAgentsMap';
 import { cn, getMessageTimestamp } from '~/utils';
+import LoadError from '~/components/ui/LoadError';
 import { FIXED_RUN_PARAM } from './fixed/route';
-import { FilterMenu } from '~/components/ui';
 import { subscriptionTitle } from './items';
 import { resultWords } from './results';
 import Line from './Line';
@@ -73,7 +79,10 @@ function ActivityRuns() {
   const { i18n } = useTranslation();
   const hour12 = useClockFormat();
   const mobile = useDrawerViewport();
-  const { isAuthenticated } = useAuthContext();
+  const { isAuthenticated, user, roles } = useAuthContext();
+  /** The query the auth context runs, read here only for whether it failed. */
+  const role = useGetRole(user?.role ?? '', { enabled: false });
+  const roleFailed = role.isError;
   const [params, setParams] = useSearchParams();
   const { data: startupConfig } = useGetStartupConfig();
 
@@ -300,9 +309,19 @@ function ActivityRuns() {
     return <FilterMenu groups={groups} active={active} onClear={clearFilters} />;
   };
 
+  /** Until the role and the managers' access are read, every right looks missing. */
+  const rightsPending =
+    startupConfig == null ||
+    (!roleFailed && (user?.role == null || roles?.[user.role] == null)) ||
+    (eventsOn && !canSchedules && !canEvents && access.isLoading);
+  /** With a read that failed nobody is turned away: the server still decides what is listed. */
+  const denied =
+    !rightsPending && !roleFailed && !access.isError && !canSchedules && !canEvents && !canEveryone;
+
   const needsAccessCheck =
     isAuthenticated && eventsOn && ((!canSchedules && !canEvents) || requestedScope === 'everyone');
   const loading =
+    rightsPending ||
     (needsAccessCheck && access.isLoading) ||
     (includeScheduleRuns && (schedules.isLoading || history.isLoading)) ||
     (includeEventFeed && feed.isLoading);
@@ -313,8 +332,21 @@ function ActivityRuns() {
   const eventFailed =
     (includeEventFeed && (feed.isError || feedNextPageError)) ||
     (includeSubscriptions && subscriptions.isError);
-  const failed = accessFailed || scheduleFailed || eventFailed;
+  /** With no role read, no right is known and nothing is asked for: that is no empty list. */
+  const rightsFailed = roleFailed && !canSchedules && !canEvents && !canEveryone;
+  const isError = rightsFailed || accessFailed || scheduleFailed || eventFailed;
+  /* Only the requests of the scope on screen, which are the ones Retry asks: a query left behind
+     in the other scope keeps its error. */
+  const loadError = leadingError(
+    rightsFailed ? role.error : null,
+    accessFailed ? access.error : null,
+    includeScheduleRuns ? schedules.error : null,
+    includeScheduleRuns ? history.error : null,
+    includeEventFeed ? feed.error : null,
+    includeSubscriptions ? subscriptions.error : null,
+  );
   const retrying =
+    (rightsFailed && role.isFetching) ||
     (needsAccessCheck && access.isFetching) ||
     schedules.isFetching ||
     history.isFetching ||
@@ -358,7 +390,10 @@ function ActivityRuns() {
     await Promise.all(tasks);
   }, [includeScheduleRuns, includeEventFeed, scope, history, feed]);
 
-  const retry = () => {
+  const refetch = () => {
+    if (rightsFailed) {
+      void role.refetch();
+    }
     if (accessFailed) {
       void access.refetch();
     }
@@ -392,6 +427,8 @@ function ActivityRuns() {
       }
     }
   };
+  const retry = useRefresh({ isError, isFetching: retrying, refetch }, scope);
+  const failure = useKeptFailure(loadError, retry);
 
   const columns = useMemo<TableColumn<ActivityRow, unknown>[]>(() => {
     const reviews = (item: ActivityRow) => canReviewFixed && item.fixedPauseRunId != null;
@@ -522,15 +559,8 @@ function ActivityRuns() {
   }, [localize, i18n.language, hour12, canReviewFixed, mobile]);
 
   const renderContent = () => {
-    if (failed && allRows.length === 0) {
-      return (
-        <div className="flex flex-col items-start gap-2 pt-2">
-          <Alert variant="error">{localize('com_ui_automations_error')}</Alert>
-          <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={retry}>
-            {localize('com_ui_retry')}
-          </Button>
-        </div>
-      );
+    if (failure && allRows.length === 0) {
+      return <LoadError title={localize('com_ui_automations_activity_error')} failure={failure} />;
     }
     if (!loading && allRows.length === 0) {
       return (
@@ -541,12 +571,9 @@ function ActivityRuns() {
         />
       );
     }
-    const errorBanner = failed ? (
-      <div className="mb-3 flex flex-col items-start gap-2">
-        <Alert variant="error">{localize('com_ui_automations_error')}</Alert>
-        <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={retry}>
-          {localize('com_ui_retry')}
-        </Button>
+    const errorBanner = failure ? (
+      <div className="mb-3">
+        <LoadError beside title={localize('com_ui_automations_activity_error')} failure={failure} />
       </div>
     ) : null;
 
@@ -612,6 +639,11 @@ function ActivityRuns() {
       </>
     );
   };
+
+  /* The automations section says it for both layouts, as it does for any section. */
+  if (denied) {
+    return <Navigate to="/workspace/automations" replace />;
+  }
 
   return (
     <section

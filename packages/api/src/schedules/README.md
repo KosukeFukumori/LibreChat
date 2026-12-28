@@ -52,6 +52,13 @@ By default a schedule runs with what is ready. A server its agent uses that need
 unavailable, is not configured or may not be used does not refuse the schedule:
 
 - Creating, editing and enabling it are not refused.
+- A server that cannot be reached may only be starting. The occurrence stays due and its
+  servers are checked again about once a minute, for up to `interface.schedules.mcpWaitMinutes`
+  (default 5, 0 does not wait). It holds no place meanwhile (`retryAt` on the schedule keeps it
+  from being claimed), and Run now does not wait. `mcpWait` says which servers and until when,
+  for the card. The owner can end the wait there: `POST /:id/wait` stores the decision and a new
+  `claimToken`, so a check already going steps aside, and the next claim carries it out. A server the last run already went without
+  is not waited for again, so an outage delays a schedule once (`wait.ts`).
 - At each occurrence the readiness check still runs. The servers that are not ready are
   recorded on the run, each with its status and marked `skipped`, and named in the trigger
   the run is started from (`metadata.skip`, beside `metadata.servers`: every server the check
@@ -82,9 +89,10 @@ unavailable, is not configured or may not be used does not refuse the schedule:
 - A check that names no server, or that could not be made at all, still stops the occurrence.
 
 An owner who wants the schedule to run only with every server ready sets `mcpStrict` on it
-("Only run when every MCP server is ready" in the form). Such a schedule behaves as the
-paragraphs above describe: it is refused while a server is not ready, and a failed check
-stops the occurrence and suspends it.
+("If a tool is unavailable: Skip the run" in the form). When its servers only cannot be
+reached, the run waits as above and is then skipped (`skipped_mcp`), which is no failure and
+never suspends the schedule. When one needs sign-in, setup or access, it behaves as the
+paragraphs above describe: the occurrence is refused and the schedule suspended.
 
 The schedule card shows failed servers and links to the selected agent for recovery.
 A pure pause remains available even when MCP validation fails. This change does not
@@ -349,6 +357,28 @@ with `consent_changed`, since consent writes do not move the schedule's edit gen
 form therefore sends a save that changes only the choice (tools, questions, the whole agent or
 the lifetime), or that finds the grant not in force, to the confirmation endpoint, and sends
 nothing when the grant in force is already what it shows.
+
+### Time that starts again when the owner signs in
+
+A grant ends, and its owner used to have to come back and confirm the same thing again. Each
+completed sign-in now moves the end on (`createSignInRenewal`, `createScheduleRenewal`, and
+`renewGrants` for event subscriptions). `refresh` moves `grantedAtMs` and `absoluteExpiresAtMs`
+and nothing else: the revision, tools, pins and asks stay, so it can never allow more.
+
+- Renewed: a grant that would be `active` if the clock were ignored, run out or not, for as long as
+  it was first given and never longer than today's maximum.
+- Left alone: a grant that is revoked, or changed in any way that asks the owner again; one of an
+  automation its owner paused, or that has no run left; and one given for less than 168 hours (or
+  the maximum, when that is less), which was made to end.
+- A schedule that was turned off only because its grant ran out (`consent_expired`) is turned on
+  again for its next time. Any other stop stays a stop.
+- The write is conditional on the grant that was judged (`extendRunGrant`), so a withdrawal or an
+  edit at the same moment wins.
+- A refreshed session is not a sign-in: an open tab refreshes with nobody there. The work starts
+  after the sign-in is answered and cannot delay or fail it.
+
+Operators turn it off with `interface.schedules.mcpConsent.renewOnSignIn: false` and
+`endpoints.agents.events.renewGrantsOnSignIn: false`.
 
 ### A tool that changes after it was allowed
 

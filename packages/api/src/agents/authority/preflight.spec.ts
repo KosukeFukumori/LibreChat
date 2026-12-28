@@ -205,6 +205,41 @@ async function setup(
   return { preflight, probed, ready, expired, state, servers, listed, host, gate, storage, deps };
 }
 
+it('checks a server with the key of each agent that has its own, and with no other', async () => {
+  const { deps, servers, preflight } = await setup();
+  const asking = {
+    ...servers.warehouse,
+    customUserVars: { KEY: { title: 'Key', description: '' } },
+  };
+  Object.assign(servers, { warehouse: asking });
+  const nodes = deps.getAgentGraphNodes;
+  deps.getAgentGraphNodes = async (...args) =>
+    (await nodes(...args)).map((node) => ({ ...node, secret_tools: ['mcp_warehouse'] }));
+  const check = () => preflight('agent_a', principal, { identity, concurrency: 2 });
+  await expect(check()).rejects.toMatchObject({ code: 'mcp_configuration_missing' });
+  expect(deps.connect).not.toHaveBeenCalled();
+
+  const readKey = jest.fn(async ({ agentId }: { agentId: string }) => ({
+    KEY: `made-up-${agentId}`,
+  }));
+  deps.readServerKey = readKey;
+  /** The deployment has turned secrets of agents off. */
+  await expect(check()).rejects.toMatchObject({ code: 'mcp_configuration_missing' });
+  expect(readKey).not.toHaveBeenCalled();
+  const agents = (await deps.getAppConfig({}))?.endpoints?.agents;
+  agents?.capabilities?.push(AgentCapabilities.secrets);
+  /** What the person saved is not read, so it cannot get in the way either. */
+  deps.findPluginAuthsByKeys = () => Promise.reject(new Error('unreadable'));
+  await expect(check()).resolves.toEqual([{ server: 'warehouse', status: 'ready' }]);
+  expect(deps.connect).toHaveBeenCalledTimes(1);
+  expect(deps.connect).toHaveBeenCalledWith(
+    expect.objectContaining({
+      customUserVars: { KEY: 'made-up-agent_a' },
+      serverConfig: expect.objectContaining({ agentKey: { agentId: 'agent_a', allowed: true } }),
+    }),
+  );
+});
+
 it("checks the servers an API key's grant allows, with no schedule to name", async () => {
   const { preflight, probed } = await setup();
   await expect(preflight('agent_a', principal, { identity, concurrency: 2 })).resolves.toEqual([
@@ -348,6 +383,28 @@ describe('a server the grant holds no consent for', () => {
     );
     await expect(check()).resolves.toEqual(ok);
     expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  it('is connected to for one tool there where the agent selects the whole server', async () => {
+    const { preflight, deps, storage } = await setup();
+    const { enrollment } = (await storage.readRunGrant(identity))!;
+    const grant = (tool: string) => ({
+      ...enrollment!,
+      consents: [],
+      tools: [{ agentId: 'agent_a', tools: [tool] }],
+    });
+    deps.getServerConfigs = async () => ({ notes });
+    deps.getAgentGraphNodes = async (ids) =>
+      ids.map((id) => ({ id, provider: 'test', model: 'test', tools: [every], agent_ids: [] }));
+    deps.connect = async () => ({
+      fetchToolsSnapshot: async () => ({ tools: [readTool], complete: true }),
+    });
+    const check = (tool: string) =>
+      preflight('agent_a', principal, { concurrency: 2, grant: grant(tool) });
+    await expect(check('query_mcp_notes')).resolves.toEqual(ok);
+    await expect(check('query_mcp_other')).resolves.toEqual([]);
+    // Its key can be read as a tool of this server or of another one.
+    await expect(check('query_mcp_other_mcp_notes')).resolves.toEqual([]);
   });
 
   it('is connected to for the agents the grant lists its tools for', async () => {

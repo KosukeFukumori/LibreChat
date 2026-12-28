@@ -41,6 +41,7 @@ import type {
 } from '~/types/schedule';
 import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
 import { runAsSystem } from '~/config/tenantContext';
+import { leavesIndexes } from '~/utils/retry';
 import logger from '~/config/winston';
 
 /** A verified connection's immutable subscription IDs and the original Stop event time. */
@@ -503,6 +504,11 @@ export type TriggerRuns = {
    */
   recorded: () => Promise<boolean>;
   /**
+   * Makes the collection hold a subscription's row, as its first write otherwise does: for a
+   * process that writes none itself, beside one whose login may not drop an index.
+   */
+  prepare: () => Promise<boolean>;
+  /**
    * Claims the right to count a run into its subject's own tally, once: `true` for the one
    * caller whose write marked the row, `false` for every later one and for a ref no row is
    * kept under. Mark first, count after: a crash between the two leaves the run uncounted,
@@ -568,17 +574,7 @@ export type TriggerRunStopping = {
   jobCreatedAt?: Date;
 };
 
-type RecentField =
-  | 'delivery'
-  | 'status'
-  | 'firedAt'
-  | 'error'
-  | 'withheld'
-  | 'conversationId'
-  | 'reply'
-  | 'stopped'
-  | 'manualAdmitted';
-const RECENT: readonly RecentField[] = [
+const RECENT = [
   'delivery',
   'status',
   'firedAt',
@@ -588,19 +584,11 @@ const RECENT: readonly RecentField[] = [
   'manualAdmitted',
   'reply',
   'stopped',
-];
+] as const;
+type RecentField = (typeof RECENT)[number];
 
 /** What a sweep is handed of a stranded run. */
-type StrandedField =
-  | 'status'
-  | 'owner'
-  | 'tenantId'
-  | 'firedAt'
-  | 'revision'
-  | 'conversationId'
-  | 'jobCreatedAt'
-  | 'manualAdmitted';
-const STRANDED: readonly StrandedField[] = [
+const STRANDED = [
   'status',
   'owner',
   'tenantId',
@@ -609,7 +597,8 @@ const STRANDED: readonly StrandedField[] = [
   'conversationId',
   'jobCreatedAt',
   'manualAdmitted',
-];
+] as const;
+type StrandedField = (typeof STRANDED)[number];
 
 export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerRuns {
   const Run = () => mongoose.models.ScheduleRun as Model<IScheduleRunDocument>;
@@ -656,6 +645,14 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
    */
   async function retire(names: ReadonlySet<string | undefined>): Promise<void> {
     if (Date.now() - refusedAt < RETIRE_RETRY_MS) return;
+    if (leavesIndexes()) {
+      refusedAt = Date.now();
+      rejected = true;
+      logger.error(
+        '[events] event subscription runs are refused until the web process has dropped the run indexes earlier releases declared',
+      );
+      return;
+    }
     const again = dropped;
     for (const name of RETIRED_RUN_INDEXES) {
       if (!names.has(name)) continue;
@@ -1781,5 +1778,6 @@ export function createTriggerRuns(mongoose: typeof import('mongoose')): TriggerR
     delivered,
     onRecord,
     recorded,
+    prepare: () => runAsSystem(writable),
   };
 }

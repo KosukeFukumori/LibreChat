@@ -608,6 +608,15 @@ describe('endpointSchema addParams validation', () => {
 });
 
 describe('agentsEndpointSchema', () => {
+  it('limits the secrets of an agent, also where only one limit is set', () => {
+    expect(agentsEndpointSchema.parse({}).secrets).toBeUndefined();
+    expect(agentsEndpointSchema.parse({ secrets: { maxPerAgent: 3 } }).secrets).toEqual({
+      maxPerAgent: 3,
+      maxNoteLength: 300,
+    });
+    expect(agentsEndpointSchema.safeParse({ secrets: { maxPerAgent: 21 } }).success).toBe(false);
+  });
+
   it('parses the stable prompt context setting, off by default', () => {
     expect(agentsEndpointSchema.parse({ promptCache: {} }).promptCache?.stableContext).toBe(false);
     expect(
@@ -755,6 +764,23 @@ describe('agentsEndpointSchema', () => {
       statefulCodeSessions: { allowedEnvironments: ['user'], principalWorkers },
     });
     expect(result.statefulCodeSessions?.principalWorkers).toEqual(principalWorkers);
+  });
+
+  it.each([
+    [{}, true],
+    [{ enabled: false }, false],
+  ])('reads browser setup %j as on unless it is switched off', (browserSetup, enabled) => {
+    const result = agentsEndpointSchema.parse({
+      statefulCodeSessions: { allowedEnvironments: ['user'], principalWorkers: { browserSetup } },
+    });
+    const parsed = result.statefulCodeSessions?.principalWorkers?.browserSetup;
+    expect(parsed).toMatchObject({
+      enabled,
+      maxPending: 128,
+      readyWaitMs: 1000,
+      readyCacheMs: 300000,
+    });
+    expect(parsed).not.toHaveProperty('instance');
   });
 
   it.each([-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1])(

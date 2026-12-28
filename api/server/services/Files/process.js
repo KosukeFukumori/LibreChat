@@ -24,6 +24,7 @@ const {
 } = require('librechat-data-provider');
 const { logger, runAsSystem } = require('@librechat/data-schemas');
 const {
+  isRagEnabled,
   sanitizeFilename,
   getSafeErrorMetadata,
   isMissingStorageError,
@@ -39,7 +40,8 @@ const {
   resolveUploadFallback,
   UPLOAD_EXTRACTED_TEXT_PLANS,
   MAX_STORED_EXTRACTED_TEXT_BYTES,
-  inspectContent,
+  abortOnClose,
+  inspectLargeContent,
   extractFileContent,
   hasActiveFileFieldPolicy,
   sendUploadSuccess,
@@ -49,6 +51,7 @@ const {
   createRecordExists,
   createStoredUploadDelete,
   withStoredUploadCleanup,
+  createOwnedFileWriter,
   recordAgentUpload,
   resolveAgentUploadBasePath,
   shouldConvertAgentUploadImage,
@@ -181,6 +184,12 @@ const getDeleteMethod = ({ source, deletionMethods }) => {
   return deleteFile;
 };
 
+const createOwnedFile = createOwnedFileWriter({
+  createFile: (...args) => db.createFile(...args),
+  isOwnerActive: (userId) => db.isAgentTriggerPrincipalActive(userId),
+  removeRecord: (fileId) => db.deleteFile(fileId),
+});
+
 const resolveUploadDeleteFile = (source) =>
   createStoredUploadDelete({
     source,
@@ -204,6 +213,8 @@ const resolveUploadDeleteFile = (source) =>
 const processDeleteRequest = async ({ req, files }) => {
   const resolvedFileIds = new Set();
   const failedFileIds = new Set();
+  const removedFileIds = new Set();
+  const ragEnabled = isRagEnabled(process.env.RAG_API_URL);
   const deletionMethods = {};
   const promises = [];
 
@@ -227,6 +238,8 @@ const processDeleteRequest = async ({ req, files }) => {
         isFileStorageClean: db.isFileStorageClean,
         fileStorage: getFileStorage(),
         logger,
+        ragEnabled,
+        onRemoval: () => removedFileIds.add(file.file_id),
       }),
       promises,
       resolvedFileIds,
@@ -239,12 +252,19 @@ const processDeleteRequest = async ({ req, files }) => {
     {
       deletedFileIds: [...resolvedFileIds],
       failedFileIds: [...failedFileIds],
+      removedFileIds,
       files,
       userId: req.user.id,
+      tenantId: req.user.tenantId,
+      settleHours: req.config?.fileConfig?.vectorUploadSettleHours,
+      fileConfig: req.config?.fileConfig,
+      ragEnabled,
     },
     {
       deleteFiles: db.deleteFiles,
+      getClaimedFiles: db.getClaimedFiles,
       removeAgentResourceFilesFromAllAgents: db.removeAgentResourceFilesFromAllAgents,
+      failTrashedFiles: db.failTrashedFiles,
       logger,
     },
   );
@@ -509,7 +529,9 @@ const processImageFile = async ({ req, res, metadata, returnFile = false, sseStr
     return fileInfo;
   }
 
-  const result = await withStoredUploadCleanup(storedCleanup, () => db.createFile(fileInfo, true));
+  const result = await withStoredUploadCleanup(storedCleanup, () =>
+    createOwnedFile(fileInfo, true),
+  );
   sendUploadSuccess(res, sseStream, 'File uploaded and processed successfully', result);
 };
 
@@ -708,9 +730,11 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
         ])
       ) {
         const content = isTranscript ? { transcript: text } : { extractedText: text };
-        const finding = inspectContent(extractFileContent(content), {
-          filters: appConfig.filters,
-        });
+        const finding = await inspectLargeContent(
+          extractFileContent(content),
+          { filters: appConfig.filters },
+          abortOnClose(res),
+        );
         if (finding != null) {
           const blockResponse = contentFilterBlockResponse(finding);
           if (sseStream) {
@@ -790,7 +814,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
         link: agentFileLink,
         addLink: db.addAgentResourceFile,
         removeLinks: db.removeAgentResourceFiles,
-        createRecord: () => db.createFile(fileInfo, true),
+        createRecord: () => createOwnedFile(fileInfo, true),
       });
       sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', result);
     };
@@ -926,6 +950,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     isMessageAttachment: messageAttachment,
     endpointConfig,
     filters: appConfig?.filters,
+    signal: abortOnClose(res),
   });
 
   // Dual storage pattern for RAG files: Storage + Vector DB
@@ -1159,7 +1184,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     link: agentFileLink,
     addLink: db.addAgentResourceFile,
     removeLinks: db.removeAgentResourceFiles,
-    createRecord: () => db.createFile(fileInfo, true),
+    createRecord: () => createOwnedFile(fileInfo, true),
   });
 
   sendUploadSuccess(

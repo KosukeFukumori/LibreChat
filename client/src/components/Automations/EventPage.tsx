@@ -34,6 +34,7 @@ import { useSaveShortcut } from '~/components/Workspace/Page/guard';
 import { useAuthContext, useHasAccess, useLocalize } from '~/hooks';
 import Project from '~/components/SidePanel/Agents/Events/Project';
 import TestDialog from '~/components/SidePanel/Agents/Events/Test';
+import EventAccess, { NewEventAccess } from './EventAccess';
 import Status from '~/components/Workspace/Page/Status';
 import useAgentsMap from '~/hooks/Agents/useAgentsMap';
 import Back from '~/components/Workspace/Page/Back';
@@ -41,7 +42,6 @@ import { subscriptionTitle } from './items';
 import EventFollowed from './EventFollowed';
 import { useEventForm } from './eventForm';
 import DeleteDialog from './DeleteDialog';
-import EventAccess from './EventAccess';
 import RunNow from './RunNow';
 import '~/components/Workspace/Page/page.css';
 
@@ -430,7 +430,11 @@ function EventPageBody({
                       aria-describedby={`${id}-prompt-note`}
                     />
                     <p id={`${id}-prompt-note`} className="text-text-secondary text-xs">
-                      {localize('com_ui_events_prompt_note')}
+                      {localize(
+                        current?.madeBy === 'agent'
+                          ? 'com_ui_events_prompt_note_followed'
+                          : 'com_ui_events_prompt_note',
+                      )}
                     </p>
                     {placeholders && (
                       <Placeholders
@@ -474,14 +478,20 @@ function EventPageBody({
                 </Section>
               </fieldset>
 
+              {f.picksTools && (
+                <Section title={localize('com_ui_events_grant_title')}>
+                  <NewEventAccess f={f} />
+                </Section>
+              )}
+
               {!isNew && current != null && (
                 <Section title={localize('com_ui_schedule_state')}>
                   <div className="flex flex-col gap-4">
                     <RowHead id={`${id}-active-label`} label={localize('com_ui_schedule_enabled')}>
                       <Switch
                         id={`${id}-active`}
-                        checked={current.enabled}
-                        disabled={readOnly || removed || f.toggling || f.isSaving}
+                        checked={!f.replacing && current.enabled}
+                        disabled={readOnly || removed || f.replacing || f.toggling || f.isSaving}
                         aria-busy={f.toggling}
                         aria-labelledby={`${id}-active-label`}
                         onCheckedChange={f.toggleEnabled}
@@ -523,7 +533,7 @@ function EventPageBody({
 
                     <EventAccess f={f} readOnly={readOnly} />
 
-                    <EventRecentRuns subscription={current} headingId={runsHeadingId} />
+                    <EventRecentRuns subscription={current} headingId={runsHeadingId} page />
                   </div>
                 </Section>
               )}

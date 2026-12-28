@@ -1,12 +1,14 @@
 import { useCallback } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { QueryKeys, PermissionBits, dataService } from 'librechat-data-provider';
+import { QueryKeys, MutationKeys, PermissionBits, dataService } from 'librechat-data-provider';
 import type {
   TArtifact,
   TArtifactView,
   TArtifactDetail,
   TCopyArtifact,
   TArtifactReport,
+  TArtifactMarkup,
+  TSavedArtifactMarkup,
   TUpdateArtifact,
   TArtifactLink,
   TPublishArtifact,
@@ -36,11 +38,14 @@ export const useSaveArtifactLinkMutation = (id: string) => {
   return useMutation<TArtifactLink, unknown, TSaveArtifactLink>(
     (payload) => dataService.saveArtifactLink(id, payload),
     {
-      onSuccess: (link) =>
+      onSuccess: (link) => {
         client.setQueryData<TArtifactLinkState>([QueryKeys.artifactLink, id], (state) => ({
           ...state,
           link,
-        })),
+        }));
+        /** The library marks the ones that have a link. */
+        void client.invalidateQueries([QueryKeys.artifacts]);
+      },
       onError: () => void client.invalidateQueries([QueryKeys.artifactLink, id]),
     },
   );
@@ -51,21 +56,30 @@ export const useWithdrawArtifactLinkMutation = (id: string) => {
   return useMutation<{ withdrawn: boolean }, unknown, void>(
     () => dataService.withdrawArtifactLink(id),
     {
-      onSuccess: () =>
+      onSuccess: () => {
         client.setQueryData<TArtifactLinkState>([QueryKeys.artifactLink, id], (state) => ({
           ...state,
           link: null,
-        })),
+        }));
+        void client.invalidateQueries([QueryKeys.artifacts]);
+      },
       onError: () => void client.invalidateQueries([QueryKeys.artifactLink, id]),
     },
   );
 };
+
+/** Saves where a person marked a version, for the message that they put it in. */
+export const useSaveArtifactMarkupMutation = (id: string) =>
+  useMutation<TSavedArtifactMarkup, unknown, { version: number; markup: TArtifactMarkup }>(
+    ({ version, markup }) => dataService.saveArtifactMarkup(id, version, markup),
+  );
 
 export const usePublishArtifactMutation = (id: string) => {
   const client = useQueryClient();
   return useMutation<TArtifactDetail, unknown, TPublishArtifact, number>(
     (payload) => dataService.publishArtifact(id, payload),
     {
+      mutationKey: [MutationKeys.publishArtifact, id],
       onMutate: () => Date.now(),
       /** A refusal says what is left of the access, also if asking about it again fails. */
       onError: (error, _payload, askedAt = 0) => {

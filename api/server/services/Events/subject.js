@@ -11,6 +11,7 @@ const {
 const {
   createProviders,
   createReplySources,
+  awaitsReply,
   createAnswerReader,
   getAgentCheckpointer,
   GenerationJobManager,
@@ -18,10 +19,18 @@ const {
   createSubscriptionHost,
   createManualCapSettlement,
   createRunBalanceCheck,
+  createSkillLister,
+  createServerToolLister,
   createScheduledPauseCheck,
 } = require('@librechat/api');
 const { resolveAgentFireAccess } = require('~/server/services/Schedules/access');
 const { getModelsConfig } = require('~/server/controllers/ModelController');
+const {
+  getSkillDbMethods,
+  withDeploymentSkillIds,
+} = require('~/server/services/Endpoints/agents/skillDeps');
+const { findAccessibleResources } = require('~/server/services/PermissionService');
+const { getMCPServerTools } = require('~/server/services/Config/mcp');
 const { getAppConfig } = require('~/server/services/Config/app');
 const { readinessDeps } = require('~/server/services/Schedules/mcp');
 const { getMCPServersRegistry } = require('~/config');
@@ -89,9 +98,20 @@ module.exports = createSubscriptionHost({
       getMCPServersRegistry().getAllServerConfigs(user.id, config, user.role),
   },
   readiness: readinessDeps,
+  // The tools of a whole server and the skills an agent uses, each to be allowed by itself.
+  groups: {
+    listTools: createServerToolLister({ ...readinessDeps, getCachedTools: getMCPServerTools }),
+    listSkills: createSkillLister({
+      findAccessibleResources,
+      withDeploymentSkillIds,
+      getRoleByName: methods.getRoleByName,
+      listSkillsByAccess: getSkillDbMethods().listSkillsByAccess,
+    }),
+  },
   // Posting a run's answer back where its event came from, in the install's name.
   reply: {
     answer: createAnswerReader(methods.getRunAnswer),
+    awaits: awaitsReply,
     source: createReplySources({
       getAppConfig,
       env: process.env,

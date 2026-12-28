@@ -7,6 +7,7 @@ export * from './react/thread';
 export * from './react/recall';
 export * from './react/latest';
 export { useShared } from './react/shared';
+export * from './react/area';
 export * from './react/approval';
 export {
   ArtifactRevisionsContext,
@@ -96,8 +97,14 @@ export {
   pendingQueuedTurnEnqueueIdsByConvoId,
 } from './react/steer/queue';
 export { recoveryDispositionsFamily } from './react/steer/recovery';
+export { heldSendFamily, returnedDraftFamily } from './react/held';
 export { ComposerRestoreProvider, useComposerRestoreHost } from './react/steer/restore';
-export type { RestoreToComposer, RewakeDrain, ComposerRestoreHost } from './react/steer/restore';
+export type {
+  RewakeDrain,
+  SubmitComposer,
+  RestoreToComposer,
+  ComposerRestoreHost,
+} from './react/steer/restore';
 export {
   getReasoningStateKey,
   replyDraftsByConvoId,
@@ -132,6 +139,7 @@ export {
   showStopButtonByIndex,
   abortScrollFamily,
   launchedConversationFamily,
+  sentMessageFamily,
 } from './react/generation';
 export { SteerHostProvider, useOptionalSteerHost, useSteerHost } from './react/steer/host';
 export type {
@@ -234,6 +242,7 @@ export type {
   MarkdownVariant,
   MessageCopyInput,
   MessageFeedbackWrite,
+  RatingAccept,
   MessageFeedbackEvents,
   ForkPreferences,
   ForkConversation,
@@ -249,6 +258,7 @@ export type {
   MessageAudioButtonProps,
   MessageSlotProps,
   WakeupSlotProps,
+  EventNoticeSlotProps,
   EventSubscriptionSlotProps,
   MessageBodySlotProps,
 } from './react/messages/host';
@@ -319,6 +329,8 @@ export {
   toolPanelSpacingClassName,
   ReasoningDisclosureContext,
 } from './react/parts/disclosure';
+export { usePanelChoice, usePanelState } from './react/parts/panel';
+export { ReplyMemoriesProvider } from './react/parts/memory';
 export type {
   ToolDisclosures,
   ToolContentQuery,
@@ -365,6 +377,7 @@ export {
   expandedAskActionsAtom,
   releasedComposerTextAtom,
 } from './react/parts/ask';
+export { approvalTextAtom, takePauseCardText } from './react/parts/unsent';
 export type {
   LiveAskPauses,
   AskAnswerStatus,

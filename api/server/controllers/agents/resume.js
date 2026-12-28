@@ -18,12 +18,11 @@ const {
   createHandoffStoreLoader,
   GenerationJobManager,
   isPendingActionStale,
-  resolveToolApprovalResume,
+  resolveResumeValue,
   recordToolApprovalAllows,
   resolveAgentBuilderAllowAlwaysPolicy,
   resolveRequestTenantId,
   getPluginHookSource,
-  resolveAskUserQuestionResume,
   buildResolvedAskUserQuestion,
   appendResolvedAskUserQuestion,
   attachAskUserQuestionAnswers,
@@ -41,9 +40,12 @@ const {
   isContentFilterError,
   preflightResumeContent,
   restoreSubagentContent,
+  resolveResumedArtifacts,
+  publishHeldArtifacts,
   reportLocatorTraversalFailure,
   getResumeProvenance,
   stampApprovalDecisions,
+  stampToolInputs,
   getUserFacingResumeError,
   decrementPendingRequest,
   checkAndIncrementPendingRequest,
@@ -88,13 +90,14 @@ const {
   resumedTerminalFailure,
   readEventBinding,
   readChatTurnState,
+  announceTurn,
   updateChatTurnState,
   bindViolationReporter,
   restoreImageArea,
+  openActionMetadata,
 } = require('@librechat/api');
 const { logViolation } = require('~/cache');
 const { disposeClient } = require('~/server/cleanup');
-const { decryptMetadata } = require('~/server/services/ActionService');
 const { checkPermission } = require('~/server/services/PermissionService');
 const {
   getMCPRequestContext,
@@ -257,7 +260,7 @@ const resumeContentProtectionDependencies = {
   getActions,
   getUserMemories,
   getRoleByName,
-  decryptMetadata,
+  openActionMetadata,
   canAccessAgent: (agent, user) =>
     checkPermission({
       userId: user.id,
@@ -267,61 +270,6 @@ const resumeContentProtectionDependencies = {
       requiredPermission: PermissionBits.VIEW,
     }),
 };
-
-/** De-duplicate a merged attachment list by a stable artifact identity. */
-function mergeAttachments(existing, incoming) {
-  const seen = new Set();
-  const out = [];
-  for (const attachment of [...(existing ?? []), ...(incoming ?? [])]) {
-    if (!attachment) {
-      continue;
-    }
-    const key =
-      attachment.file_id ??
-      attachment.filepath ??
-      attachment.filename ??
-      JSON.stringify(attachment);
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    out.push(attachment);
-  }
-  return out;
-}
-
-/**
- * Resolve the current segment's tool artifacts and merge them with any already
- * persisted on the response row. A resumed turn can span multiple pause segments;
- * each rebuilt client has its own `artifactPromises`, and the final finalize would
- * otherwise OVERWRITE the row's attachments with only the last segment's. Reading
- * the persisted row and merging keeps every segment's artifacts on the saved message.
- */
-async function resolveAccumulatedAttachments({
-  client,
-  userId,
-  conversationId,
-  responseMessageId,
-}) {
-  const promises = Array.isArray(client?.artifactPromises) ? client.artifactPromises : [];
-  const resolved = promises.length > 0 ? (await Promise.all(promises)).filter(Boolean) : [];
-  let existing = [];
-  if (responseMessageId) {
-    try {
-      const [row] = await getMessages(
-        { conversationId, messageId: responseMessageId, user: userId },
-        'attachments',
-      );
-      existing = Array.isArray(row?.attachments) ? row.attachments : [];
-    } catch (err) {
-      logger.warn(
-        '[ResumeAgentController] Failed to read prior attachments for merge',
-        getSafeErrorMetadata(err),
-      );
-    }
-  }
-  return mergeAttachments(existing, resolved);
-}
 
 /**
  * A resumed turn persists its response with a bare `saveMessage`, which writes the row and
@@ -380,6 +328,7 @@ async function persistRePauseProgress({
   }
   const content = await resolveSegmentContent(client, streamId, job.createdAt);
   stampApprovalDecisions(content, pendingAction, req.body.decisions);
+  stampToolInputs(content, await GenerationJobManager.getJobStore().getJob(streamId));
   const { userSubmittedPaths, userSubmittedMessageFieldPaths } = getResumeProvenance({
     content,
     pendingAction: meta.pendingAction,
@@ -387,11 +336,12 @@ async function persistRePauseProgress({
     existingPaths: meta.userSubmittedPaths,
     existingMessageFieldPaths: meta.userSubmittedMessageFieldPaths,
   });
-  const attachments = await resolveAccumulatedAttachments({
-    client,
+  const { attachments, append } = await resolveResumedArtifacts({
+    pending: client?.artifactPromises,
+    getMessages,
     userId,
     conversationId,
-    responseMessageId,
+    messageId: responseMessageId,
   });
   if (content.length === 0 && attachments.length === 0) {
     return;
@@ -419,7 +369,10 @@ async function persistRePauseProgress({
       unfinished: true,
       user: userId,
     },
-    { context: 'api/server/controllers/agents/resume.js - re-pause progress persist' },
+    {
+      context: 'api/server/controllers/agents/resume.js - re-pause progress persist',
+      appendAttachments: append,
+    },
   );
   if (!savedResponseMessage) {
     throw new Error('Re-pause response progress could not be persisted');
@@ -441,23 +394,6 @@ async function persistRePauseProgress({
 /** Untenanted jobs (pre-multi-tenancy) remain accessible if the userId check passes. */
 function hasTenantMismatch(job, user) {
   return job.metadata?.tenantId != null && job.metadata.tenantId !== user.tenantId;
-}
-
-/**
- * Build the SDK resume value from the wire decision payload, validating against the
- * pending action. Returns `{ resumeValue }` on success or `{ error }` with an HTTP
- * status for the route to surface.
- */
-function resolveResumeValue(pendingAction, body) {
-  const payload = pendingAction.payload;
-  if (payload?.type === 'tool_approval') {
-    const resolutions = Array.isArray(body.decisions) ? body.decisions : [];
-    return resolveToolApprovalResume(payload, resolutions);
-  }
-  if (payload?.type === 'ask_user_question') {
-    return resolveAskUserQuestionResume(payload, body);
-  }
-  return { status: 400, error: 'Unsupported pending action type' };
 }
 
 const observeHandoffResume = createHandoffResumeObserver(
@@ -540,6 +476,7 @@ async function finalizeResumedTurn({
   // part that breaks reload/rendering.
   const content = filterMalformedContentParts(rawContent);
   stampApprovalDecisions(content, pendingAction, req.body.decisions);
+  stampToolInputs(content, jobData);
   const { userSubmittedPaths, userSubmittedMessageFieldPaths } = getResumeProvenance({
     content,
     pendingAction: meta.pendingAction,
@@ -588,11 +525,12 @@ async function finalizeResumedTurn({
   // path bypasses it, so do it here or they vanish on reload / for late subscribers.
   // MERGE with any already on the row (earlier pause segments) rather than overwrite —
   // the final segment's client only holds its own segment's artifacts.
-  const attachments = await resolveAccumulatedAttachments({
-    client,
+  const { attachments, append } = await resolveResumedArtifacts({
+    pending: client?.artifactPromises,
+    getMessages,
     userId,
     conversationId,
-    responseMessageId,
+    messageId: responseMessageId,
   });
   if (attachments.length > 0) {
     responseMessage.attachments = attachments;
@@ -676,11 +614,15 @@ async function finalizeResumedTurn({
         interfaceConfig: req?.config?.interfaceConfig,
       },
       responseMessage,
-      { context: 'api/server/controllers/agents/resume.js - resumed response end' },
+      {
+        context: 'api/server/controllers/agents/resume.js - resumed response end',
+        appendAttachments: append,
+      },
     );
     if (!savedResponseMessage) {
       throw new Error('Resumed response could not be persisted before terminal publication');
     }
+    await publishHeldArtifacts({ append, response: responseMessage, getMessages, userId });
     await applyForcedRetention(
       { stampForcedRetention },
       {
@@ -1066,6 +1008,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
         ...(mapped.undecided && { undecided: mapped.undecided }),
         ...(mapped.disallowed && { disallowed: mapped.disallowed }),
         ...(mapped.incomplete && { incomplete: mapped.incomplete }),
+        ...(mapped.invalid && { invalid: mapped.invalid }),
       },
       generationProtocolVersion,
     );
@@ -1447,7 +1390,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       let eventActorRejection;
       try {
         const [eventParent, ownerAdmissible] = await Promise.all([
-          getConvo(userId, eventBinding.parentConversationId),
+          getConvo(userId, eventBinding.parentConversationId, { omitMessages: true }),
           isSubagentOwnerAdmissible(userId),
         ]);
         if (!ownerAdmissible) {
@@ -1588,6 +1531,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
           providerDrained: true,
           ...(resolvedAskUserQuestion && { resolvedAskUserQuestions }),
           toolDecisions: req.body.decisions,
+          toolInputs: mapped.resumeValue.answers,
           ...(userSubmittedPaths.length > 0 && { userSubmittedPaths }),
           ...(userSubmittedMessageFieldPaths.length > 0 && { userSubmittedMessageFieldPaths }),
         },
@@ -1875,7 +1819,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       // connection store; approved MCP / OAuth-overlay tools would then run without their
       // request-scoped connections. Pre-seeding with a null `res` + `cleanupOnResponse:false`
       // mirrors the normal stream path (request.js); torn down in the `finally` below.
-      updateChatTurnState(req, { streamId });
+      announceTurn(req, res, { streamId, createdAt: job.createdAt });
       getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
 
       sendGenerationJson(res, 200, schedule.acknowledgement, generationProtocolVersion);
@@ -1911,6 +1855,11 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
           codeWorkspaces: req.body.codeWorkspaces ?? req.resolvedConversation?.codeWorkspaces,
           parentMessageId: job.metadata.userMessage?.messageId ?? Constants.NO_PARENT,
         });
+      const publicStart = execution.publicStart(
+        eventActorResumePromise != null,
+        req.config?.endpoints?.agents,
+      );
+      await publicStart.beforeSetup();
       const result = await execution.save(() =>
         initializeClient({
           executionContext: restoreExecutionContext(req, job.metadata),
@@ -1987,11 +1936,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
           // An owner's resume keeps following the mode they choose; an unattended run's does not.
           followsCodeApprovalMode: !isUnattendedRun(job.metadata),
         });
-      const startPublic = execution.beginPublic(
-        req.config?.endpoints?.agents?.redisGenerationLease,
-        req.config?.endpoints?.agents?.redisFinalizationRecoveryTimeoutMs,
-      );
-      if (startPublic) await startPublic;
+      await publicStart.afterSetup();
 
       await applyInteractiveResumeCodeApproval(
         {

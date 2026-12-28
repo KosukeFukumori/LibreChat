@@ -1512,6 +1512,87 @@ describe('acquireManualRunLease / releaseLease', () => {
   });
 });
 
+describe('deferSchedule', () => {
+  it('keeps the run due but unclaimed until the time, and lets a manual run through', async () => {
+    const due = new Date(Date.now() - 60_000);
+    const { id, user } = await methods.createSchedule(scheduleData({ nextRunAt: due }));
+    const claimed = await methods.claimDueSchedule({ instanceId: 'w1', leaseMs: 60_000 });
+    const wait = { scheduledFor: due, until: new Date(due.getTime() + 300_000), servers: ['CS'] };
+    expect(await methods.deferSchedule(id, 'other', new Date(), wait)).toBe(false);
+    const later = new Date(Date.now() + 60_000);
+    expect(await methods.deferSchedule(id, claimed!.claimToken!, later, wait)).toBe(true);
+    expect((await getSchedule(id)).mcpWait).toEqual(wait);
+
+    expect(await methods.claimDueSchedule({ instanceId: 'w2', leaseMs: 60_000 })).toBeNull();
+    expect(await methods.getDueSchedules(new Date(0), 10)).toEqual([]);
+    expect((await getSchedule(id)).nextRunAt?.getTime()).toBe(due.getTime());
+
+    const manual = await methods.acquireManualRunLease(id, user, 60_000);
+    expect(manual?.id).toBe(id);
+    await methods.releaseLease(id, manual!.claimToken);
+
+    await Schedule.updateOne({ id }, { $set: { retryAt: new Date(Date.now() - 1) } });
+    expect((await methods.claimDueSchedule({ instanceId: 'w2', leaseMs: 60_000 }))?.id).toBe(id);
+  });
+});
+
+describe('decideScheduleWait', () => {
+  const due = new Date(Date.now() - 60_000);
+  const waiting = async () => {
+    const { id, user } = await methods.createSchedule(scheduleData({ nextRunAt: due }));
+    const claimed = await methods.claimDueSchedule({ instanceId: 'w1', leaseMs: 60_000 });
+    const wait = { scheduledFor: due, until: new Date(due.getTime() + 300_000), servers: ['CS'] };
+    const later = new Date(Date.now() + 60_000);
+    await methods.deferSchedule(id, claimed!.claimToken!, later, wait);
+    return { id, user, wait };
+  };
+
+  it('lets the run be claimed at once, with the decision on it', async () => {
+    const { id, user } = await waiting();
+    const decided = await methods.decideScheduleWait(id, user, due, 'skip');
+    expect(decided?.mcpWait?.decision).toBe('skip');
+    const claimed = await methods.claimDueSchedule({ instanceId: 'w2', leaseMs: 60_000 });
+    expect(claimed).toMatchObject({ id, mcpWait: { decision: 'skip' } });
+  });
+
+  it('has a check already going step aside', async () => {
+    const { id, user, wait } = await waiting();
+    await Schedule.updateOne({ id }, { $unset: { retryAt: 1 } });
+    const checking = await methods.claimDueSchedule({ instanceId: 'w1', leaseMs: 60_000 });
+    await methods.decideScheduleWait(id, user, due, 'run');
+    expect(await methods.revalidateClaim(id, checking!.claimToken!, true)).toBe(false);
+    const again = new Date(Date.now() + 60_000);
+    expect(await methods.deferSchedule(id, checking!.claimToken!, again, wait)).toBe(false);
+    expect((await getSchedule(id)).mcpWait?.decision).toBe('run');
+  });
+
+  it('refuses another owner, another occurrence, and one that is over', async () => {
+    const { id, user } = await waiting();
+    const stranger = new mongoose.Types.ObjectId().toString();
+    expect(await methods.decideScheduleWait(id, stranger, due, 'run')).toBeNull();
+    const other = new Date(due.getTime() + 1);
+    expect(await methods.decideScheduleWait(id, user, other, 'run')).toBeNull();
+    await Schedule.updateOne({ id }, { $set: { nextRunAt: new Date(Date.now() + 60_000) } });
+    expect(await methods.decideScheduleWait(id, user, due, 'run')).toBeNull();
+  });
+});
+
+describe('a run skipped for a server', () => {
+  it('keeps the servers for the card and never counts as a failure', async () => {
+    const schedule = await methods.createSchedule(scheduleData());
+    await Schedule.updateOne({ id: schedule.id }, { $set: { failureCount: 2 } });
+    const mcp = [{ server: 'CS', status: 'mcp_unavailable' as const, skipped: true as const }];
+    const scheduledFor = new Date('2026-07-20T12:00:00Z');
+    const run = { scheduleId: schedule.id, user: schedule.user, scheduledFor };
+    await methods.recordSkippedRun({ ...run, status: 'skipped_mcp', mcp }, 5);
+    const updated = await getSchedule(schedule.id);
+    expect(updated.enabled).toBe(true);
+    expect(updated.failureCount).toBe(2);
+    expect(updated.lastRun).toMatchObject({ status: 'skipped_mcp', mcp });
+    expect((await getRun(schedule.id, scheduledFor)).status).toBe('skipped_mcp');
+  });
+});
+
 describe('scheduled resume lease fencing', () => {
   it('atomically consumes the same live config generation and releases its lease', async () => {
     const schedule = await methods.createSchedule(scheduleData());
@@ -4417,5 +4498,63 @@ describe('getScheduledChat', () => {
     const winner = JSON.stringify(queryPlanner.winningPlan);
     expect(winner).toMatch(/"indexName":"user_1/);
     expect(winner).not.toContain('COLLSCAN');
+  });
+});
+
+describe('resumeSchedule', () => {
+  const nextRunAt = new Date('2030-01-01T08:00:00Z');
+  const consent = (revision = 'grant-1'): ISchedule['mcpConsent'] => ({
+    version: 1,
+    revision,
+    scheduleRevision: 3,
+    consents: [],
+    everything: true,
+    grantedAtMs: 1,
+    absoluteExpiresAtMs: 2,
+    revokedAtMs: null,
+  });
+  const stopped = (overrides: Partial<ISchedule> = {}) =>
+    Schedule.create(
+      scheduleData({
+        enabled: false,
+        disabledReason: 'mcp_reauth_required',
+        configRevision: 3,
+        failureCount: 1,
+        mcpConsent: consent(),
+        ...overrides,
+      }),
+    );
+  const resume = (schedule: Pick<ISchedule, 'id' | 'user'>) =>
+    methods.resumeSchedule({
+      id: schedule.id,
+      userId: schedule.user,
+      reason: 'mcp_reauth_required',
+      configRevision: 3,
+      grantRevision: 'grant-1',
+      nextRunAt,
+    });
+
+  it('turns the schedule on for its next time and keeps the grant made for it', async () => {
+    const schedule = await stopped();
+    expect(await resume(schedule)).toBe(true);
+    const after = await getSchedule(schedule.id);
+    expect(after).toMatchObject({ enabled: true, nextRunAt, failureCount: 0, configRevision: 3 });
+    expect(after.disabledReason).toBeUndefined();
+    expect(after.mcpConsent).toEqual(consent());
+    // A second sign-in finds nothing left to do.
+    expect(await resume(schedule)).toBe(false);
+  });
+
+  it.each<[string, Partial<ISchedule>]>([
+    ['its owner paused', { disabledReason: undefined }],
+    ['another reason stopped', { disabledReason: 'too_many_failures' }],
+    ['its owner edited since', { configRevision: 4 }],
+    ['has a withdrawn grant', { mcpConsent: consent('revoked') }],
+    ['has no run left', { finishedAt: new Date() }],
+    ['is being deleted', { deleting: true }],
+  ])('leaves off a schedule that %s', async (_name, overrides) => {
+    const schedule = await stopped(overrides);
+    expect(await resume(schedule)).toBe(false);
+    expect((await Schedule.findOne({ id: schedule.id }).lean())?.enabled).toBe(false);
   });
 });

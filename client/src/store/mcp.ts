@@ -42,6 +42,7 @@ export type MCPFailure =
   | 'remove'
   | 'rejected'
   | 'sign_in'
+  | 'refused'
   | 'timeout'
   | 'connect';
 
@@ -113,8 +114,13 @@ export interface MCPConnectResult {
 
 export const mcpConnectResultsAtom = atom<Record<string, MCPConnectResult>>({});
 
+/** Servers whose "sign-in ended" line was closed. One leaves the list once its sign-in works again,
+ *  so the line returns if that sign-in ends later. */
+export const mcpClosedSignInsAtom = atom<readonly string[]>([]);
+
 /** Clearing the map also fences late callbacks from the session that just ended. */
 export const resetMCPStateAtom = atom(null, (_get, set) => {
   set(mcpServerInitStatesAtom, {});
   set(mcpConnectResultsAtom, {});
+  set(mcpClosedSignInsAtom, []);
 });

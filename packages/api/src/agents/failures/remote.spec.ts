@@ -1,6 +1,8 @@
 import { errors } from 'undici';
+import { ErrorTypes } from 'librechat-data-provider';
 import { GraphRecursionError } from '@langchain/langgraph';
 import {
+  ModelNoAnswerError,
   AgentRunBalanceError,
   AgentModelPolicyError,
   TOOL_CALL_TRUNCATED_MESSAGE,
@@ -100,6 +102,20 @@ describe('createRemoteRunFailure', () => {
   });
 
   describe('message for the caller', () => {
+    it.each([false, true])(
+      'names the agent settings that get past a refusal of tools (protected: %s)',
+      (protectionEnabled) => {
+        const { failure, fail } = setup({ protectionEnabled });
+        const said =
+          "400 Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.";
+        const message = failure.describe(fail(refusal(said)), []);
+
+        expect(message).toContain('"Use Responses API"');
+        expect(message).toContain(ID);
+        expect(message).not.toMatch(/gpt-6-luna|\/v1\//);
+      },
+    );
+
     it('gives the reason the provider refused the request for', () => {
       const { failure, fail } = setup();
       expect(failure.describe(fail(refusal('400 messages.0.content is too long')), [])).toBe(
@@ -114,6 +130,26 @@ describe('createRemoteRunFailure', () => {
       expect(failure.describe(error, [])).not.toContain('YouTube');
       const other = fail(refusal('Quota exceeded', 429));
       expect(failure.describe(other, [], true)).not.toContain('YouTube');
+    });
+
+    it('gives the provider sentence out of a refusal that arrived as a JSON body', () => {
+      const { failure, fail } = setup();
+      const body = { type: 'error', error: { message: 'messages.0.content is too long' } };
+      const error = fail(refusal(`400 ${JSON.stringify(body)}`));
+      expect(failure.describe(error, [])).toBe(
+        `messages.0.content is too long (Response id: ${ID})`,
+      );
+    });
+
+    it('says a rate limit that arrived in the middle of an answer', () => {
+      const { failure, fail } = setup();
+      const error = fail(
+        Object.assign(new Error('Rate limit reached'), { code: 'rate_limit_exceeded' }),
+      );
+      expect(failure.describe(error, [])).toBe(
+        `The model provider is limiting requests. Try again later. (Response id: ${ID})`,
+      );
+      expect(failure.reason(error)).toBe('model_busy');
     });
 
     it('reads the status the AWS SDK keeps in its metadata', () => {
@@ -178,6 +214,12 @@ describe('createRemoteRunFailure', () => {
       expect(failure.describe(fail(refusal(text)), [])).toBe(GENERAL);
     });
 
+    it('withholds a sentence that held a key, even where its cut splits the mark', () => {
+      const { failure, fail } = setup();
+      const sentence = `${'word '.repeat(250)}AIzaMADEUP-0000000000000 was refused`;
+      expect(failure.describe(fail(refusal(sentence)), [])).toBe(GENERAL);
+    });
+
     it('recognizes what the cut would have split', () => {
       const { failure, fail } = setup({ maxProviderErrorChars: 20 });
       expect(failure.describe(fail(refusal('The upstream was at 10.11.12.13')), [])).toBe(GENERAL);
@@ -208,13 +250,15 @@ describe('createRemoteRunFailure', () => {
       },
     );
 
-    it.each([new AgentModelPolicyError(), new AgentRunBalanceError()])(
-      'keeps our own words: %s',
-      (error) => {
-        const { failure } = setup({ protectionEnabled: true });
-        expect(failure.describe(error, [])).toBe(error.message);
-      },
-    );
+    it.each([
+      new AgentModelPolicyError(),
+      new AgentRunBalanceError(),
+      new ModelNoAnswerError(ErrorTypes.MODEL_NO_ANSWER),
+      new ModelNoAnswerError(ErrorTypes.MODEL_TOOL_CALL_FAILED),
+    ])('keeps our own words: %s', (error) => {
+      const { failure } = setup({ protectionEnabled: true });
+      expect(failure.describe(error, [])).toBe(error.message);
+    });
 
     it('names the step limit and a tool call that was cut off', () => {
       const { failure, fail } = setup();

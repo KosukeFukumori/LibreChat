@@ -502,6 +502,31 @@ describe('reconciliation consults the durable trigger delivery', () => {
     );
   });
 
+  it.each([
+    [
+      'missed when no process took it in time',
+      { code: 'START_EXPIRED', status: 503 },
+      { status: 'missed', error: 'not_started', clearConversationId: true },
+    ],
+    [
+      'refused when its agent is gone or closed to its owner',
+      { code: 'FIRE_REJECTED', status: 403 },
+      { status: 'error', error: 'no_access', clearConversationId: true },
+    ],
+  ])('settles an undelivered run as %s', async (_name, failure, outcome) => {
+    const methods = await runReconcile(joblessRun(YOUNG()), async () => ({
+      status: 'dead',
+      lastError: {
+        message: 'internal text',
+        certainty: 'definite' as const,
+        retryable: false,
+        attemptedAt: new Date(),
+        ...failure,
+      },
+    }));
+    expect(methods.recordRunOutcome).toHaveBeenCalledWith(expect.objectContaining(outcome));
+  });
+
   it('replays admission-only MCP evidence without consulting a generation job', async () => {
     const methods = makeMethods(makeClaimedSchedule());
     (methods.getRunsForReconciliation as jest.Mock).mockResolvedValue([
@@ -1153,9 +1178,9 @@ describe('reconciliation preserves the intended outcome', () => {
 
 describe('one-time schedules', () => {
   const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000);
-  /** A one-time schedule due `minutes` ago, as it is stored. */
-  const once = (minutes: number, over: Partial<FireableSchedule> = {}) => {
-    const at = minutesAgo(minutes);
+  /** A one-time schedule due at a moment, or so many minutes ago, as it is stored. */
+  const once = (due: Date | number, over: Partial<FireableSchedule> = {}) => {
+    const at = typeof due === 'number' ? minutesAgo(due) : due;
     return makeClaimedSchedule({
       cadence: { frequency: 'cron', expression: '0 8 1 1 *', at },
       nextRunAt: at,
@@ -1244,8 +1269,9 @@ describe('one-time schedules', () => {
   });
 
   it("does not run the next year's occurrence that an older replica armed", async () => {
-    const lastRun = { scheduledFor: minutesAgo(525_600), status: 'success' } as never;
-    const methods = makeMethods(once(525_600, { nextRunAt: minutesAgo(1), lastRun }));
+    const at = minutesAgo(525_600);
+    const lastRun = { scheduledFor: at, status: 'success' } as never;
+    const methods = makeMethods(once(at, { nextRunAt: minutesAgo(1), lastRun }));
     const agentAccess = jest.fn(async () => 'ok' as const);
     await tickOnce(makeDeps(methods, { agentAccess }));
     expect(agentAccess).not.toHaveBeenCalled();
@@ -1257,13 +1283,16 @@ describe('one-time schedules', () => {
     it('finishes one that ran and tells a missed one apart', async () => {
       const at = minutesAgo(5);
       const noted = { scheduledFor: at, status: 'missed' } as never;
-      const ran = once(5, { id: 'ran', lastRun: { scheduledFor: at, status: 'success' } as never });
+      const ran = once(at, {
+        id: 'ran',
+        lastRun: { scheduledFor: at, status: 'success' } as never,
+      });
       const missed = once(5, { id: 'missed' });
       const methods = makeMethods(makeClaimedSchedule());
       methods.getEndedSchedules.mockResolvedValue([
         ran,
         missed,
-        once(5, { id: 'noted', lastRun: noted }),
+        once(at, { id: 'noted', lastRun: noted }),
       ]);
       await reconcileOnce(makeDeps(methods));
       // Startup makes a pass of its own, so each call may be there twice.
@@ -1323,6 +1352,27 @@ describe('one-time schedules', () => {
 });
 
 describe('repeating schedules that end', () => {
+  // Half past the hour, away from the hourly run: just after a full hour, that run is before an
+  // end an hour ago and may still start. Only the date is held; the engine keeps its timers.
+  beforeEach(() => {
+    jest.useFakeTimers({
+      now: new Date('2026-12-01T12:30:00Z'),
+      doNotFake: [
+        'hrtime',
+        'nextTick',
+        'performance',
+        'queueMicrotask',
+        'setImmediate',
+        'clearImmediate',
+        'setInterval',
+        'clearInterval',
+        'setTimeout',
+        'clearTimeout',
+      ],
+    });
+  });
+  afterEach(() => jest.useRealTimers());
+
   const inHours = (hours: number) => new Date(Date.now() + hours * 60 * 60_000);
   /** One that runs every hour, due a minute ago, with an end `hours` from now. */
   const ending = (hours: number, over: Partial<FireableSchedule> = {}) =>
@@ -1421,7 +1471,11 @@ describe('runTick at capacity', () => {
     const methods = held();
     await liveTick(makeDeps(methods, full));
 
-    expect(methods.markCapacityFull).toHaveBeenCalledWith(expect.any(Date), undefined);
+    expect(methods.markCapacityFull).toHaveBeenCalledWith(
+      expect.any(Date),
+      expect.any(Date),
+      undefined,
+    );
   });
 
   it("notes only the schedule held back by its owner's lower limit", async () => {
@@ -1430,6 +1484,8 @@ describe('runTick at capacity', () => {
       user ? { ...LIMITS, fireConcurrency: 1 } : LIMITS;
     await liveTick(makeDeps(methods, { ...full, getLimits }));
 
-    expect(methods.markCapacityFull).toHaveBeenCalledWith(expect.any(Date), ['sched-1']);
+    expect(methods.markCapacityFull).toHaveBeenCalledWith(expect.any(Date), expect.any(Date), [
+      'sched-1',
+    ]);
   });
 });

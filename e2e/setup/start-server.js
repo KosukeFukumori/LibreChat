@@ -3,6 +3,7 @@ const http = require('http');
 const net = require('net');
 const path = require('path');
 require('dotenv').config();
+const { createFolder, stopMongo } = require('./mongo');
 
 const DEFAULT_MONGO_URI = 'mongodb://127.0.0.1:27017/LibreChat-e2e';
 const DEFAULT_RUNTIME_ENV_PATH = path.resolve(__dirname, '../specs/.test-results/runtime-env.json');
@@ -163,19 +164,22 @@ async function maybeStartMemoryMongo() {
       mongoServer = undefined;
       mongoStopped = true;
       if (instance) {
-        await instance.stop();
+        await stopMongo(instance);
       }
     },
     { phase: 'post-drain', priority: -1000 },
   );
 
   const { MongoMemoryServer } = require('mongodb-memory-server');
-  const pendingMongo = MongoMemoryServer.create({
-    instance: {
-      dbName,
-      ip: '127.0.0.1',
-    },
-  });
+  const pendingMongo = createFolder().then((dbPath) =>
+    MongoMemoryServer.create({
+      instance: {
+        dbName,
+        dbPath,
+        ip: '127.0.0.1',
+      },
+    }),
+  );
   mongoServerPromise = pendingMongo;
   try {
     const created = await pendingMongo;
@@ -230,7 +234,7 @@ async function exposeScheduleTick() {
   };
 
   const tickServer = http.createServer(async (req, res) => {
-    if (req.method !== 'POST' || req.url !== '/tick') {
+    if (req.method !== 'POST' || (req.url !== '/tick' && req.url !== '/reconcile')) {
       res.writeHead(404).end();
       return;
     }
@@ -239,7 +243,7 @@ async function exposeScheduleTick() {
       return;
     }
     try {
-      await engine.runTick();
+      await (req.url === '/tick' ? engine.runTick() : engine.reconcile());
       res.writeHead(204).end();
     } catch (error) {
       console.error('[e2e] Schedule tick failed:', error);

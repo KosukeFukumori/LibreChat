@@ -167,6 +167,8 @@ it("removes the id of an artifact's public link from addresses", () => {
     note: 'opened https://chat.example.com/share/artifact/redacted',
   });
   expect(sanitizeTelemetryUrl(`/share/artifact/${linkId}`)).toBe('/share/artifact/redacted');
+  /** What an open page sends to ask whether it may go on holds the signed addresses. */
+  expect(isCredentialRequest({ 'http.url': `/api/share/artifact/${linkId}/check` })).toBe(true);
 });
 
 it('removes the signed token from the address of an artifact', () => {
@@ -413,6 +415,11 @@ it.each([
   '/api/mcp/servers',
   '/api/mcp/servers/server-123',
   '/api/agents/actions/agent-123',
+  '/api/agents/agent-123/secrets',
+  '/api/agents/agent-123/secrets/SHOP_TOKEN',
+  '/librechat/api/agents/agent-123/secrets/SHOP_TOKEN/',
+  '/api/agents/secrets/mine/agent-123',
+  '/librechat/api/agents/secrets/mine/agent-123/SHOP_TOKEN',
   '/api/actions/action-123/oauth/callback',
   '/api/pull-requests/oauth/connect',
   '/api/integrations/github/connect',
@@ -475,6 +482,7 @@ it.each([
   '/api/artifacts/embeds',
   '/chat/api/artifacts/embeds/',
   '/chat/api/share/share_1/artifacts/embeds',
+  '/chat/api/share/share_1/artifacts/artifact-123/versions/2/check/',
   '/app/api/auth/refresh',
   '/app/oauth/openid/callback',
   '/proxy/api/app/oauth/openid/callback',

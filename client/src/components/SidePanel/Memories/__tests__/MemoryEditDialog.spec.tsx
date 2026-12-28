@@ -7,6 +7,7 @@ const mockShowToast = jest.fn();
 let mockMemories: TUserMemory[] = [];
 let mockTotalTokens = 12;
 let mockTokenLimit = 10000;
+let mockSaving = false;
 
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
@@ -17,7 +18,7 @@ jest.mock('~/hooks', () => ({
 jest.mock('~/data-provider', () => ({
   useUpdateMemoryMutation: () => ({
     mutate: mockUpdateMemory,
-    isLoading: false,
+    isLoading: mockSaving,
   }),
   useMemoriesQuery: () => ({
     data: {
@@ -42,6 +43,57 @@ describe('MemoryEditDialog', () => {
     mockMemories = [];
     mockTotalTokens = 12;
     mockTokenLimit = 10000;
+    mockSaving = false;
+  });
+
+  it('keeps typed text through a list reload, and drops it after a reload while closed', () => {
+    const memory: TUserMemory = {
+      _id: 'mem-reload',
+      key: 'favorite_editor',
+      value: 'Vim',
+      updated_at: '2026-12-05T12:00:00.000Z',
+      tokenCount: 2,
+    };
+    const dialog = (current: TUserMemory, open = true) => (
+      <MemoryEditDialog memory={current} open={open} onOpenChange={jest.fn()}>
+        <span />
+      </MemoryEditDialog>
+    );
+    mockMemories = [memory];
+    const { rerender } = render(dialog(memory));
+    fireEvent.change(screen.getByLabelText('com_ui_value'), { target: { value: 'Emacs' } });
+
+    rerender(dialog({ ...memory }));
+
+    expect(screen.getByLabelText('com_ui_value')).toHaveValue('Emacs');
+
+    rerender(dialog({ ...memory }, false));
+    rerender(dialog({ ...memory }));
+
+    expect(screen.getByLabelText('com_ui_value')).toHaveValue('Vim');
+  });
+
+  it('takes no second save and no more typing while a save is running', () => {
+    const memory: TUserMemory = {
+      _id: 'mem-saving',
+      key: 'favorite_editor',
+      value: 'Vim',
+      updated_at: '2026-12-05T12:00:00.000Z',
+      tokenCount: 2,
+    };
+    mockMemories = [memory];
+    mockSaving = true;
+
+    render(
+      <MemoryEditDialog memory={memory} open={true} onOpenChange={jest.fn()}>
+        <span />
+      </MemoryEditDialog>,
+    );
+    fireEvent.keyDown(screen.getByLabelText('com_ui_value'), { key: 'Enter', ctrlKey: true });
+
+    expect(mockUpdateMemory).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('com_ui_value')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('com_ui_key')).toHaveAttribute('readonly');
   });
 
   it('allows editing and saving a memory whose key contains digits', () => {

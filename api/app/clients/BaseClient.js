@@ -14,6 +14,7 @@ const {
   encodeAndFormatVideos,
   getTransactionsConfig,
   encodeAndFormatDocuments,
+  noteSentFiles,
   replayMessageAttachments,
   getLangfuseTraceMessageFields,
   isContentFilterError,
@@ -24,7 +25,7 @@ const {
   scopeHistoricalReplay,
   withoutUnsentFiles,
   isModelBoundAttachmentFile,
-  isToolOwnedAttachment,
+  sortMessageFiles,
   partitionRequestAttachments,
   withBalanceReservations,
   findCheckpointSummaryPart,
@@ -52,11 +53,12 @@ const {
   orderHistory,
   selectReusedUserMessage,
   stampMessageTrigger,
+  pluginNoteFields,
+  assertAnswer,
   readChatTurnState,
 } = require('@librechat/api');
 const {
   Constants,
-  FileSources,
   Tools,
   ErrorTypes,
   ContentTypes,
@@ -65,7 +67,6 @@ const {
   isParamEndpoint,
   isAgentsEndpoint,
   supportsBalanceCheck,
-  isBedrockDocumentType,
   HITL_MESSAGE_FILTER_FIELDS,
   stripReasoningLabelMetadata,
   resolveTurnLLMDeliveryPath,
@@ -144,7 +145,7 @@ const DISPLAY_ATTACHMENT_FIELDS = [
   'toolCallId',
   'name',
 ];
-const PER_MESSAGE_FILE_ATTACHMENT_FIELDS = ['messageId', 'toolCallId'];
+const PER_MESSAGE_FILE_ATTACHMENT_FIELDS = ['messageId', 'toolCallId', 'parts'];
 
 const pickFields = (source, fields) => {
   const picked = {};
@@ -478,6 +479,7 @@ class BaseClient {
       this.skipSaveUserMessage,
     );
     this.currentMessages = (await this.loadHistory(conversationId, head, reusedUserMessage)) ?? [];
+    assertAnswer(isEdited, this.currentMessages);
     this.conversationId = conversationId;
     this.reusedUserMessage = reusedUserMessage;
 
@@ -640,6 +642,7 @@ class BaseClient {
         skipSaveUserMessage: this.skipSaveUserMessage,
       }),
       imageAreaMessageFields(this.options.req, opts),
+      pluginNoteFields(this.options.req, opts),
       persistedReasoningOverrideFields({
         rawReasoningOverride: this.options.req?.body?.reasoningOverride,
         isEdited: opts.isEdited,
@@ -1699,6 +1702,7 @@ class BaseClient {
         model: this.modelOptions?.model ?? this.model,
         recipients: this.agentConfigs?.values(),
         onMissingFile,
+        onSentFile: noteSentFiles(message),
       },
       getStrategyFunctions,
     );
@@ -1718,6 +1722,7 @@ class BaseClient {
         endpoint: this.options.agent?.endpoint ?? this.options.endpoint,
         recipients: this.agentConfigs?.values(),
         onMissingFile,
+        onSentFile: noteSentFiles(message),
       },
       getStrategyFunctions,
     );
@@ -1735,6 +1740,7 @@ class BaseClient {
         endpoint: this.options.agent?.endpoint ?? this.options.endpoint,
         recipients: this.agentConfigs?.values(),
         onMissingFile,
+        onSentFile: noteSentFiles(message),
       },
       getStrategyFunctions,
     );
@@ -1755,6 +1761,7 @@ class BaseClient {
     const fileContext = await extractFileContext({
       attachments: textAttachments,
       req: this.options?.req,
+      onSentFile: noteSentFiles(message),
       tokenCountFn: (text) => countTokens(text),
     });
 
@@ -1786,69 +1793,11 @@ class BaseClient {
   }
 
   async processAttachments(message, attachments, fileConsumers, onMissingFile) {
-    const categorizedAttachments = {
-      images: [],
-      videos: [],
-      audios: [],
-      documents: [],
-    };
-
-    const allFiles = [];
-    const provider = this.options.agent?.provider ?? this.options.endpoint;
-    const isBedrock = provider === EModelEndpoint.bedrock;
-    const deliveryRouting = this.options.agent?.deliveryRouting;
-
-    /* The stored path records what upload time inferred from the endpoint it saw, and this
-     * turn may be running somewhere else: audio stored as `provider` under Google reaches
-     * an encoder that emits nothing for OpenAI, delivering neither media nor text. An
-     * explicit chooser decision is the user's and survives, and a record predating the
-     * field keeps its legacy handling. */
-    for (const file of attachments) {
-      /** @type {FileSources} */
-      const source = file.source ?? FileSources.local;
-      if (source === FileSources.text) {
-        allFiles.push(file);
-        continue;
-      }
-      const deliveryPath = this.getAttachmentDeliveryPath(file, fileConsumers);
-      if (deliveryPath === 'text' || deliveryPath === 'none') {
-        allFiles.push(file);
-        continue;
-      }
-      /* An explicit `provider` path is authoritative: lazy provisioning stamps
-       * `embedded`/`codeEnvRef` on files that are still meant for the model, so the
-       * legacy tool-provisioning exclusion only applies to records without one. */
-      if (deliveryPath !== 'provider' && isToolOwnedAttachment(file)) {
-        allFiles.push(file);
-        continue;
-      }
-
-      if (file.type.startsWith('image/')) {
-        categorizedAttachments.images.push(file);
-      } else if (file.type === 'application/pdf') {
-        categorizedAttachments.documents.push(file);
-        allFiles.push(file);
-      } else if (isBedrock && isBedrockDocumentType(file.type)) {
-        categorizedAttachments.documents.push(file);
-        allFiles.push(file);
-      } else if (file.type.startsWith('video/')) {
-        categorizedAttachments.videos.push(file);
-        allFiles.push(file);
-      } else if (file.type.startsWith('audio/')) {
-        categorizedAttachments.audios.push(file);
-        allFiles.push(file);
-      } else if (
-        file.type &&
-        deliveryRouting?.endpointConfig.supportedMimeTypes &&
-        deliveryRouting.fileConfig.checkType(
-          file.type,
-          deliveryRouting.endpointConfig.supportedMimeTypes,
-        )
-      ) {
-        categorizedAttachments.documents.push(file);
-        allFiles.push(file);
-      }
-    }
+    const { kept, ...categorizedAttachments } = sortMessageFiles(attachments, {
+      provider: this.options.agent?.provider ?? this.options.endpoint,
+      routing: this.options.agent?.deliveryRouting,
+      consumers: fileConsumers ?? this.options.agent?.fileConsumers,
+    });
 
     const [imageFiles] = await Promise.all([
       categorizedAttachments.images.length > 0
@@ -1865,12 +1814,10 @@ class BaseClient {
         : Promise.resolve([]),
     ]);
 
-    allFiles.push(...imageFiles);
-
     const seenFileIds = new Set();
     const uniqueFiles = [];
 
-    for (const file of allFiles) {
+    for (const file of [...kept, ...imageFiles]) {
       if (file.file_id && !seenFileIds.has(file.file_id)) {
         seenFileIds.add(file.file_id);
         uniqueFiles.push(file);

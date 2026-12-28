@@ -32,6 +32,9 @@ import ModerationActions, { JobStatus } from './Review/Actions';
 import { KINDS, STATES, errorCode, formatCount } from './meta';
 import OpenSidebar from '~/components/Chat/Menus/OpenSidebar';
 import useDrawerViewport from '~/hooks/Nav/useDrawerViewport';
+import Denied, { lacking, useMayCreate } from './Rights';
+import useLoadFailure from '~/hooks/useLoadFailure';
+import LoadError from '~/components/ui/LoadError';
 import { usePublishAccess } from './Publish';
 import InstallDialog from './InstallDialog';
 import { viewerSummary } from './Listings';
@@ -39,6 +42,7 @@ import { Payload } from './Review/Content';
 import Dependencies from './Dependencies';
 import ReportDialog from './ReportDialog';
 import Capabilities from './Capabilities';
+import useRetryDelays from './delays';
 import PageError from './PageError';
 import Connect from './Connect';
 import Retry from './Retry';
@@ -145,6 +149,13 @@ function Body({ detail }: { detail: TListingDetail }) {
   const { section, one } = KINDS[listing.kind];
   const Icon = SectionIcons[section];
   const connecting = installed && status.data?.state === 'needs_auth';
+  const installable = offered && !installed && !status.isError;
+  const updatable = offered && !status.isError && status.data?.updateAvailable === true;
+  const { may } = useMayCreate();
+  const denied =
+    (installable || updatable) && !status.isLoading
+      ? lacking(may, listing.kind, status.data?.requirements)
+      : [];
   const author = listing.author?.name;
   const isOwner = listing.mine === true;
   /** Only a live listing the caller does not own can be reported. */
@@ -192,14 +203,14 @@ function Body({ detail }: { detail: TListingDetail }) {
             </div>
           </div>
           <div className="ms-auto flex flex-wrap items-center gap-2">
-            {offered && !status.isError && status.data?.updateAvailable === true && (
-              <Button variant="submit" onClick={() => open('update')}>
+            {updatable && (
+              <Button variant="submit" disabled={denied.length > 0} onClick={() => open('update')}>
                 {localize('com_marketplace_update')}
               </Button>
             )}
-            {!installed && !status.isError && offered && (
+            {installable && (
               <Button
-                disabled={version == null || status.isLoading}
+                disabled={version == null || status.isLoading || denied.length > 0}
                 onClick={() => open('install')}
               >
                 {localize('com_marketplace_install')}
@@ -252,6 +263,7 @@ function Body({ detail }: { detail: TListingDetail }) {
             )}
           </div>
         </div>
+        <Denied kinds={denied} />
       </header>
       {listing.state === 'removed' && detail.removal?.reason && (
         <Alert variant="warning">
@@ -376,8 +388,10 @@ export default function Detail() {
 
   /** A taken-down or hidden listing refetches as not found while the cached detail is still held. */
   const missing = query.isError && errorCode(query.error) === ListingErrorCodes.NOT_FOUND;
+  const loadError = useLoadFailure(query);
+  const delays = useRetryDelays();
   let content: React.ReactNode;
-  if (query.isLoading) {
+  if (query.isLoading && !loadError) {
     content = (
       <div
         className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 py-4 md:px-6"
@@ -393,6 +407,19 @@ export default function Detail() {
         </div>
         <Skeleton className="h-4 w-3/4" />
         <Skeleton className="h-40" />
+      </div>
+    );
+  } else if (loadError && !missing) {
+    content = (
+      <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4 px-4 py-4 md:px-6">
+        <Back />
+        <div className="flex flex-1 flex-col">
+          <LoadError
+            title={localize('com_marketplace_listing_load_error')}
+            failure={loadError}
+            retryDelaysMs={delays}
+          />
+        </div>
       </div>
     );
   } else if (query.isError && !missing) {

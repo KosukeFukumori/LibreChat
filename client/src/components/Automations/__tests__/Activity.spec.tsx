@@ -2,8 +2,8 @@ import { RecoilRoot } from 'recoil';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { createStore, Provider as JotaiProvider } from 'jotai';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { dataService, Permissions, PermissionTypes } from 'librechat-data-provider';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { dataService, QueryKeys, Permissions, PermissionTypes } from 'librechat-data-provider';
 import type {
   EventActivityPage,
   Subscription,
@@ -56,7 +56,7 @@ jest.mock('~/hooks/useLocalize', () => ({
       com_ui_automations_activity_empty_description:
         'Runs from your schedules and event triggers will appear here.',
       com_ui_automations_activity_none_match: 'No activity matches these filters.',
-      com_ui_automations_error: 'This could not be loaded.',
+      com_ui_automations_activity_error: "Couldn't load your automation runs",
       com_ui_events_activity_more: 'Show older',
       com_ui_events_activity_run_success: 'Ran',
       com_ui_events_type_github_issue_opened: 'An issue is opened on GitHub',
@@ -228,12 +228,21 @@ function renderActivity(options?: {
   initialEntry?: string;
   canSchedules?: boolean;
   canEvents?: boolean;
+  rolePending?: boolean;
+  roleFailed?: boolean;
 }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   const jotaiStore = createStore();
-  const auth = makeAuth(options);
+  const unread = options?.rolePending === true || options?.roleFailed === true;
+  const auth = { ...makeAuth(options), ...(unread && { roles: {} }) };
+  if (options?.roleFailed) {
+    const query = queryClient
+      .getQueryCache()
+      .build(queryClient, { queryKey: [QueryKeys.roles, 'USER'] });
+    query.setState({ status: 'error', error: new Error('down') });
+  }
   const Wrapper = ({ children }: { children: ReactNode }) => (
     <RecoilRoot>
       <QueryClientProvider client={queryClient}>
@@ -250,6 +259,7 @@ function renderActivity(options?: {
   return render(
     <Routes>
       <Route path="/automations" element={<Activity />} />
+      <Route path="/workspace/automations" element={<p data-testid="automations-section" />} />
       <Route path="/c/chat-fixed" element={<FixedRunReview conversationId="chat-fixed" />} />
     </Routes>,
     { wrapper: Wrapper },
@@ -286,6 +296,28 @@ describe('Automations Activity page', () => {
       ],
       has_more: false,
     } as never);
+  });
+
+  it('sends a person with no right to automations to the section, not to an empty list', async () => {
+    service.getAgentEventSetupAccess.mockResolvedValue({ read: false, manage: false });
+    renderActivity({ canSchedules: false, canEvents: false });
+    expect(await screen.findByTestId('automations-section')).toBeInTheDocument();
+  });
+
+  it('turns nobody away while their rights are still loading', async () => {
+    service.getAgentEventSetupAccess.mockResolvedValue({ read: false, manage: false });
+    renderActivity({ rolePending: true });
+    await waitFor(() => expect(service.getAgentEventSetupAccess).toHaveBeenCalled());
+    expect(screen.queryByTestId('automations-section')).toBeNull();
+    expect(screen.queryByText('No activity yet')).toBeNull();
+  });
+
+  it('says a failed role read, not that there is no activity', async () => {
+    service.getAgentEventSetupAccess.mockResolvedValue({ read: false, manage: false });
+    renderActivity({ roleFailed: true });
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(screen.queryByText('No activity yet')).toBeNull();
+    expect(screen.queryByTestId('automations-section')).toBeNull();
   });
 
   it('links the selected fixed occurrence and reissues on a fresh chat load', async () => {
@@ -484,7 +516,9 @@ describe('Automations Activity page', () => {
     service.getAgentEventActivity.mockRejectedValueOnce(new Error('events failed'));
     renderActivity();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('This could not be loaded.');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't load your automation runs",
+    );
     expect(service.getScheduleRunHistory).toHaveBeenCalledTimes(1);
     expect(service.getAgentEventActivity).toHaveBeenCalledTimes(1);
 
@@ -609,13 +643,62 @@ describe('Automations Activity page', () => {
     expect(service.getAgentEventActivity).not.toHaveBeenCalled();
   });
 
+  it('does not ask a refused feed again by itself beside runs that may answer later', async () => {
+    jest.useFakeTimers();
+    service.getScheduleRunHistory.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 500 },
+    });
+    service.getAgentEventActivity.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 403 },
+    });
+    renderActivity();
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    for (let second = 0; second < 60; second++) {
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+      });
+    }
+
+    expect(service.getAgentEventActivity).toHaveBeenCalledTimes(1);
+    jest.useRealTimers();
+  });
+
+  it('keeps asking by itself after a refusal left behind in the other scope', async () => {
+    jest.useFakeTimers();
+    service.getAgentEventSubscriptions.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 403 },
+    });
+    service.getAgentEventSetupActivity.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 500 },
+    });
+    renderActivity();
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'Everyone' }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    for (let second = 0; second < 60; second++) {
+      await act(async () => {
+        jest.advanceTimersByTime(1000);
+      });
+    }
+
+    expect(service.getAgentEventSetupActivity.mock.calls.length).toBeGreaterThan(1);
+    jest.useRealTimers();
+  });
+
   it('surfaces inline error and refetches subscriptions when subscription lookup fails', async () => {
     service.getAgentEventSubscriptions
       .mockRejectedValueOnce(new Error('subscriptions failed'))
       .mockResolvedValueOnce({ subscriptions: [sampleSubscription] } as never);
     renderActivity();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('This could not be loaded.');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't load your automation runs",
+    );
     expect(within(screen.getByRole('table')).getByText('Morning briefing')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
@@ -662,7 +745,9 @@ describe('Automations Activity page', () => {
     expect(await within(table).findByText('Morning briefing')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Show older' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('This could not be loaded.');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "Couldn't load your automation runs",
+    );
     expect(within(table).getByText('Morning briefing')).toBeInTheDocument();
     expect(service.getScheduleRunHistory).toHaveBeenCalledWith({ before: 'cursor-1' });
 

@@ -351,7 +351,8 @@ test.describe('workspace sections', () => {
       await page.goto('/workspace/bookmarks', { timeout: 10000 });
       const alert = page.getByRole('alert').filter({ hasText: "Couldn't load your bookmarks" });
       await expect(alert).toBeVisible({ timeout: 45000 });
-      const retry = alert.getByRole('button', { name: 'Retry', exact: true });
+      /* The button sits beside the announcement, not inside it. */
+      const retry = page.getByRole('button', { name: 'Retry', exact: true });
       await expect(retry).toBeVisible();
       await expect(tilesOf(page, 'Bookmarks')).toHaveCount(0);
 
@@ -504,7 +505,7 @@ test.describe('sidebar editor dialogs', () => {
       await expect(dialog.locator('#prompt-name')).toHaveValue(name);
       await expect(dialog.locator('#prompt-text')).toHaveValue(second);
 
-      await dialog.getByRole('radio', { name: 'Versions', exact: true }).check({ force: true });
+      await dialog.getByRole('radio', { name: 'Versions', exact: true }).check();
       const versions = dialog.getByRole('list', { name: 'Versions', exact: true });
       await expect(versions.getByRole('button', { name: 'Version 2', exact: true })).toBeVisible();
       await expect(versions.getByRole('button', { name: 'Version 1', exact: true })).toBeVisible();

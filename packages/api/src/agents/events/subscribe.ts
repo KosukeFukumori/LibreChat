@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import {
   SUBSCRIBE,
   UNSUBSCRIBE,
@@ -13,11 +14,18 @@ import type {
   Connections,
   AppConfig,
   Watches,
-  IUser,
+  IRole,
 } from '@librechat/data-schemas';
-import type { AgentEventProvider, Connection, Watch } from 'librechat-data-provider';
-import type { AutomationTools, Refused, Reply, ToolRun } from '~/agents/automations/toolkit';
+import type { AgentEventProvider, Subscription, Connection, Watch } from 'librechat-data-provider';
+import type {
+  AutomationCallerDeps,
+  AutomationTools,
+  Refused,
+  Reply,
+  ToolRun,
+} from '~/agents/automations/toolkit';
 import type { SubscribeLimits } from '~/agents/automations/settings';
+import type { PreviewFollow } from '~/agents/automations/approval';
 import type { Described, Providers, Referred } from './providers';
 import type { GetAppConfigOptions } from '~/app/service';
 import type { People, Person, Unseen } from './person';
@@ -36,11 +44,14 @@ import { DEFAULT_MAX_PER_USER, eventSettings, followLimits } from './settings';
 import { resolveSubscribeToolLimits } from '~/agents/automations/settings';
 import { SUBSCRIBE_FAMILY } from '~/agents/automations/approval';
 import { hasChannelName } from '~/agents/responses/person';
+import { readRunFacts } from '~/agents/automations/run';
 import { isChannelMessage } from '~/agents/chat/origin';
-import { hasOtherReaders } from '~/agents/chat/state';
+import { getRunSecrets } from '~/agents/host/context';
+import { RefreshNeeded } from '~/pulls/oauth';
 import { ProviderError } from './provider';
 import { pauseOf } from './controls';
 
+const PREVIEW_SUBSCRIBE = 'preview_subscribe';
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The most connections asked about one item. The one of the item's own account is asked first. */
 const ASKED = 10;
@@ -73,6 +84,12 @@ const subscribeSchema = z
     days: z.number().int().min(1).optional().describe('How long to follow. Default: the longest'),
   })
   .strict();
+const approvedSchema = subscribeSchema.extend({
+  approvalKey: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+});
 const unsubscribeSchema = z.object({ item }).strict();
 
 export interface SubscribeToolDeps {
@@ -82,12 +99,14 @@ export interface SubscribeToolDeps {
   providers: Pick<Providers, 'refer' | 'list'>;
   people: Pick<People, 'see' | 'linked'>;
   connections: Pick<Connections, 'list'>;
-  subscriptions: Pick<Subscriptions, 'adopt' | 'get'>;
+  findRolesByNames: (names: string[]) => Promise<Pick<IRole, 'name' | 'permissions'>[]>;
+  subscriptions: Pick<Subscriptions, 'adopt' | 'get' | 'list'>;
   watches: Pick<Watches, 'add' | 'list' | 'remove'>;
   /** Whether the person may use a connection: one not shared with them follows nothing. */
   usable: (
     connection: Connection,
     user: { id: string; role?: string; tenantId?: string },
+    mode?: 'preview' | 'follow',
   ) => Promise<boolean>;
   /** Asks for a token connection's webhooks to deliver what is followed through it now. */
   changed: TokenUpkeep['changed'];
@@ -97,15 +116,14 @@ export interface SubscribeToolDeps {
 }
 
 type SubscribeRun = ToolRun<SubscribeLimits>;
-type SubscribeArgs = z.output<typeof subscribeSchema>;
+type SubscribeArgs = z.output<typeof approvedSchema>;
 
 const linkTo = ({ clientUrl }: SubscribeToolDeps, query: string): string =>
   `${(clientUrl ?? '').replace(/\/+$/, '')}/workspace/automations/activity?${query}`;
 const subscriptionLink = (deps: SubscribeToolDeps, id: string): string =>
   linkTo(deps, `subscription=${encodeURIComponent(id)}`);
 
-function personOf({ user }: ServerRequest): Person & Pick<IUser, 'id'> {
-  if (!user?.id) throw new Error('A run without a user follows nothing');
+function personOf({ user }: SubscribeRun): Person {
   const { id, role, tenantId, idOnTheSource } = user;
   return { id, role, tenantId, idOnTheSource };
 }
@@ -153,7 +171,7 @@ const UNSEEN: Record<Unseen, string> = {
   unset:
     'This server does not let people connect their account at this service, so it cannot check what the person may see.',
   unlinked:
-    'The person has to connect their own account first, under Settings, Integrations. Only what they may see there can be followed.',
+    'The person’s own account is not connected, or its sign-in has ended. They can connect or reconnect it under Settings, Integrations. Only what they may see there can be followed.',
   hidden:
     "The person's account cannot see this item, or there is none. Private items may need more access for their connected account.",
   unavailable: 'The service cannot be reached at the moment. Try again later.',
@@ -163,25 +181,27 @@ const UNSEEN: Record<Unseen, string> = {
  * Whether events can come back to this chat. A temporary chat ends, and an API request that
  * stores nothing leaves no chat to continue.
  */
-async function isKept(
-  deps: SubscribeToolDeps,
-  { req, userId, conversationId }: SubscribeRun,
-): Promise<boolean> {
-  const body = req.body ?? {};
-  if (!conversationId || body.isTemporary === true) return false;
-  /** An API request that asks for its chat to be stored saves it only as it ends. */
-  if ('store' in body && body.store === true) return true;
-  const chat = await deps.getConvo(userId, conversationId);
+async function isKept(deps: SubscribeToolDeps, run: SubscribeRun): Promise<boolean> {
+  const { user, conversationId } = run;
+  if (!conversationId || run.isKept === false) return false;
+  if (run.isKept) return true;
+  const chat = await deps.getConvo(user.id, conversationId);
   return chat != null && !('isTemporary' in chat && chat.isTemporary === true);
 }
 
-/** A connection of the person's tenant that receives the item's events and that they may use. */
+/**
+ * A connection of the person's tenant that receives the item's events and that they may use.
+ * `unwatched`: a connected account is there, but no webhook of it covers the item.
+ */
 async function findConnection(
   deps: SubscribeToolDeps,
   user: Person,
   { provider, reference, watch }: Referred,
   kind: string,
-): Promise<{ connection: Connection; found: Followed } | 'none' | 'unavailable'> {
+  preview?: boolean,
+): Promise<
+  { connection: Connection; found: Followed | null } | 'none' | 'unwatched' | 'unavailable'
+> {
   if (watch == null) return 'none';
   const { id, role, tenantId } = user;
   const owner = reference.split('/', 1)[0].toLowerCase();
@@ -190,21 +210,36 @@ async function findConnection(
     .filter((entry) => entry.provider === provider && entry.status === 'active')
     .sort((a, b) => Number(isOwn(b)) - Number(isOwn(a)));
   let isDown = false;
+  let isUnwatched = false;
   let asked = 0;
   for (const connection of active) {
     if (asked === ASKED) break;
-    if (!(await deps.usable(connection, { id, role: role ?? undefined, tenantId }))) continue;
+    if (
+      !(await deps.usable(
+        connection,
+        { id, role: role ?? undefined, tenantId },
+        preview ? 'preview' : 'follow',
+      ))
+    )
+      continue;
     asked++;
     try {
-      const found = await watch.find(connection.installation, reference, kind);
+      const found = await watch.find(connection.installation, reference, kind, preview);
       if (found.ok) return { connection, found: found.value };
       isDown ||= found.error.code === 'limited';
+      isUnwatched ||= connection.kind === 'github_token' && found.error.code === 'missing';
     } catch (error) {
+      if (preview && error instanceof RefreshNeeded) {
+        // The person's sight and the connection's saved hook coverage are known.
+        // Keep the same connection priority and trigger terms as execution, which can rotate.
+        return { connection, found: null };
+      }
       if (!(error instanceof ProviderError)) throw error;
       isDown = true;
     }
   }
-  return isDown ? 'unavailable' : 'none';
+  if (isDown) return 'unavailable';
+  return isUnwatched ? 'unwatched' : 'none';
 }
 
 /** Those of the provider's events the arguments ask for, or the types it has for this kind. */
@@ -234,15 +269,43 @@ function shown(watch: Watch): Record<string, unknown> {
   };
 }
 
+/** Which events a subscription, as its owner has set it by now, keeps from the chats under it. */
+function undelivered({ bots, actors, when }: Subscription): string | undefined {
+  const left = [
+    ...(bots ? [] : ['by bots']),
+    ...(actors === 'write' ? ['by people who may not write to the repository'] : []),
+    ...(when == null ? [] : ['that do not meet the conditions the person set at the link']),
+  ];
+  return left.length === 0 ? undefined : `Events ${left.join(', and ')}.`;
+}
+
 const sameItem = (watch: Watch, reference: string): boolean =>
   watch.label.toLowerCase() === reference.toLowerCase();
+
+/** The trigger adopt would reuse, without creating one or changing its hourly cap. */
+async function previewTrigger(
+  deps: SubscribeToolDeps,
+  owner: string,
+  agentId: string,
+  connection: string,
+  max: number,
+): Promise<Subscription | 'limit' | undefined> {
+  const all = await deps.subscriptions.list(owner);
+  return (
+    all.find(
+      (row) => row.madeBy === 'agent' && row.agentId === agentId && row.connection === connection,
+    ) ?? (all.length >= max ? 'limit' : undefined)
+  );
+}
 
 async function subscribe(
   deps: SubscribeToolDeps,
   run: SubscribeRun,
   args: SubscribeArgs,
 ): Promise<Reply> {
-  const { userId, agentId, conversationId, limits } = run;
+  const { agentId, conversationId, limits } = run;
+  const user = personOf(run);
+  const { id: userId } = user;
   if (!conversationId || !(await isKept(deps, run))) return NO_CHAT;
   const setup = await readSetup(deps, run);
   if (setup == null) return OFF;
@@ -257,11 +320,32 @@ async function subscribe(
     return UNFILLED;
   }
 
-  const user = personOf(run.req);
-  const seen = await deps.people.see(user, named.provider, { reference: named.reference });
-  if (!seen.ok) return refuse(seen.error.code, UNSEEN[seen.error.code]);
+  const seen = await deps.people.see(
+    user,
+    named.provider,
+    { reference: named.reference },
+    run.preview,
+  );
+  if (!seen.ok) {
+    if (seen.error.recovery === 'reconnect') {
+      return refuse(
+        'unlinked',
+        'GitHub refused the sign-in. Reconnect your account under Settings, Integrations, then try again.',
+      );
+    }
+    if (seen.error.recovery === 'refresh') {
+      return refuse(
+        'refresh_needed',
+        run.isShared
+          ? 'Refresh your GitHub sign-in in a private chat with `find_subscriptions`, or reconnect under Settings, Integrations.'
+          : 'Call `find_subscriptions` to refresh the GitHub sign-in, then try once more. If this persists, reconnect under Settings, Integrations.',
+      );
+    }
+    return refuse(seen.error.code, UNSEEN[seen.error.code]);
+  }
   const { kind, reference } = seen.value;
-  const events = readEvents(args, Object.keys(follows.kinds[kind]?.events ?? {}));
+  const known = Object.keys(follows.kinds[kind]?.events ?? {});
+  const events = readEvents(args, known);
   if ('error' in events) return events;
 
   const held = await deps.watches.list(userId, conversationId);
@@ -275,8 +359,14 @@ async function subscribe(
   }
   if (existing == null && held.length >= allowed.maxPerChat) return LIMIT;
 
-  const match = await findConnection(deps, user, { ...named, reference }, kind);
+  const match = await findConnection(deps, user, { ...named, reference }, kind, run.preview);
   if (match === 'unavailable') return refuse('unavailable', UNSEEN.unavailable);
+  if (match === 'unwatched') {
+    return refuse(
+      'not_connected',
+      `The person can see it, but no ${service.title} connection that they may use here sends this repository's events. A connected account sends them only while its sign-in works, and only for repositories with an event trigger. The person can reconnect it under Settings, Integrations if it has ended, or add a trigger for this repository in Automations, then ask again: ${linkTo(deps, '')}`,
+    );
+  }
   if (match === 'none') {
     return refuse(
       'not_connected',
@@ -284,33 +374,71 @@ async function subscribe(
     );
   }
   const { connection, found } = match;
-  const subscription = await deps.subscriptions.adopt(
-    userId,
-    {
-      agentId,
-      connection: connection.id,
-      events: everyEvent(follows),
-      target: 'new',
-      prompt: PROMPT,
-      actors: SUBSCRIPTION_SHAPES[named.provider].actors.includes('write') ? 'write' : 'any',
-      bots: false,
-      group: { by: 'item', only: true },
-      watch: true,
-      enabled: true,
-      ...(limits.maxPerHour != null && { cap: { perHour: limits.maxPerHour } }),
-    },
-    setup.maxPerUser,
-  );
+  const days = Math.min(args.days ?? allowed.maxDays, allowed.maxDays);
+  const draft = {
+    agentId,
+    connection: connection.id,
+    events: everyEvent(follows),
+    target: 'new',
+    prompt: PROMPT,
+    actors: SUBSCRIPTION_SHAPES[named.provider].actors.includes('write') ? 'write' : 'any',
+    bots: false,
+    group: { by: 'item', only: true },
+    watch: true,
+    enabled: true,
+    ...(limits.maxPerHour != null && { cap: { perHour: limits.maxPerHour } }),
+  } as const;
+  // The SDK restores approved arguments on resume. This key can only restrict a call.
+  // A new trigger and its unedited defaults must agree when two follows race to create it.
+  const key = (trigger?: Subscription) =>
+    createHash('sha256')
+      .update(
+        JSON.stringify([
+          agentId,
+          connection.id,
+          days,
+          trigger?.revision ? [trigger.id, trigger.revision] : null,
+        ]),
+      )
+      .digest('hex');
+  const changed = () => refuse('follow_changed', 'The follow settings changed. Ask again.');
+  if (args.approvalKey) {
+    const current = await previewTrigger(deps, userId, agentId, connection.id, setup.maxPerUser);
+    if (current !== 'limit' && key(current) !== args.approvalKey) return changed();
+  }
+  const subscription =
+    run.preview || !found
+      ? await previewTrigger(deps, userId, agentId, connection.id, setup.maxPerUser)
+      : await deps.subscriptions.adopt(userId, draft, setup.maxPerUser);
   if (subscription === 'limit') {
     return refuse(
       'person_limit_reached',
       `The person has as many event triggers as they may. They can remove one: ${linkTo(deps, '')}`,
     );
   }
-  const link = subscriptionLink(deps, subscription.id);
-  if (!subscription.enabled || !subscription.watch) {
+  if (args.approvalKey && key(subscription) !== args.approvalKey) return changed();
+  if (subscription != null && (!subscription.enabled || !subscription.watch)) {
+    const link = subscriptionLink(deps, subscription.id);
     return refuse('turned_off', `Following from chats is turned off for you. To allow it: ${link}`);
   }
+  if (run.preview || subscription == null || !found) {
+    // Explicit watches route by their own event selection, independent of the trigger's list.
+    const types = events.types ?? known;
+    const { actors, bots } = subscription ?? draft;
+    const actorless = types.filter((type) => service.actorless?.some((event) => event === type));
+    const onlyChecks = actorless.length === types.length;
+    return {
+      approvalKey: key(subscription),
+      terms: {
+        days,
+        actors: onlyChecks ? 'any' : actors,
+        bots: onlyChecks || bots,
+        ...(subscription?.when && { conditions: true }),
+        ...(actorless.includes('github.check_suite.completed') && { checks: true }),
+      },
+    };
+  }
+  const link = subscriptionLink(deps, subscription.id);
   const added = await deps.watches.add(
     userId,
     {
@@ -327,35 +455,37 @@ async function subscribe(
     },
     {
       max: allowed.maxPerChat,
-      ttlMs: Math.min(args.days ?? allowed.maxDays, allowed.maxDays) * DAY_MS,
+      ttlMs: days * DAY_MS,
     },
   );
   if (!added.ok) return LIMIT;
   // The webhook that covers the item may have been made for a trigger that needs fewer events.
   if (connection.kind === 'github_token') await deps.changed(connection.id);
+  const missing = undelivered(subscription);
   return {
     subscribed: shown(added.value),
     ...(!added.created && { renewed: true }),
     in_those_turns:
       'You can read the event and answer in this chat. You can use no tools unless the person has allowed them for this at the link. Tell them so if the task needs tools.',
-    not_delivered: 'Events by bots, and by people who may not write to the repository.',
+    ...(missing != null && { not_delivered: missing }),
     link,
   };
 }
 
 async function unsubscribe(
   deps: SubscribeToolDeps,
-  { userId, conversationId, ...run }: SubscribeRun,
+  run: SubscribeRun,
   args: z.output<typeof unsubscribeSchema>,
 ): Promise<Reply> {
+  const { conversationId, user } = run;
   if (!conversationId) return NO_CHAT;
-  const setup = await readSetup(deps, { userId, conversationId, ...run });
+  const setup = await readSetup(deps, run);
   if (setup == null) return OFF;
   const named = deps.providers.refer(args.item, setup.settings, 'followable');
   if (named == null) return INVALID;
-  const held = await deps.watches.list(userId, conversationId);
+  const held = await deps.watches.list(user.id, conversationId);
   const watch = held.find((entry) => sameItem(entry, named.reference));
-  if (watch == null || !(await deps.watches.remove(watch.id, userId))) return NOTHING;
+  if (watch == null || !(await deps.watches.remove(watch.id, user.id))) return NOTHING;
   return { unsubscribed: watch.label };
 }
 
@@ -369,20 +499,21 @@ function describeFor(
 
 const ACCOUNTS: Record<Awaited<ReturnType<People['linked']>>, string> = {
   linked: 'connected',
-  unlinked: 'not connected: the person connects it under Settings, Integrations',
+  unlinked:
+    'not connected, or signed out: the person connects or reconnects it under Settings, Integrations',
   unset: 'cannot be connected on this server',
   unavailable: 'cannot be checked at the moment',
 };
 
 async function find(deps: SubscribeToolDeps, run: SubscribeRun): Promise<Reply> {
-  const { req, userId, conversationId, noCreate } = run;
+  const { conversationId, noCreate } = run;
   const setup = await readSetup(deps, run);
   if (setup == null) return OFF;
-  const user = personOf(req);
+  const user = personOf(run);
   const { id, role, tenantId } = user;
   const [all, held] = await Promise.all([
     deps.connections.list(),
-    conversationId ? deps.watches.list(userId, conversationId) : [],
+    conversationId ? deps.watches.list(id, conversationId) : [],
   ]);
   const usable = await Promise.all(
     all.map((entry) =>
@@ -393,7 +524,7 @@ async function find(deps: SubscribeToolDeps, run: SubscribeRun): Promise<Reply> 
   );
   const connections = all.filter((_, index) => usable[index]);
   /** Where others read the answer, what the person has connected is their own business. */
-  const isPrivate = !hasOtherReaders(req);
+  const isPrivate = !run.isShared;
   const services = await Promise.all(
     deps.providers.list(setup.settings).flatMap(({ provider }) => {
       const { follows, name, title } = provider;
@@ -423,7 +554,7 @@ async function find(deps: SubscribeToolDeps, run: SubscribeRun): Promise<Reply> 
   const governing = new Map(
     await Promise.all(
       [...new Set(held.map((watch) => watch.subscription))].map(
-        async (key) => [key, await deps.subscriptions.get(key, userId)] as const,
+        async (key) => [key, await deps.subscriptions.get(key, id)] as const,
       ),
     ),
   );
@@ -447,6 +578,13 @@ const tools: AutomationTools<SubscribeToolDeps> = createAutomationTools<
   SubscribeLimits
 >({
   family: SUBSCRIBE_FAMILY,
+  preview: {
+    name: PREVIEW_SUBSCRIBE,
+    role:
+      ({ findRolesByNames }) =>
+      async (name) =>
+        (await findRolesByNames([name])).find((role) => role.name === name) ?? null,
+  },
   permissionType: PermissionTypes.AGENT_EVENTS,
   list: FIND_SUBSCRIPTIONS,
   tools: [
@@ -458,7 +596,8 @@ const tools: AutomationTools<SubscribeToolDeps> = createAutomationTools<
     }),
     defineTool(SUBSCRIBE_FAMILY, {
       name: SUBSCRIBE,
-      schema: subscribeSchema,
+      schema: approvedSchema,
+      publicSchema: subscribeSchema,
       permissions: WRITE,
       run: subscribe,
     }),
@@ -476,6 +615,8 @@ const tools: AutomationTools<SubscribeToolDeps> = createAutomationTools<
   stops: (req) => (isChannelMessage(req) || hasChannelName(req) ? CHANNEL.error : undefined),
   words: {
     unattended: 'A scheduled or event-started run may subscribe to nothing.',
+    delegated:
+      'A delegated API key may not subscribe to events. Set up an event trigger in Automations.',
     blocked: 'Subscribing needs approval, and approvals are turned off on this server.',
     role: "The person's role may not subscribe to events.",
     nobody:
@@ -485,5 +626,31 @@ const tools: AutomationTools<SubscribeToolDeps> = createAutomationTools<
 
 export const registerSubscribeTools: AutomationTools<SubscribeToolDeps>['register'] =
   tools.register;
+export const createSubscribeCaller: AutomationTools<SubscribeToolDeps>['createCaller'] =
+  tools.createCaller;
 export const createSubscribeToolResolver: AutomationTools<SubscribeToolDeps>['createResolver'] =
   tools.createResolver;
+
+/** The web process owns both the person's account and the connection. */
+export function createFollowPreview(
+  req: ServerRequest,
+  deps: Omit<AutomationCallerDeps<SubscribeToolDeps>, 'app'>,
+): PreviewFollow {
+  return async ({ agentId, conversationId, args, limits, signal }) => {
+    if (!req.user?.id) return refuse('not_permitted', 'No signed-in user.');
+    const parsed = subscribeSchema.safeParse(args);
+    if (!parsed.success)
+      return refuse('invalid_arguments', 'Check the item, events, instructions and days.');
+    const call = {
+      ...readRunFacts(req),
+      agentId,
+      conversationId,
+      args: parsed.data,
+      limits: limits ?? {},
+      tool: PREVIEW_SUBSCRIBE,
+    };
+    const secrets = getRunSecrets();
+    if (secrets) return secrets.automate(call, signal);
+    return createSubscribeCaller({ ...deps, app: req.app })(req.user, call);
+  };
+}

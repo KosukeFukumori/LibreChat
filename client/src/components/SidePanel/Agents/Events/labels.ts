@@ -1,6 +1,9 @@
 import { isAxiosError } from 'axios';
+import { MAX_RUN_GRANT_ITEMS, hasNothingToGrant, watchHolds } from 'librechat-data-provider';
 import type {
+  RunGrantFailureReason,
   EventActivityOutcome,
+  EventActivityReason,
   SubscriptionFilterKey,
   SubscriptionGroupBy,
   ConnectionProvider,
@@ -10,6 +13,7 @@ import type {
   Subscription,
   AgentEventType,
   RunGrantView,
+  WatchHold,
   SubscriptionRun,
   SubscriptionRunReply,
   WatchPause,
@@ -218,9 +222,15 @@ export function runsAsApproved(
  * The same for one grant read in full. An agent with nothing to allow runs as it is, so a
  * grant it lacks is not a warning.
  */
-export function grantWarning({ state, targets, tools }: RunGrantView): TranslationKeys | undefined {
-  const bare = targets.length === 0 && tools.offered.length === 0 && !tools.servers?.length;
-  return bare && state !== 'changed' ? undefined : grantLabels[state];
+export function grantWarning({
+  state,
+  offer,
+  targets,
+  tools,
+}: RunGrantView): TranslationKeys | undefined {
+  const bare = hasNothingToGrant({ targets, tools });
+  // Without an offer nothing could be read, which is not the same as nothing to allow.
+  return bare && (state !== 'changed' || offer != null) ? undefined : grantLabels[state];
 }
 
 /** How one run went, by the same words in every list of runs. */
@@ -233,6 +243,7 @@ export const activityRunLabels: Record<ScheduleRunStatus, TranslationKeys> = {
   skipped_overlap: resultWords.skipped,
   skipped_balance: resultWords.skipped,
   skipped_cap: resultWords.skipped,
+  skipped_mcp: resultWords.skipped,
   refused: 'com_ui_events_activity_run_refused',
   missed: resultWords.missed,
 };
@@ -263,8 +274,15 @@ export const outcomeLabels: Record<EventActivityOutcome, TranslationKeys> = {
   failed: 'com_ui_events_activity_failed',
 };
 
-/** Why a subscription's rules turned an event away, in plain words, by the router's code. */
-export const skipLabels: Record<string, TranslationKeys> = {
+/**
+ * Why an event has no run, in plain words, by the server's code. Typed by the codes the server
+ * can send, so a new one does not build without its sentence. A start that was never
+ * confirmed is worded as the status itself.
+ */
+export const skipLabels: Record<
+  Exclude<EventActivityReason, 'manual_unconfirmed'>,
+  TranslationKeys
+> = {
   off: 'com_ui_events_skip_off',
   event: 'com_ui_events_skip_event',
   connection: 'com_ui_events_skip_connection',
@@ -275,24 +293,55 @@ export const skipLabels: Record<string, TranslationKeys> = {
   type: 'com_ui_events_skip_type',
   team: 'com_ui_events_skip_team',
   state: 'com_ui_events_skip_state',
+  condition: 'com_ui_events_skip_condition',
   bot: 'com_ui_events_skip_bot',
   linked: 'com_ui_events_skip_linked',
   actor: 'com_ui_events_skip_actor',
   unknown: 'com_ui_events_skip_unknown',
   installation: 'com_ui_events_skip_installation',
   watch: 'com_ui_events_skip_watch',
-  unavailable: 'com_ui_events_skip_unavailable',
+  watched: 'com_ui_events_skip_watched',
+  unfollowed: 'com_ui_events_skip_unfollowed',
   queue_full: 'com_ui_events_skip_queue_full',
+  own: 'com_ui_events_skip_own',
+  unavailable: 'com_ui_events_skip_unavailable',
+  gave_up: 'com_ui_events_skip_gave_up',
+};
+
+/** The words for a reason code, or nothing for one a newer server added. */
+export const skipLabel = (reason: string): TranslationKeys | undefined =>
+  Object.prototype.hasOwnProperty.call(skipLabels, reason)
+    ? skipLabels[reason as keyof typeof skipLabels]
+    : undefined;
+
+/** Why a run's tool access or followed item refused it, again one sentence for each code. */
+const refusalLabels: Record<RunGrantFailureReason | WatchHold, TranslationKeys> = {
+  consent_missing: 'com_ui_events_reason_consent_missing',
+  consent_expired: 'com_ui_events_reason_consent_expired',
+  consent_revoked: 'com_ui_events_reason_consent_revoked',
+  binding_mismatch: 'com_ui_events_reason_changed',
+  rbac_denied: 'com_ui_events_reason_access',
+  tool_policy_denied: 'com_ui_events_reason_tool_policy',
+  approval_required: 'com_ui_events_reason_approval_required',
+  credential_missing: 'com_ui_events_reason_credential_missing',
+  credential_rejected: 'com_ui_events_reason_credential_rejected',
+  resource_permission_denied: 'com_ui_events_reason_resource_denied',
+  provider_missing: 'com_ui_events_reason_connection',
+  resource_unverified: 'com_ui_events_reason_resource_unverified',
+  unsupported_mode: 'com_ui_events_reason_unsupported_mode',
+  dependency_unavailable: 'com_ui_events_reason_unavailable',
+  access_lost: 'com_ui_events_reason_access_lost',
+  account_unlinked: 'com_ui_events_reason_account_unlinked',
+  account_unset: 'com_ui_events_reason_account_unset',
 };
 
 export const reasonLabels: Record<string, TranslationKeys> = {
-  binding_mismatch: 'com_ui_events_reason_changed',
+  ...refusalLabels,
   changed: 'com_ui_events_reason_edited',
   ...passedReasonLabels,
   project_unavailable: 'com_ui_events_project_unavailable',
-  provider_missing: 'com_ui_events_reason_connection',
-  rbac_denied: 'com_ui_events_reason_access',
-  dependency_unavailable: 'com_ui_events_reason_unavailable',
+  preempted: 'com_ui_events_reason_preempted',
+  initialization_aborted: 'com_ui_events_reason_initialization_aborted',
   approval_expired: 'com_ui_events_reason_approval_expired',
   stopped: 'com_ui_events_reason_stopped',
   step_limit: 'com_ui_events_reason_step_limit',
@@ -320,12 +369,19 @@ const withheldLabels: Record<string, TranslationKeys> = {
   rbac_denied: 'com_ui_events_withheld_access',
 };
 
-type RanRun = Pick<SubscriptionRun, 'status' | 'reason' | 'stopped' | 'withheld'>;
+type RanRun = Pick<SubscriptionRun, 'status' | 'reason' | 'stopped' | 'withheld'> & {
+  /** No process has taken the run yet. */
+  waiting?: true;
+};
+
+/** The refusals that only passed an event over: an edit since, or a follow that is paused. */
+const PASSED_OVER: ReadonlySet<string> = new Set(['changed', ...watchHolds]);
 
 /** Whether a run was passed over with nothing wrong: its automation was edited after the event,
- *  or the run before it was still waiting. */
+ *  the item it follows may no longer be read, or the run before it was still waiting. */
 export const wasSkipped = ({ status, reason }: RanRun): boolean =>
-  (status === 'refused' && reason === 'changed') || reason === 'previous_waiting';
+  (status === 'refused' && reason != null && PASSED_OVER.has(reason)) ||
+  reason === 'previous_waiting';
 
 /** Whether a run finished, but without tools its agent has: never shown as one that just ran. */
 export const ranWithoutTools = ({ status, withheld }: RanRun): boolean =>
@@ -335,6 +391,7 @@ export const ranWithoutTools = ({ status, withheld }: RanRun): boolean =>
 export const runLabel = (run: RanRun): TranslationKeys => {
   if (run.stopped) return resultWords.stopped;
   if (wasSkipped(run)) return resultWords.skipped;
+  if (run.waiting) return resultWords.waiting;
   return ranWithoutTools(run) ? resultWords.withoutTools : activityRunLabels[run.status];
 };
 
@@ -352,15 +409,21 @@ export const runReason = ({
 const errorLabels: Record<string, TranslationKeys> = {
   subscription_invalid: 'com_ui_events_error_invalid',
   subscription_placeholder: 'com_ui_events_error_placeholder',
+  subscription_only: 'com_ui_events_error_only',
+  subscription_follow_only: 'com_ui_events_error_follow_only',
   subscription_not_found: 'com_ui_events_error_not_found',
+  subscription_occupied: 'com_ui_events_connection_occupied',
   subscription_conflict: 'com_ui_events_error_conflict',
   subscription_limit: 'com_ui_events_error_limit',
   subscription_grant_changed: 'com_ui_events_error_grant',
+  subscription_grant_limit: 'com_ui_events_error_grant_limit',
   project_unavailable: 'com_ui_events_project_unavailable',
   project_selection_unavailable: 'com_ui_events_project_selection_unavailable',
   agent_unavailable: 'com_ui_events_error_agent',
   connection_not_found: 'com_ui_events_error_connection',
   subscription_repositories: 'com_ui_events_error_repositories',
+  subscription_private_access: 'com_ui_events_private_access',
+  subscription_token_access: 'com_ui_events_token_access',
   subscription_hooks: 'com_ui_events_error_hooks',
   connection_unavailable: 'com_ui_events_error_connection_unavailable',
 };
@@ -391,6 +454,9 @@ export function eventErrorMessage(
   }
   if (refusal != null) {
     return localize('com_ui_events_error_hooks_target', { 0: refusal.target });
+  }
+  if (data?.code === 'subscription_grant_limit') {
+    return localize('com_ui_events_error_grant_limit', { max: MAX_RUN_GRANT_ITEMS });
   }
   return localize(eventErrorLabel(error));
 }

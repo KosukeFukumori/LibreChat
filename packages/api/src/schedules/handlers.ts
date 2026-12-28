@@ -1,6 +1,9 @@
 import { logger, stoppedByPerson } from '@librechat/data-schemas';
 import {
+  grantLifetime,
   runMissedReasons,
+  runRefusedReasons,
+  decideScheduleWaitSchema,
   createSchedulePayloadSchema,
   updateSchedulePayloadSchema,
 } from 'librechat-data-provider';
@@ -8,10 +11,17 @@ import type {
   TSchedule,
   ConfirmRunGrant,
   RunMissedReason,
+  RunRefusedReason,
+  TScheduleMCPWait,
   ScheduledMCPIdentity,
   ScheduledMCPEnrollment,
 } from 'librechat-data-provider';
-import type { ISchedule, IScheduleRun, UpdateScheduleOptions } from '@librechat/data-schemas';
+import type {
+  ISchedule,
+  IScheduleRun,
+  UpdateScheduleOptions,
+  AwayAgentTriggerDelivery,
+} from '@librechat/data-schemas';
 import type { Response } from 'express';
 import type {
   ScheduleDeleteResult,
@@ -34,8 +44,10 @@ import {
 } from './write';
 import { hasEnd, onceAt, readCadence, storeCadence, computeNextRunAt } from './cadence';
 import { resolveScheduleProjectId, DEFAULT_RUN_HISTORY_PAGE } from './types';
+import { grantLength, RunGrantError } from '~/agents/authority/service';
 import { preflightCode } from '~/agents/authority/preflight';
-import { RunGrantError } from '~/agents/authority/service';
+import { mayHaveStarted } from '~/agents/triggers/away';
+import { getSafeErrorMetadata } from '~/utils/errors';
 
 export { computeCreateDigest } from './write';
 
@@ -57,6 +69,10 @@ export interface SchedulesHandlersDeps extends ScheduleWriteDeps {
     limits: ScheduleLimits,
     options?: { signal?: AbortSignal },
   ) => Promise<FireResult | null>;
+  /** Looks for due runs at once, where this process is the one that starts them. */
+  wake?: () => void;
+  /** Which of these deliveries wait for a process that takes their run. */
+  listAwayDeliveries?: (deliveryKeys: readonly string[]) => Promise<AwayAgentTriggerDelivery[]>;
   /**
    * Soft-deletes a schedule with quiescing: stops new claims, aborts in-flight
    * runs, and erases once drained. See ScheduleDeleteResult for the honest states.
@@ -96,11 +112,22 @@ export type WireSchedule = Pick<
   | 'createdAt'
   | 'updatedAt'
 > &
-  Pick<TSchedule, 'hasMCPConsent' | 'cadence' | 'origin' | 'waiting'> & {
-    lastRun?: NonNullable<ISchedule['lastRun']> & { reason?: RunMissedReason };
+  Pick<
+    TSchedule,
+    | 'hasMCPConsent'
+    | 'accessEndsAt'
+    | 'accessGivenAt'
+    | 'cadence'
+    | 'origin'
+    | 'waiting'
+    | 'mcpWait'
+  > & {
+    lastRun?: NonNullable<ISchedule['lastRun']> & { reason?: UnrunReason };
     /** See `TSchedule.inFlight`: the generating occurrences, from their own run rows. */
     inFlight?: Array<{ conversationId: string }>;
   };
+
+type UnrunReason = RunMissedReason | RunRefusedReason;
 
 /** Only generating occurrences are read for the list. `ScheduleRun` is indexed by
  *  status, not by user, and `started` rows are bounded globally by the capacity
@@ -134,11 +161,12 @@ function inFlightBySchedule(runs: readonly IScheduleRun[]): Map<string, ISchedul
   return grouped;
 }
 
-/** The reason code of a missed run. Its row and card keep it where a failed run keeps
+/** The reason code of a missed or refused run. Its row and card keep it where a failed run keeps
  *  text, so it is sent only when it is one of the known codes. */
-function missedReasonOf(status: string, error?: string): RunMissedReason | undefined {
-  if (status !== 'missed') return undefined;
-  return runMissedReasons.find((reason) => reason === error);
+function unrunReasonOf(status: string, error?: string): UnrunReason | undefined {
+  if (status === 'missed') return runMissedReasons.find((reason) => reason === error);
+  if (status === 'error') return runRefusedReasons.find((reason) => reason === error);
+  return undefined;
 }
 
 /** Whether the run a schedule has due is still to start. The one before it may be going. */
@@ -158,8 +186,35 @@ function isWaiting(
   );
 }
 
+/** What the due run waits for. An earlier run's wait says nothing about this one. */
+function toWireWait({ mcpWait, nextRunAt }: ISchedule): TScheduleMCPWait | undefined {
+  if (mcpWait == null || mcpWait.scheduledFor.getTime() !== nextRunAt?.getTime()) return undefined;
+  return {
+    servers: mcpWait.servers,
+    until: mcpWait.until.toISOString(),
+    ...(mcpWait.decision != null && { decision: mcpWait.decision }),
+  };
+}
+
+/**
+ * From when until when the grant made for the schedule as it is now allows anything. One
+ * withdrawn has ended for good.
+ */
+function accessTimes({
+  mcpConsent,
+  configRevision,
+}: ISchedule): Pick<WireSchedule, 'accessEndsAt' | 'accessGivenAt'> {
+  if (mcpConsent == null || mcpConsent.scheduleRevision !== (configRevision ?? 0)) return {};
+  const { expiresAtMs, revoked } = grantLifetime(mcpConsent);
+  if (revoked) return {};
+  return {
+    accessEndsAt: new Date(expiresAtMs).toISOString(),
+    accessGivenAt: new Date(expiresAtMs - grantLength(mcpConsent)).toISOString(),
+  };
+}
+
 function toWireLastRun(lastRun: ISchedule['lastRun']): WireSchedule['lastRun'] {
-  const reason = lastRun && missedReasonOf(lastRun.status, lastRun.error);
+  const reason = lastRun && unrunReasonOf(lastRun.status, lastRun.error);
   return reason ? { ...lastRun!, reason } : lastRun;
 }
 
@@ -172,12 +227,16 @@ function toWireLastRun(lastRun: ISchedule['lastRun']): WireSchedule['lastRun'] {
  */
 export function toWireSchedule(
   schedule: ISchedule,
-  limits?: Pick<ScheduleLimits, 'projectId'> & Partial<Pick<ScheduleLimits, 'enabled'>>,
+  limits?: Pick<ScheduleLimits, 'projectId'> &
+    Partial<Pick<ScheduleLimits, 'enabled' | 'mcpConsent'>>,
   inFlight: readonly IScheduleRun[] = [],
 ): WireSchedule {
+  const waiting = isWaiting(schedule, inFlight, limits);
+  const mcpWait = waiting ? toWireWait(schedule) : undefined;
   return {
     id: schedule.id,
     ...(schedule.mcpConsent && { hasMCPConsent: true }),
+    ...(limits?.mcpConsent?.enabled === true && accessTimes(schedule)),
     user: schedule.user,
     name: schedule.name,
     prompt: schedule.prompt,
@@ -200,7 +259,8 @@ export function toWireSchedule(
       origin: { conversationId: schedule.origin.conversationId },
     }),
     nextRunAt: schedule.nextRunAt,
-    ...(isWaiting(schedule, inFlight, limits) && { waiting: true }),
+    ...(waiting && { waiting: true }),
+    ...(mcpWait && { mcpWait }),
     lastRun: toWireLastRun(schedule.lastRun),
     runCount: schedule.runCount,
     failureCount: schedule.failureCount,
@@ -243,6 +303,7 @@ export interface SchedulesHandlers {
   updateSchedule: ScheduleHandler;
   deleteSchedule: ScheduleHandler;
   runScheduleNow: ScheduleHandler;
+  decideWait: ScheduleHandler;
   listRunHistory: ScheduleHandler;
 }
 
@@ -874,6 +935,51 @@ export function createSchedulesHandlers(deps: SchedulesHandlersDeps): SchedulesH
   }
 
   /**
+   * The owner's answer to a run that waits for a server: go on without it, or not at all. The
+   * scheduler carries it out, so the run is started or skipped in one place only.
+   */
+  async function decideWait(req: ServerRequest, res: Response): Promise<void> {
+    const { id } = req.params as { id: string };
+    const user = requestUser(req);
+    if (await rejectIfUserDeleting(deps, user.id, res)) {
+      return;
+    }
+    const parsed = decideScheduleWaitSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid request' });
+      return;
+    }
+    const { action, scheduledFor } = parsed.data;
+    const [decided, limits] = await Promise.all([
+      deps.methods.decideScheduleWait(id, user.id, new Date(scheduledFor), action),
+      deps.getLimits(user),
+    ]);
+    if (decided == null) {
+      res.status(409).json({ error: 'This run is not waiting anymore', code: 'wait_over' });
+      return;
+    }
+    deps.wake?.();
+    res.json(toWireSchedule(decided, limits));
+  }
+
+  /** The deliveries of the runs on this page that no process has taken yet: one read at most. */
+  async function readWaiting(runs: readonly IScheduleRun[]): Promise<ReadonlySet<string>> {
+    const keys = runs.flatMap((run) =>
+      run.status === 'started' && run.deliveryKey != null ? [run.deliveryKey] : [],
+    );
+    if (keys.length === 0 || deps.listAwayDeliveries == null) return new Set();
+    try {
+      const away = await deps.listAwayDeliveries(keys);
+      return new Set(
+        away.flatMap((delivery) => (mayHaveStarted(delivery) ? [] : [delivery.deliveryKey])),
+      );
+    } catch (error) {
+      logger.warn('[schedules] could not tell which runs wait', getSafeErrorMetadata(error));
+      return new Set();
+    }
+  }
+
+  /**
    * One page of the caller's runs across all their schedules, newest first, for the
    * Automations activity list. Owner-scoped like the list; the tenant comes from the
    * request's scope. A cursor this server did not issue is refused, never ignored.
@@ -899,12 +1005,13 @@ export function createSchedulesHandlers(deps: SchedulesHandlersDeps): SchedulesH
       });
       const last = rows.length === size ? rows[rows.length - 1] : undefined;
       const next = last != null ? encodeRunCursor(last) : undefined;
+      const waiting = await readWaiting(rows);
       res.json({
         runs: rows.map((run) => {
           const reason =
             run.status === 'skipped_overlap' && run.error === 'previous_waiting'
               ? run.error
-              : missedReasonOf(run.status, run.error);
+              : unrunReasonOf(run.status, run.error);
           return {
             id: String(run._id),
             scheduleId: run.scheduleId,
@@ -912,9 +1019,11 @@ export function createSchedulesHandlers(deps: SchedulesHandlersDeps): SchedulesH
             ...(run.firedAt != null && { firedAt: new Date(run.firedAt).toISOString() }),
             // A run's stored `error` can hold exception text from a failed enqueue or preflight,
             // so it is never sent: the status is the code the list shows, with the reason code
-            // of a missed or passed over run.
+            // of a missed, refused or passed over run.
             status: run.status,
             ...(reason && { reason }),
+            ...(run.deliveryKey != null &&
+              waiting.has(run.deliveryKey) && { waiting: true as const }),
             ...(stoppedByPerson(run) && { stopped: true }),
             ...(run.conversationId != null && { conversationId: run.conversationId }),
             ...(run.durationMs != null && { durationMs: run.durationMs }),
@@ -937,6 +1046,7 @@ export function createSchedulesHandlers(deps: SchedulesHandlersDeps): SchedulesH
     updateSchedule,
     deleteSchedule,
     runScheduleNow,
+    decideWait,
     listRunHistory,
   };
 }

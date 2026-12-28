@@ -37,6 +37,7 @@ import { activeUsageResponseIdFamily } from '../usage';
 import { isSubmittingFamily } from '../submission';
 import { adoptFirstQueue } from '../steer/queue';
 import { isHistoryRevalidating } from './guards';
+import { heldSendFamily } from '../held';
 
 /**
  * Submits and regenerates turns for one pane: refuses a send the chat cannot take yet, drains
@@ -111,6 +112,9 @@ export function useTurns(
       overrideRecoverySteerId,
       overrideExpectedPredecessorCreatedAt,
       overrideQueuedMessageOrigin,
+      overrideImageEdit,
+      sendUnchecked,
+      editOf,
     } = {},
   ) => {
     /** A compaction sends no text: it replays the branch, like a regenerate, with the response
@@ -258,6 +262,9 @@ export function useTurns(
         overrideRecoverySteerId,
         overrideExpectedPredecessorCreatedAt,
         overrideQueuedMessageOrigin,
+        overrideImageEdit,
+        sendUnchecked,
+        editOf,
       },
       conversationId,
       conversation,
@@ -353,6 +360,7 @@ export function useTurns(
      *  send never has to unwind the guard, and `ask` runs to completion synchronously, which is
      *  the whole window it has to cover. */
     askInFlightRef.current = true;
+    store.set(heldSendFamily(getReasoningStateKey(conversationId, index)), null);
     if (turn.newChatPath != null) {
       adoptFirstQueue(store, cachedMessages);
     }

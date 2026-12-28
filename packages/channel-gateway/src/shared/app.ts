@@ -1,5 +1,5 @@
 import { SLACK_CHANNEL_LIFECYCLE_EVENTS } from 'librechat-data-provider';
-import type { SharedSlackGatewayBootstrap } from 'librechat-data-provider';
+import type { SharedSlackGatewayBootstrap, SharedSlackSigner } from 'librechat-data-provider';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { SharedGatewayConfig } from '../config';
 import type { ShortcutPromptCache } from '../app';
@@ -10,14 +10,23 @@ import {
   WORKSPACE_HOME_ACTION_IDS,
   buildAgentPickerResponse,
   buildAppHomeView,
+  noAgentMessage,
   parseSelectedChannelId,
 } from '../home';
-import { parseSignedWebhook, parseSlashCommand, normalizeEvent, isSlackMessage } from '../events';
+import {
+  parseSignedWebhook,
+  parseSlashCommand,
+  normalizeEvent,
+  isSlackMessage,
+  namedSlackApp,
+  unnamedSlackRequest,
+} from '../events';
 import { SHORTCUT_ASK_BLOCK_ID, SHORTCUT_MODAL_CALLBACK_ID } from '../shortcuts';
 import { ingressReaders, resolveGatewayConfig } from '../config';
 import { GatewayApp, interactionSchema } from '../app';
 import { Answers, sendNotice, told } from '../notice';
 import { recorded, ignoredReason } from '../record';
+import { unavailableReview } from '../review';
 import { ServiceError } from '../transport';
 import { WorkspaceClient } from './client';
 import { slackRouteLookup } from './route';
@@ -25,8 +34,16 @@ import { SlackHTTPServer } from '../http';
 import { ChannelClient } from '../client';
 import { SlackClient } from '../slack';
 
-const callback = /^\/slack\/(events|interactions|commands)\/([-\w.]{1,128})\/(A[A-Z0-9]{1,255})$/;
+/* Without an app ID: the address a manifest carries before Slack has assigned one. */
+const callback =
+  /^\/slack\/(events|interactions|commands)\/([-\w.]{1,128})(?:\/(A[A-Z0-9]{1,255}))?$/;
 const lifecycleEvents = new Set<string>(SLACK_CHANNEL_LIFECYCLE_EVENTS);
+const signatureShape = /^v0=[a-f0-9]{64}$/;
+const timestampShape = /^\d{1,12}$/;
+/* Slack's address check names no app and no team, so every saved secret is tried: it is tiny. */
+const ADDRESS_CHECK_BYTES = 4 * 1024;
+/* How long Slack's address check waits to be recorded, out of the 2 s a delivery has in all. */
+const CHECK_RECORD_MS = 500;
 
 export class SharedGatewayApp {
   ready = false;
@@ -89,20 +106,92 @@ export class SharedGatewayApp {
       dispatch: recorded(log, async (record, body, headers, interactive, signal, path) => {
         const scope = callback.exec(path);
         if (!scope) return { status: 404, body: { error: 'not_found' } };
-        const [, kind, tenantId, appId] = scope;
-        record.installation(appId);
+        const [, , tenantId, addressed] = scope;
+        const kind = scope[1] as 'events' | 'interactions' | 'commands';
+        if (addressed) record.installation(addressed);
         if (kind === 'commands') record.describe('command');
+        const unsigned = { status: 401, body: { error: 'invalid_signature' } };
+        const named = addressed ?? namedSlackApp(kind, body);
+        const { signature, timestamp } = headers;
+        /* The server refuses other shapes as a bad request, which would read as an outage. */
+        const signed =
+          typeof signature === 'string' &&
+          typeof timestamp === 'string' &&
+          signatureShape.test(signature) &&
+          timestampShape.test(timestamp)
+            ? { signature, timestamp }
+            : undefined;
+        if (!named && kind === 'events' && body.length > ADDRESS_CHECK_BYTES) {
+          record.decide('payload_too_large');
+          return { status: 413, body: { error: 'payload_too_large' } };
+        }
+        /* What no saved app can have sent is refused here, before the server is asked. */
+        const unnamed =
+          !named && signed
+            ? unnamedSlackRequest(kind, body, {
+                timestamp: signed.timestamp,
+                contentType: headers.contentType,
+              })
+            : undefined;
+        if (!named && !unnamed) {
+          record.decide('invalid_signature');
+          return unsigned;
+        }
         const settings = await client.bootstrap(signal);
+        const signer = async (
+          appId: string | undefined,
+          addressCheck: boolean,
+          until = signal,
+        ): Promise<SharedSlackSigner> => {
+          if (!signed) return { signed: false };
+          return client.signer(
+            {
+              tenantId,
+              ...(appId && { appId }),
+              ...(unnamed?.teamId && { teamId: unnamed.teamId }),
+              ...signed,
+              body: body.toString('base64'),
+              addressCheck,
+            },
+            until,
+          );
+        };
+        let appId = named;
+        /* Slack's address check and some shortcuts name no app: whoever signed them is the app. */
+        if (!appId) {
+          const challenge = unnamed?.challenge;
+          const found = await signer(undefined, challenge !== undefined);
+          if (!found.signed && found.held && challenge !== undefined) {
+            /* The app is still being created: Slack gets its answer, and nothing counts as checked. */
+            record.describe('url_verification');
+            record.decide('address_check_held');
+            return { status: 200, body: challenge };
+          }
+          if (!found.signed || !found.appId) {
+            /* Signed, yet no single app: two saved apps hold the secret. */
+            record.decide('invalid_signature', found.signed ? 'shared_signing_secret' : undefined);
+            return unsigned;
+          }
+          appId = found.appId;
+          if (challenge !== undefined) {
+            record.installation(appId);
+            record.describe('url_verification');
+            record.decide('address_verified');
+            return { status: 200, body: { challenge } };
+          }
+        }
         let security;
         try {
           security = await client.app(tenantId, appId, signal);
         } catch (error) {
           if (error instanceof ServiceError && error.status === 404) {
             record.decide('app_not_found');
-            return { status: 404, body: { error: 'not_found' } };
+            /* A tenant's address answers an unknown app like a wrong signature. */
+            return addressed ? { status: 404, body: { error: 'not_found' } } : unsigned;
           }
           throw error;
         }
+        record.installation(appId);
         if (kind === 'commands') {
           const parsedCommand = parseSlashCommand(body, headers, {
             signingSecret: security.signingSecret,
@@ -174,6 +263,17 @@ export class SharedGatewayApp {
         const request = parsed.request;
         if (request.kind === 'challenge') {
           record.describe('url_verification');
+          /* Slack waits for the answer either way; an unrecorded check can be repeated there. */
+          try {
+            if (kind === 'events')
+              await signer(
+                appId,
+                true,
+                AbortSignal.any([signal, AbortSignal.timeout(CHECK_RECORD_MS)]),
+              );
+          } catch {
+            log.warn('slack_address_check_unrecorded');
+          }
           record.decide('address_verified');
           return { status: 200, body: { challenge: request.challenge } };
         }
@@ -342,10 +442,22 @@ export class SharedGatewayApp {
           const routeMessage =
             route.kind === 'retired_thread'
               ? 'This thread’s agent connection is no longer available. Start a new thread after an administrator updates the connection.'
-              : `No agent is configured for this Slack conversation. Ask your ${config.APP_TITLE} administrator to connect one under Settings, Integrations, Slack.`;
+              : noAgentMessage(config.APP_TITLE);
           const { botToken } = route;
-          const tell = (channel: string, user: string, thread?: string) =>
-            sendNotice(slack, botToken, { channel, user, text: routeMessage, thread }, log, signal);
+          const tell = (channel: string, user: string, thread?: string, channelThread?: string) =>
+            sendNotice(
+              slack,
+              botToken,
+              {
+                channel,
+                user,
+                text: routeMessage,
+                thread,
+                channelThread,
+              },
+              log,
+              signal,
+            );
           if (request.kind === 'event') {
             const event = adapter
               ? adapter.normalize(request.envelope, route.workspace.botUserId)
@@ -381,14 +493,33 @@ export class SharedGatewayApp {
                 },
               };
             }
+            const callback = parsedShortcut.data;
             if (
-              parsedShortcut.success &&
-              parsedShortcut.data.type === 'message_action' &&
-              parsedShortcut.data.channel?.id
+              callback?.type === 'view_submission' &&
+              callback.view?.callback_id === 'channel_native_review'
             ) {
-              const { channel, user, message } = parsedShortcut.data;
-              const thread = message?.thread_ts ?? message?.ts;
-              record.decide(await told(tell(channel.id, user.id, thread), decision));
+              record.decide(decision);
+              return { status: 200, body: unavailableReview(routeMessage) };
+            }
+            const channel = callback?.container?.channel_id ?? callback?.channel?.id;
+            if (
+              channel &&
+              (callback?.type === 'message_action' || callback?.type === 'block_actions')
+            ) {
+              const { user, message, container } = callback;
+              // A root timestamp can start a DM thread, but Slack hides a channel
+              // ephemeral in an empty thread. Only an explicit parent is safe there.
+              const parent = message?.thread_ts ?? container?.thread_ts;
+              const timestamp = message?.ts ?? container?.message_ts;
+              const thread = parent ?? timestamp;
+              const channelThread = parent !== timestamp ? parent : undefined;
+              const click =
+                callback.trigger_id ?? callback.actions?.[0]?.action_ts ?? callback.action_ts;
+              const send = () => told(tell(channel, user.id, thread, channelThread), decision);
+              const sent = click
+                ? await answers.once(`${appId}:${lookup.teamId}:click:${user.id}:${click}`, send)
+                : await send();
+              record.decide(sent ?? 'already_answered');
             } else {
               record.decide(decision);
             }

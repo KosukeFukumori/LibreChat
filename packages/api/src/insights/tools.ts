@@ -1,5 +1,6 @@
 import { GraphEvents, Constants as SdkConstants } from '@librechat/agents';
 import {
+  StepEvents,
   Tools,
   Constants,
   UNKNOWN_TOOL,
@@ -8,23 +9,33 @@ import {
   parseCommandOutput,
   isMemoryFailureOutput,
 } from 'librechat-data-provider';
-import type { ToolCallRequest, ToolExecuteResult, EventHandler } from '@librechat/agents';
-import type { ToolCause } from 'librechat-data-provider';
-import type { TurnUsage } from './record';
+import type { EventHandler, ToolExecuteResult, ToolExecuteBatchRequest } from '@librechat/agents';
+import type { ToolCause, ToolRatingEvent } from 'librechat-data-provider';
+import type { RatedCall } from '~/agents/rating/evidence';
+import type { ToolRater } from '~/agents/rating/rater';
+import type { EndedCall, TurnUsage } from './record';
 import { isInterruptedToolResult } from '~/agents/steering/tools';
 import { SEARCH_WORKSPACE_TOOL_NAME } from '~/agents/tools';
+import { isBlockedToolOutput } from '~/agents/hitl/blocked';
 import { workspaceCause } from '~/code/workspace';
 import { isAbortError } from '~/utils/errors';
+import { readFault } from './faults';
 
 const TIMED_OUT =
   /\btimed out\b|\b(?:due to|request) timeout\b|\btimeout of \d+ ?ms exceeded\b|\b(?:ETIMEDOUT|ECONNABORTED)\b/i;
 const EMPTY_VALUES = new Set(['', '[]', '{}', 'null', '(No response)']);
 /** What our own search tools write when they found nothing. */
-const NOTHING_FOUND: Record<string, RegExp | undefined> = {
-  [Tools.file_search]: /^No results found\b/,
-  [SEARCH_WORKSPACE_TOOL_NAME]: /^No matches found\./,
-  [SdkConstants.TOOL_SEARCH]: /^\{\s*"found": 0,|^No tools (?:matched|available to search)\b/m,
-};
+const NOTHING_FOUND = new Map<string, RegExp>([
+  [Tools.file_search, /^No results found\b/],
+  [Tools.web_search, /^\s*$/],
+  [SEARCH_WORKSPACE_TOOL_NAME, /^No matches found\./],
+  [SdkConstants.TOOL_SEARCH, /^\{\s*"found": 0,|^No tools (?:matched|available to search)\b/m],
+]);
+/** How the SDK's search tools say in an ordinary answer that they failed. */
+const SEARCH_FAILED = new Map<string, RegExp>([
+  [Tools.web_search, /^Search failed: /],
+  [SdkConstants.TOOL_SEARCH, /^Tool search failed: /],
+]);
 /** The start of a text holds every sign looked for, so a long one is never scanned whole. */
 const HEAD = 2_000;
 
@@ -38,9 +49,13 @@ function textCause(message: string): ToolCause {
   return TIMED_OUT.test(message.slice(0, HEAD)) ? 'timeout' : 'failed';
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** Why a call that threw gave no result. */
 function errorCause(error: unknown): ToolCause {
-  return workspaceCause(error) ?? textCause(error instanceof Error ? error.message : String(error));
+  return workspaceCause(error) ?? textCause(errorText(error));
 }
 
 /** A timeout is a cause; a stop by the user or a message sent meanwhile is not. */
@@ -81,13 +96,30 @@ function successCause(
   if (isMemoryTool(name) && typeof content === 'string' && isMemoryFailureOutput(name, content)) {
     return 'failed';
   }
+  const head = typeof content === 'string' ? content.slice(0, HEAD) : undefined;
+  if (head != null && SEARCH_FAILED.get(name)?.test(head)) return textCause(head);
   // A search that found nothing may still describe itself in an artifact.
-  const nothing = typeof content === 'string' && NOTHING_FOUND[name]?.test(content.slice(0, HEAD));
+  const nothing = head != null && NOTHING_FOUND.get(name)?.test(head);
   return nothing || (artifact == null && isEmpty(content)) ? 'empty' : undefined;
+}
+
+/** How a call ended. `call` is absent for one whose agent is not known, such as a subagent's. */
+interface Ending {
+  cause?: ToolCause;
+  call?: EndedCall;
+}
+
+/** How the calls of a run ended, by the step of each call, until that step closes. */
+type Endings = Map<string, Ending>;
+
+/** A step shows one call, so one that made several keeps no cause. */
+function keep(endings: Endings, stepId: string | undefined, ending: Ending): void {
+  if (stepId) endings.set(stepId, endings.has(stepId) ? {} : ending);
 }
 
 interface Call {
   name: string;
+  stepId?: string;
   at: Date;
   known: boolean;
   started: boolean;
@@ -97,22 +129,26 @@ interface Call {
   reported: boolean;
 }
 
-export type CallUsage = NonNullable<ReturnType<typeof createCallUsage>>;
+/** What is known of the calls of one run. `usage` is absent while usage is not recorded. */
+export interface CallTrack {
+  endings: Endings;
+  usage?: TurnUsage;
+}
 
 /**
- * Counts how each tool call of one batch ended. Only the tool's name and a fixed cause leave this
- * function, never output, arguments or messages. Absent while usage is not recorded.
+ * Finds out how each tool call of one batch ended, for the chat and for the usage counts. Only the
+ * tool's name, its agent and the names of fixed lists leave this function, never output, arguments
+ * or messages.
  */
-export function createCallUsage(
-  usage: TurnUsage | undefined,
-  requests: readonly ToolCallRequest[],
-  signal?: AbortSignal,
+export function trackCalls(
+  { endings, usage }: CallTrack,
+  { toolCalls, agentId, signal }: Pick<ToolExecuteBatchRequest, 'toolCalls' | 'agentId' | 'signal'>,
 ) {
-  if (!usage) return;
   const calls = new Map<string, Call>();
-  for (const { id, name } of requests) {
+  for (const { id, name, stepId } of toolCalls) {
     calls.set(id, {
       name,
+      stepId,
       at: new Date(),
       known: false,
       started: false,
@@ -141,7 +177,13 @@ export function createCallUsage(
     const call = calls.get(result.toolCallId);
     if (!call || call.reported || call.name === Constants.CHECK_BACKGROUND_TASK) return;
     call.reported = true;
-    usage.tool(call.known ? call.name : UNKNOWN_TOOL, cause(call, result));
+    const found = cause(call, result);
+    const name = call.known ? call.name : UNKNOWN_TOOL;
+    keep(endings, call.stepId, { cause: found, call: { name, agentId, at: new Date() } });
+    usage?.tool(name, found, {
+      agentId,
+      fault: readFault(found, result.errorMessage ?? result.content),
+    });
   };
 
   return {
@@ -173,30 +215,32 @@ export function createCallUsage(
       source: () => 'manual' | 'timeout' | 'shutdown' | undefined,
     ): void {
       const call = calls.get(id);
-      if (!call) return;
+      if (!call || !usage) return;
       const { name, at } = call;
-      const end = (found?: ToolCause) => usage.settle(name, found, at);
+      const end = (found?: ToolCause, text?: unknown) =>
+        usage.settle(name, found, at, { agentId, fault: readFault(found, text) });
       void execution.then(
         (result) =>
           end(
             result.status === 'error'
               ? failureCause(result)
               : successCause(name, result, call.command),
+            result.errorMessage ?? result.content,
           ),
         (error) => {
           if (source() === 'timeout') return end('timeout');
-          if (source() !== 'manual') end(errorCause(error));
+          if (source() !== 'manual') end(errorCause(error), errorText(error));
         },
       );
     },
   };
 }
 
-const usages = new WeakMap<EventHandler, TurnUsage>();
+const tracks = new WeakMap<EventHandler, CallTrack>();
 
-/** Lets the run find the recorder of its tool handler, for calls the SDK runs itself. */
-export function bindToolUsage(handler: EventHandler, usage: TurnUsage | undefined): void {
-  if (usage) usages.set(handler, usage);
+/** Lets the run find what its tool handler learned about the calls. */
+export function bindCallTrack(handler: EventHandler, track: CallTrack): void {
+  tracks.set(handler, track);
 }
 
 const NOT_STARTED =
@@ -219,9 +263,17 @@ function subagentCause(output: string): ToolCause | undefined {
 
 type Handlers = Record<string, EventHandler>;
 
+/** The SDK does not know this event, so its own type of a handler has no payload for it. */
+interface RatingHandler {
+  handle(event: string, data: Data | ToolRatingEvent, ...rest: Rest): void | Promise<void>;
+}
+type HandlerArgs = Parameters<EventHandler['handle']>;
+type Data = HandlerArgs[1];
+type Rest = [HandlerArgs[2], HandlerArgs[3]];
+
 function isCompletedStep(
   data: unknown,
-): data is { result: { tool_call: { name?: string; output?: unknown } } } {
+): data is { result: { id?: string; tool_call: Partial<Omit<RatedCall, 'stepId'>> } } {
   if (data == null || typeof data !== 'object' || !('result' in data)) return false;
   const { result } = data;
   return (
@@ -229,47 +281,106 @@ function isCompletedStep(
   );
 }
 
-/** The SDK runs a `subagent` call itself, so its result is seen only when its step completes. */
-export function countSubagents(
-  handlers: Handlers | undefined,
+function isClosedStep(data: unknown): data is { id: string } {
+  return data != null && typeof data === 'object' && 'id' in data && typeof data.id === 'string';
+}
+
+/**
+ * Adds the cause of a call to the event that closes its step, which the chat, a stored message and
+ * the Agents API all read. The SDK runs a `subagent` call itself, so how that one ended is seen
+ * only when its step completes. A call that gave a result is then rated, if the run has a rater.
+ * The rating event is LibreChat's own: its handler stays here, since a remote SDK runtime refuses a
+ * run that names an event it does not know.
+ */
+export function reportCauses(
+  given: Handlers | undefined,
   execute: EventHandler | undefined,
   signal?: AbortSignal,
+  rater?: ToolRater,
 ): Handlers | undefined {
-  const usage = execute && usages.get(execute);
-  if (!handlers || !usage) return handlers;
+  if (!given) return;
+  const { [StepEvents.ON_TOOL_RATING]: own, ...handlers } = given;
+  const track = execute && tracks.get(execute);
+  if (!track) return handlers;
+  const { endings, usage } = track;
 
-  const count = (data: unknown): void => {
+  const complete = (data: unknown): void => {
     if (!isCompletedStep(data)) return;
-    const { name, output: answer } = data.result.tool_call;
+    const { id, tool_call } = data.result;
+    const { name, output: answer } = tool_call;
     if (name !== Constants.SUBAGENT) return;
     const output = String(answer ?? '');
     // A declined call was never made.
-    if (output.startsWith('Blocked: ')) return;
-    usage.tool(
-      name,
-      signal && isStopped(output, signal) ? abortCause(signal) : subagentCause(output),
-    );
+    if (isBlockedToolOutput(output)) return;
+    const cause = signal && isStopped(output, signal) ? abortCause(signal) : subagentCause(output);
+    keep(endings, id, { cause });
+    usage?.tool(name, cause);
   };
-  const counted = { ...handlers };
+  const rating: RatingHandler | undefined = own;
+  /** The results to rate, by step, until that step closes. */
+  const results = new Map<string, RatedCall | undefined>();
+  const collect = (data: unknown): void => {
+    if (!rater || !rating || !isCompletedStep(data)) return;
+    const { id: stepId, tool_call } = data.result;
+    const { name } = tool_call;
+    if (!stepId || !name) return;
+    results.set(stepId, results.has(stepId) ? undefined : { ...tool_call, name, stepId });
+  };
+  /** Follows the close of the step, so neither the run nor the model's next turn waits for it. */
+  const rate = (result: RatedCall, call: Ending['call'], ...rest: Rest): void => {
+    void rater?.rate(result, (found) => {
+      if (call) usage?.rating(call, found);
+      return rating?.handle(
+        StepEvents.ON_TOOL_RATING,
+        { id: result.stepId, rating: found },
+        ...rest,
+      );
+    });
+  };
+  const close = <T>(data: T): T => {
+    if (!isClosedStep(data)) return data;
+    const cause = endings.get(data.id)?.cause;
+    endings.delete(data.id);
+    return cause ? { ...data, cause } : data;
+  };
+  const reporting = { ...handlers };
   const completed = handlers[GraphEvents.ON_RUN_STEP_COMPLETED];
   if (completed) {
-    counted[GraphEvents.ON_RUN_STEP_COMPLETED] = {
+    reporting[GraphEvents.ON_RUN_STEP_COMPLETED] = {
       handle(event, data, metadata, graph) {
-        count(data);
+        complete(data);
+        collect(data);
         return completed.handle(event, data, metadata, graph);
+      },
+    };
+  }
+  const closed = handlers[GraphEvents.ON_RUN_STEP_CLOSED];
+  if (closed) {
+    reporting[GraphEvents.ON_RUN_STEP_CLOSED] = {
+      async handle(event, data, metadata, graph) {
+        const id = isClosedStep(data) ? data.id : '';
+        const result = results.get(id);
+        results.delete(id);
+        const ending = endings.get(id);
+        await closed.handle(event, close(data), metadata, graph);
+        /** A call without a cause gave a result, and only a result can be rated. */
+        if (result && ending && !ending.cause) rate(result, ending.call, metadata, graph);
       },
     };
   }
   const update = handlers[GraphEvents.ON_SUBAGENT_UPDATE];
   if (update) {
-    counted[GraphEvents.ON_SUBAGENT_UPDATE] = {
+    reporting[GraphEvents.ON_SUBAGENT_UPDATE] = {
       handle(event, data, metadata, graph) {
-        if (data && 'phase' in data && data.phase === 'run_step_completed') count(data.data);
-        return update.handle(event, data, metadata, graph);
+        if (!data || !('phase' in data)) return update.handle(event, data, metadata, graph);
+        if (data.phase === 'run_step_completed') complete(data.data);
+        const step = data.phase === 'run_step_closed' ? close(data.data) : data.data;
+        const seen = step === data.data ? data : { ...data, data: step };
+        return update.handle(event, seen, metadata, graph);
       },
     };
   }
-  return counted;
+  return reporting;
 }
 
 /** The end of a background subagent, whose call was counted when it was sent. */

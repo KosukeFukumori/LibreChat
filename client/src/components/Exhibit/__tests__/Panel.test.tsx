@@ -12,6 +12,7 @@ import type {
   TArtifactAddress,
   TArtifactVersion,
   TArtifactFindings,
+  TArtifactVersionRef,
   TArtifactDetail,
   TArtifactErrorCode,
 } from 'librechat-data-provider';
@@ -19,6 +20,7 @@ import type { AxiosResponse } from 'axios';
 import type { TAuthContext } from '~/common';
 import type { FrameProps } from '../Frame';
 import { followExhibitAtom, settleExhibitAtom } from '../state';
+import { PublicLinksContext } from '../public/offer';
 import { AuthContext } from '~/hooks/AuthContext';
 import Panel from '../Panel';
 
@@ -38,6 +40,7 @@ jest.mock('librechat-data-provider', () => {
     getArtifact: jest.fn(),
     getArtifactFile: jest.fn(),
     getArtifactVersion: jest.fn(),
+    getArtifactLink: jest.fn(),
     reportArtifact: jest.fn(),
     publishArtifact: jest.fn(),
     getArtifactAddress: jest.fn(),
@@ -48,21 +51,40 @@ jest.mock('librechat-data-provider', () => {
 /** The address is loaded by a frame, which `Viewer.test.tsx` covers. */
 jest.mock('../Frame', () => ({
   __esModule: true,
-  default: ({ url, onFindings, onCall, onRenew }: FrameProps) => {
+  default: ({ url, onFindings, onCall, onRenew, layer }: FrameProps) => {
     mockTell = (findings) => onFindings(findings, 'display');
     mockRenew = onRenew;
     return (
       <div data-testid="frame" data-live={onCall !== undefined}>
         {url}
+        {layer?.(
+          { stage: document.body, fit: () => {}, send: () => {}, listen: () => () => {} },
+          false,
+        )}
       </div>
     );
   },
 }));
+/** What people draw with, which `markup/__tests__` cover. */
+jest.mock('../markup/Layer', () => ({
+  __esModule: true,
+  default: ({ version, onClose }: { version: number; onClose: () => void }) => (
+    <button type="button" onClick={onClose}>{`Drawing on version ${version}`}</button>
+  ),
+}));
 /** What answers the calls of a live page, which `Live.test.tsx` covers. */
 jest.mock('../live/Live', () => ({ __esModule: true, default: () => <p>{'Live bar'}</p> }));
 jest.mock('~/components/Sharing', () => ({
-  GenericGrantAccessDialog: ({ resourceDbId }: { resourceDbId: string }) => (
-    <button type="button">{`Share ${resourceDbId}`}</button>
+  GenericGrantAccessDialog: ({
+    isLinked,
+    resourceDbId,
+  }: {
+    isLinked?: boolean;
+    resourceDbId: string;
+  }) => (
+    <button type="button" data-linked={isLinked}>
+      {`Share ${resourceDbId}`}
+    </button>
   ),
 }));
 let mockMayCreate: boolean;
@@ -112,11 +134,17 @@ const publish = jest.mocked(dataService.publishArtifact);
 const copied = jest.mocked(dataService.copyArtifact);
 const get = jest.mocked(dataService.getArtifact);
 const report = jest.mocked(dataService.reportArtifact);
+const link = jest.mocked(dataService.getArtifactLink);
 const onClose = jest.fn();
 const onAsk = jest.fn();
 const onHold = jest.fn();
 
-function Host({ first, drawn }: { first: number; drawn?: string }) {
+interface HostProps {
+  first: TArtifactVersionRef;
+  drawn?: string;
+  canMark?: boolean;
+}
+function Host({ first, drawn, canMark }: HostProps) {
   const [shown, setShown] = useState(first);
   return (
     <Panel
@@ -125,6 +153,7 @@ function Host({ first, drawn }: { first: number; drawn?: string }) {
       version={shown}
       title="From the card"
       drawn={drawn}
+      canMark={canMark}
       onShow={(next, held) => {
         onHold(held);
         setShown(next);
@@ -134,12 +163,12 @@ function Host({ first, drawn }: { first: number; drawn?: string }) {
     />
   );
 }
-const open = (first: number) =>
+const open = (first: TArtifactVersionRef, canMark?: boolean) =>
   render(
     <QueryClientProvider
       client={new QueryClient({ logger: { log: () => {}, warn: () => {}, error: () => {} } })}
     >
-      <Host first={first} />
+      <Host first={first} canMark={canMark} />
     </QueryClientProvider>,
   );
 function later<T>() {
@@ -187,6 +216,78 @@ it('shows the title it was given, then the artifact with its own title', async (
   expect(screen.getByRole('heading')).toHaveTextContent('Garden report');
   expect(button('Show the newest version')).toBeNull();
   expect(list).not.toHaveBeenCalled();
+});
+
+describe('the mark of a public link', () => {
+  const day = 86_400_000;
+  const linkUntil = (expiresAt: string | null) => ({
+    link: {
+      version: 1,
+      revision: 1,
+      expiresAt,
+      linkId: 'secret',
+      createdAt: '2026-12-01T09:00:00.000Z',
+    },
+  });
+  const openOffered = () =>
+    render(
+      <PublicLinksContext.Provider value={true}>
+        <QueryClientProvider
+          client={new QueryClient({ logger: { log: () => {}, warn: () => {}, error: () => {} } })}
+        >
+          <Host first={3} />
+        </QueryClientProvider>
+      </PublicLinksContext.Provider>,
+    );
+  const share = () => screen.getByRole('button', { name: 'Share db-id' });
+
+  it('is on the share button while the link lasts', async () => {
+    link.mockResolvedValue(linkUntil(null));
+    openOffered();
+    await waitFor(() => expect(share()).toHaveAttribute('data-linked', 'true'));
+    expect(link).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes when the link ends while the page is open', async () => {
+    link.mockResolvedValue(linkUntil(new Date(Date.now() + 1_500).toISOString()));
+    openOffered();
+    await waitFor(() => expect(share()).toHaveAttribute('data-linked', 'true'));
+    await waitFor(() => expect(share()).toHaveAttribute('data-linked', 'false'), {
+      timeout: 4_000,
+    });
+  });
+
+  it('stays with an end that is further away than a timer can wait', async () => {
+    link.mockResolvedValue(linkUntil(new Date(Date.now() + 90 * day).toISOString()));
+    openOffered();
+    await waitFor(() => expect(share()).toHaveAttribute('data-linked', 'true'));
+    await settle();
+    expect(share()).toHaveAttribute('data-linked', 'true');
+  });
+
+  it.each([
+    ['there is none', { link: null }],
+    ['it opens nothing', { link: { ...linkUntil(null).link, isBlocked: true as const } }],
+    ['it has ended', linkUntil(new Date(Date.now() - day).toISOString())],
+  ])('is missing when %s', async (_case, state) => {
+    link.mockResolvedValue(state);
+    openOffered();
+    await frame(3);
+    await settle();
+    expect(link).toHaveBeenCalledTimes(1);
+    expect(share()).toHaveAttribute('data-linked', 'false');
+  });
+
+  it('is not asked for where links are off, or for somebody who may not share', async () => {
+    const { unmount } = open(3);
+    await frame(3);
+    unmount();
+    permissions = PermissionBits.VIEW;
+    openOffered();
+    await frame(3);
+    await settle();
+    expect(link).not.toHaveBeenCalled();
+  });
 });
 
 it('has the live bar only for a version with calls', async () => {
@@ -711,6 +812,33 @@ it('notices in the list of versions that access has ended', async () => {
   expect(await screen.findByText(/This artifact is not available/)).toBeVisible();
 });
 
+describe('marking for the agent', () => {
+  it('is offered only where it is switched on', async () => {
+    open(3);
+    await frame(3);
+    expect(button('Mark for the agent')).toBeNull();
+  });
+
+  it('stays at the version that is drawn on, and leaves the page as it is', async () => {
+    open('live', true);
+    await screen.findByText('https://view.example/live');
+    await userEvent.click(screen.getByRole('button', { name: 'Mark for the agent' }));
+    const drawing = await screen.findByRole('button', { name: 'Drawing on version 3' });
+    expect(view).toHaveBeenCalledTimes(1);
+    expect(button('Mark for the agent')).toBeNull();
+    await userEvent.click(drawing);
+    expect(button(/^Drawing on/)).toBeNull();
+    expect(button('Mark for the agent')).toBeInTheDocument();
+  });
+
+  it('gives way to the code, where there is nothing to draw on', async () => {
+    open(3, true);
+    await frame(3);
+    await userEvent.click(screen.getByRole('button', { name: 'Show code' }));
+    expect(button('Mark for the agent')).toBeNull();
+  });
+});
+
 describe('editing the text', () => {
   const read = jest.mocked(dataService.getArtifactFile);
   const versionOf = jest.mocked(dataService.getArtifactVersion);
@@ -850,6 +978,169 @@ describe('editing the text', () => {
     ).toBeInTheDocument();
     expect(await screen.findByLabelText('Text of index.html')).toHaveValue('<h1>Mine</h1>');
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('keeps what is typed while a save runs, on top of the saved version', async () => {
+    const first = later<TArtifactDetail>();
+    publish.mockReturnValueOnce(first.promise);
+    start(3);
+    await frame(3);
+    await edit('<h1>Sent</h1>');
+    /** jsdom shows both places of the note field. */
+    const [note] = screen.getAllByLabelText('Note for this version (optional)');
+    await userEvent.type(note, 'First');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.change(screen.getByLabelText('Text of index.html'), {
+      target: { value: '<h1>Sent and more</h1>' },
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Close artifact' }));
+    const asked = await screen.findByRole('dialog', { name: 'Leave without saving?' });
+    const leave = within(asked).getByRole('button', { name: 'Save and leave' });
+    expect(leave).toBeDisabled();
+    expect(within(asked).getByRole('button', { name: 'Discard changes' })).toBeDisabled();
+    first.resolve({ artifact: { ...artifact(), currentVersion: 4 }, version: version(4) });
+    await waitFor(() => expect(leave).toBeEnabled());
+    expect(note).toHaveValue('');
+    expect(screen.getByLabelText('Text of index.html')).toHaveValue('<h1>Sent and more</h1>');
+
+    await userEvent.click(leave);
+    expect(publish).toHaveBeenLastCalledWith('one', {
+      baseVersion: 4,
+      files: [{ path: 'index.html', content: '<h1>Sent and more</h1>' }],
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it('stays when more was typed while the leave question saved', async () => {
+    const first = later<TArtifactDetail>();
+    publish.mockReturnValueOnce(first.promise);
+    start(3);
+    await frame(3);
+    await edit('<h1>Sent</h1>');
+    await userEvent.click(screen.getByRole('button', { name: 'Close artifact' }));
+    const asked = await screen.findByRole('dialog', { name: 'Leave without saving?' });
+    await userEvent.click(within(asked).getByRole('button', { name: 'Save and leave' }));
+    fireEvent.change(screen.getByLabelText('Text of index.html'), {
+      target: { value: '<h1>Sent and more</h1>' },
+    });
+    first.resolve({ artifact: { ...artifact(), currentVersion: 4 }, version: version(4) });
+    expect(await screen.findByText('1 file changed')).toBeInTheDocument();
+    await screen.findByText('https://view.example/4');
+    expect(screen.getByLabelText('Text of index.html')).toHaveValue('<h1>Sent and more</h1>');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('shows the saved version only once the question about leaving is answered', async () => {
+    const onShow = jest.fn();
+    const first = later<TArtifactDetail>();
+    publish.mockReturnValueOnce(first.promise);
+    render(
+      <Provider store={store}>
+        <QueryClientProvider client={new QueryClient()}>
+          <Panel
+            kind="html"
+            artifactId="one"
+            version={3}
+            title="Garden"
+            onShow={onShow}
+            onClose={onClose}
+          />
+        </QueryClientProvider>
+      </Provider>,
+    );
+    await frame(3);
+    await edit('<h1>Mine</h1>');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Close artifact' }));
+    const asked = await screen.findByRole('dialog', { name: 'Leave without saving?' });
+    first.resolve({ artifact: { ...artifact(), currentVersion: 4 }, version: version(4) });
+    await settle();
+    expect(onShow).not.toHaveBeenCalled();
+    await userEvent.click(within(asked).getByRole('button', { name: 'Keep editing' }));
+    expect(onShow).toHaveBeenCalledWith(4, false);
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ['Save', () => userEvent.click(screen.getByRole('button', { name: 'Save' }))],
+    [
+      'Save and leave, with more typed',
+      async () => {
+        await userEvent.click(screen.getByRole('button', { name: 'Close artifact' }));
+        const asked = await screen.findByRole('dialog', { name: 'Leave without saving?' });
+        await userEvent.click(within(asked).getByRole('button', { name: 'Save and leave' }));
+        fireEvent.change(screen.getByLabelText('Text of index.html'), {
+          target: { value: '<h1>Mine and more</h1>' },
+        });
+      },
+    ],
+  ])('keeps one save at a time (%s), and a late answer moves no later panel', async (_, send) => {
+    const onShow = jest.fn();
+    const first = later<TArtifactDetail>();
+    publish.mockReturnValueOnce(first.promise);
+    const client = new QueryClient();
+    const panel = (show: (version: number, held: boolean) => void) => (
+      <Provider store={store}>
+        <QueryClientProvider client={client}>
+          <Panel
+            kind="html"
+            artifactId="one"
+            version={3}
+            title="Garden"
+            onShow={show}
+            onClose={onClose}
+          />
+        </QueryClientProvider>
+      </Provider>
+    );
+    const before = render(panel(onShow));
+    await frame(3);
+    await edit('<h1>Mine</h1>');
+    await send();
+    before.unmount();
+
+    render(panel(jest.fn()));
+    await userEvent.click(await screen.findByRole('button', { name: 'Show code' }));
+    expect(await screen.findByRole('button', { name: 'Save' })).toBeDisabled();
+    first.resolve({ artifact: { ...artifact(), currentVersion: 4 }, version: version(4) });
+    await settle();
+    expect(onShow).not.toHaveBeenCalled();
+  });
+
+  it('shows the newer text of a file that was put back, after saving on top of it', async () => {
+    const files = (css: string) => [
+      { path: 'index.html', size: 10, sha256: 'a' },
+      { path: 'style.css', size: 10, sha256: css },
+    ];
+    view.mockImplementation(async (_id, number) => ({
+      artifact: artifact(),
+      version: { ...version(number === 'live' ? newest : number), files: files('a') },
+      url: `https://view.example/${number}`,
+      expiresAt: '2026-12-01T11:00:00.000Z',
+    }));
+    versionOf.mockImplementation(async (_id, number) => ({
+      artifact: artifact(),
+      version: { ...version(number), files: files('a') },
+    }));
+    read.mockImplementation(async (_id, number) => new Blob([`of version ${number}`]));
+    const choose = async (from: string, to: string) => {
+      await userEvent.click(screen.getByRole('button', { name: `File ${from}, choose another` }));
+      await userEvent.click(await screen.findByRole('menuitemradio', { name: to }));
+      return screen.findByLabelText(`Text of ${to}`);
+    };
+    start(3);
+    await frame(3);
+    await edit('<h1>Mine</h1>');
+    const style = await choose('index.html', 'style.css');
+    fireEvent.change(style, { target: { value: 'tried' } });
+    fireEvent.change(style, { target: { value: 'of version 3' } });
+    publish.mockRejectedValueOnce(conflict(4, 'a', files('b')));
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    publish.mockRejectedValueOnce(refusal(503, { code: 'build_unavailable' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Save on top of version 4' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Text of style.css')).toHaveValue('of version 4'),
+    );
   });
 
   it('publishes an edit of an older version on top of the newest one', async () => {

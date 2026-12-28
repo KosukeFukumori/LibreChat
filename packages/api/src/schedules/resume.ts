@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { fixedOccurrenceToken } from '@librechat/data-schemas';
+import { redactKeys, fixedOccurrenceToken } from '@librechat/data-schemas';
 import {
   DEFAULT_REDIS_FINALIZATION_RECOVERY_TIMEOUT_MS,
   ViolationTypes,
 } from 'librechat-data-provider';
 import type { logger, ScheduleMethods } from '@librechat/data-schemas';
+import type { TAgentsEndpoint } from 'librechat-data-provider';
 import type { Request, Response } from 'express';
 import type {
   RecordScheduleOutcomeInput,
@@ -14,6 +15,7 @@ import type {
 import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
 import type { FixedResumeOutcome } from '~/stream/interfaces/IJobStore';
 import type { TurnFailure } from '~/agents/authority/settle';
+import type { TextKey } from '~/protection/private/crypto';
 import type { GenerationJob } from '~/types/stream';
 import type { ServerRequest } from '~/types/http';
 import type { ConversationClaim } from './claim';
@@ -24,6 +26,7 @@ import {
   retryRedisFinalization,
 } from '~/stream/redisOutage';
 import { GENERATION_RECOVERY_FAILED_ERROR } from '~/stream/GenerationJobManager';
+import { getChatFallbackText, getPlainErrorText } from '~/agents/failures/host';
 import { readEventBinding, extendChatTurnOrigin } from '~/agents/chat/origin';
 import { PROJECT_CONTEXT_CHANGED_REASON } from '~/projects/resume';
 import { classifyTurnFailure } from '~/agents/authority/settle';
@@ -50,7 +53,7 @@ export function readFixedApproval(req: object): Target | undefined {
 }
 
 export function createFixedApprovalResolver(deps: {
-  getKey: () => string | undefined;
+  getKey: () => TextKey | undefined;
   canAccess: (target: Target) => Promise<boolean>;
   registry: Pick<ScheduleMethods, 'getFixedScheduleJob'>;
   jobs: Pick<GenerationJobManagerClass, 'getJobStore' | 'getJob'>;
@@ -174,6 +177,10 @@ type ClaimCleanup = {
   decrementPending: (userId: string) => Promise<void>;
 };
 
+type LeaseSettings = Partial<
+  Pick<NonNullable<TAgentsEndpoint>, 'redisGenerationLease' | 'redisFinalizationRecoveryTimeoutMs'>
+>;
+
 interface ResumeExecution {
   claimConversation: (
     cleanup: ClaimCleanup,
@@ -193,10 +200,15 @@ interface ResumeExecution {
   provider: ProviderArgs;
   complete: (reason: string) => Promise<boolean>;
   beginFixed: () => Promise<void> | undefined;
-  beginPublic: (
-    lease?: false | { ttlMs: number; graceMs: number },
-    recovery?: number,
-  ) => Promise<void> | undefined;
+  /**
+   * Starts the run and with it its lease, which covers the setup: that can wait for a sign-in. An
+   * event agent starts after its setup, since a claimed suspension is given back only while its run
+   * has no start.
+   */
+  publicStart: (
+    eventAgent: boolean,
+    agents?: LeaseSettings,
+  ) => Record<'beforeSetup' | 'afterSetup', () => Promise<void> | undefined>;
   staleFence: (deps: {
     finalize: () => Promise<boolean>;
     release: () => Promise<void>;
@@ -516,10 +528,11 @@ function createResumeExecution(
       return false;
     }
     try {
-      if (!fixed || started) return await complete(fixed ? GENERIC_RESUME_ERROR : message);
+      const generic = getChatFallbackText(undefined, GENERIC_RESUME_ERROR);
+      if (!fixed || started) return await complete(fixed ? generic : message);
       // The approval was consumed, but startup may have been refused or lost its reply.
       // Only the exact running reservation can be retired, never a started provider.
-      retired = await jobs.completeJob(streamId, GENERIC_RESUME_ERROR, job.createdAt, {
+      retired = await jobs.completeJob(streamId, generic, job.createdAt, {
         expectedProviderExecutionId: provider,
         requireUnstartedProvider: true,
       });
@@ -540,7 +553,7 @@ function createResumeExecution(
       return recordPublic(
         balanceRefusal
           ? { status: 'skipped_balance' }
-          : { status: 'error', error: error?.message ?? GENERIC_RESUME_ERROR },
+          : { status: 'error', error: redactKeys(error?.message ?? GENERIC_RESUME_ERROR) },
       );
     }
   };
@@ -613,24 +626,28 @@ function createResumeExecution(
           if (!ok) throw new Error('Fixed schedule resume ownership changed');
         });
     },
-    beginPublic: (lease, recovery) => {
-      if (fixed) return;
-      claim?.assert();
-      const start = jobs.beginFencedChatProvider
-        ? jobs.beginFencedChatProvider(
-            streamId,
-            job.createdAt,
-            provider,
-            recovery ?? DEFAULT_REDIS_FINALIZATION_RECOVERY_TIMEOUT_MS,
-            lease,
-          )
-        : jobs.beginProviderExecution(streamId, job.createdAt, provider);
-      return start.then((ok) => {
-        if (!ok)
+    publicStart(eventAgent, agents) {
+      const begin = async (): Promise<void> => {
+        claim?.assert();
+        const started = jobs.beginFencedChatProvider
+          ? await jobs.beginFencedChatProvider(
+              streamId,
+              job.createdAt,
+              provider,
+              agents?.redisFinalizationRecoveryTimeoutMs ??
+                DEFAULT_REDIS_FINALIZATION_RECOVERY_TIMEOUT_MS,
+              agents?.redisGenerationLease,
+            )
+          : await jobs.beginProviderExecution(streamId, job.createdAt, provider);
+        if (!started)
           throw Object.assign(new Error('Generation stopped before provider resume'), {
             code: 'RUN_REPLACED',
           });
-      });
+      };
+      return {
+        beforeSetup: () => (fixed || eventAgent ? undefined : begin()),
+        afterSetup: () => (!fixed && eventAgent ? begin() : undefined),
+      };
     },
     staleFence({ finalize, release, beforeStop, stop, prune }) {
       if (!identity.scheduleId) return;
@@ -671,7 +688,10 @@ function createResumeExecution(
       const redisInterrupted =
         isRedisOutage(lastFinalizeError) || isRedisStreamInterrupted(job.abortController.signal);
       const classified = classifyTurnFailure(error, false);
-      let outcome: TurnFailure = { status: 'error', error: message || GENERIC_RESUME_ERROR };
+      let outcome: TurnFailure = {
+        status: 'error',
+        error: getPlainErrorText(message) || GENERIC_RESUME_ERROR,
+      };
       if (redisInterrupted) {
         outcome = { status: 'interrupted', error: 'Generation interrupted' };
       } else if (classified.status === 'skipped_balance') {
@@ -712,7 +732,7 @@ function createResumeExecution(
       else if (identity.scheduleId)
         return recordPublic({
           status: 'error',
-          error: error?.message ?? 'Re-pause persistence failed',
+          error: redactKeys(error?.message ?? 'Re-pause persistence failed'),
         });
     },
     settleFailure,

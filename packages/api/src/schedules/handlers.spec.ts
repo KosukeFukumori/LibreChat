@@ -109,6 +109,33 @@ describe('toWireSchedule', () => {
     expect(toWireSchedule(fullScheduleDoc()).hasMCPConsent).toBeUndefined();
   });
 
+  it('says when tool access ends, where the deployment asks for it', () => {
+    const limits = { mcpConsent: { enabled: true, maxLifetimeHours: 168 } };
+    const endsAt = new Date('2026-12-01T08:00:00Z');
+    const mcpConsent = {
+      version: 1 as const,
+      revision: 'grant',
+      scheduleRevision: 0,
+      consents: [],
+      everything: true as const,
+      grantedAtMs: 1,
+      absoluteExpiresAtMs: endsAt.getTime(),
+      revokedAtMs: null,
+    };
+    const held = { mcpConsent, configRevision: 0 };
+    const ends = (overrides: Partial<ISchedule>, given: typeof limits | object = limits) =>
+      toWireSchedule(fullScheduleDoc(overrides), given).accessEndsAt;
+    expect(ends(held)).toBe(endsAt.toISOString());
+    expect(toWireSchedule(fullScheduleDoc(held), limits).accessGivenAt).toBe(
+      new Date(1).toISOString(),
+    );
+    expect(ends(held, {})).toBeUndefined();
+    expect(ends({ mcpConsent: undefined })).toBeUndefined();
+    // Withdrawn, or made for the schedule before an edit: not a matter of time.
+    expect(ends({ ...held, mcpConsent: { ...mcpConsent, revokedAtMs: 2 } })).toBeUndefined();
+    expect(ends({ ...held, configRevision: 1 })).toBeUndefined();
+  });
+
   it('says a due run is waiting until it is on record', () => {
     const due = new Date(Date.now() - 60_000);
     const schedule = fullScheduleDoc({ nextRunAt: due, enabled: true });
@@ -2264,6 +2291,49 @@ describe('updateSchedule on a schedule its owner never authorized', () => {
     expect(toWireSchedule(fullScheduleDoc({ mcpConsentRequired: true }))).not.toHaveProperty(
       'mcpConsentRequired',
     );
+  });
+});
+
+describe('a run that waits for a server', () => {
+  const due = new Date(Date.now() - 60_000);
+  const mcpWait = { scheduledFor: due, until: new Date(due.getTime() + 300_000), servers: ['CS'] };
+  const waiting = () => ({ ...fullScheduleDoc(), enabled: true, nextRunAt: due, mcpWait });
+
+  it('is told about only while it is the one that waits', () => {
+    const until = mcpWait.until.toISOString();
+    expect(toWireSchedule(waiting()).mcpWait).toEqual({ servers: ['CS'], until });
+    const later = new Date(Date.now() + 60_000);
+    expect(toWireSchedule({ ...waiting(), nextRunAt: later }).mcpWait).toBeUndefined();
+  });
+
+  const decide = async (body: object, decided: ReturnType<typeof waiting> | null) => {
+    const wake = jest.fn();
+    const deps = makeCreateDeps({ isUserDeleting: async () => false, wake });
+    const save = jest.fn(async () => decided);
+    deps.methods.decideScheduleWait = save;
+    const req = makeCreateReq();
+    req.params = { id: 'sched-1' };
+    req.body = body;
+    const { res, captured } = makeRes();
+    await createSchedulesHandlers(deps).decideWait(req, res);
+    return { wake, save, captured };
+  };
+
+  it('stores the decision and has the scheduler look at once', async () => {
+    const body = { action: 'run', scheduledFor: due.toISOString() };
+    const { wake, save, captured } = await decide(body, waiting());
+    expect(save).toHaveBeenCalledWith('sched-1', expect.any(String), due, 'run');
+    expect(wake).toHaveBeenCalled();
+    expect(captured.body).toMatchObject({ mcpWait: { servers: ['CS'] } });
+  });
+
+  it('refuses when the wait is over, and a request it cannot read', async () => {
+    const over = await decide({ action: 'skip', scheduledFor: due.toISOString() }, null);
+    expect(over.captured.status).toBe(409);
+    expect(over.wake).not.toHaveBeenCalled();
+    const bad = await decide({ action: 'later', scheduledFor: due.toISOString() }, null);
+    expect(bad.captured.status).toBe(400);
+    expect(bad.save).not.toHaveBeenCalled();
   });
 });
 

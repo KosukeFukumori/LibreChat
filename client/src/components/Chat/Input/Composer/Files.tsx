@@ -1,7 +1,7 @@
 import { memo, useRef, useMemo, useState, useEffect } from 'react';
 import { Eye, Search } from 'lucide-react';
 import { getPreviewKind } from '@librechat/chat';
-import { apiBaseUrl } from 'librechat-data-provider';
+import { apiBaseUrl, resolveSandboxFilename } from 'librechat-data-provider';
 import { FilePreview, getFileType, DialogImage } from '@librechat/chat/components';
 import { EmptyState, Button, IconButton, Spinner, useToastContext } from '@librechat/client';
 import type { TFile, FileCatalogView } from 'librechat-data-provider';
@@ -224,8 +224,10 @@ export default function FileGrid({
       typeof IntersectionObserver === 'undefined'
     )
       return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) void fetchNextPage({ cancelRefetch: false });
+    const observer = new IntersectionObserver((entries) => {
+      if (entries[entries.length - 1].isIntersecting) {
+        void fetchNextPage({ cancelRefetch: false });
+      }
     });
     observer.observe(more.current);
     return () => observer.disconnect();
@@ -375,7 +377,8 @@ export default function FileGrid({
         title={previewing?.filename ?? undefined}
         downloadImage={() => {
           if (imageUrl != null) {
-            triggerDownload(imageUrl, previewing?.filename ?? 'image');
+            const name = previewing?.filename ?? 'image';
+            triggerDownload(imageUrl, resolveSandboxFilename(name, previewing?.type));
           }
         }}
       />

@@ -282,6 +282,8 @@ export function useEventSubscriptionMutations(agentId?: string) {
     });
     // An edit can leave a grant behind, so every grant this agent's subscriptions hold is read again.
     void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptionGrant]);
+    // A choice is checked against the offer it was made from: one turned down needs a new offer.
+    void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptionOffer]);
     // And so is the list's read of every grant's state, which a new or deleted one changes too.
     void queryClient.invalidateQueries([QueryKeys.agentEventSubscriptionGrants]);
     // Whether a watch is live or paused follows its subscription, so every conversation's list is read again.
@@ -317,22 +319,52 @@ export function useEventGrant(id: string, enabled = true) {
   );
 }
 
+/** What a new subscription of this agent could be allowed. Idle until an agent is chosen. */
+export function useEventOffer(agentId: string, enabled = true) {
+  return useQuery<RunGrantView>(
+    [QueryKeys.agentEventSubscriptionOffer, agentId],
+    () => dataService.getAgentEventSubscriptionOffer(agentId),
+    {
+      enabled: enabled && agentId !== '',
+      retry: false,
+      // The list under the owner's hands changes only when a create was turned down for it.
+      cacheTime: 0,
+      refetchOnReconnect: false,
+      refetchOnWindowFocus: false,
+    },
+  );
+}
+
+/** How a grant stands, and when it was given and ends while it is in force. */
+export interface GrantStanding {
+  state: RunGrantView['state'];
+  endsAt?: number;
+  givenAt?: number;
+}
+
 /**
  * The state of the grant every subscription the caller owns holds, by subscription id, read in
  * one request so a list can group the ones that need attention before it renders. Empty while
  * disabled, loading or failed; a subscription whose grant could not be read is absent.
  */
-export function useEventGrantStates(enabled = true): Map<string, RunGrantView['state']> {
+export function useEventGrantStates(enabled = true): Map<string, GrantStanding> {
   const query = useQuery<SubscriptionGrantStates>(
     [QueryKeys.agentEventSubscriptionGrants],
     () => dataService.getAgentEventSubscriptionGrants(),
     { enabled, retry: false, refetchOnWindowFocus: true },
   );
-  const states = query.data?.states;
-  return useMemo(
-    () => new Map(enabled && states != null ? Object.entries(states) : []),
-    [enabled, states],
-  );
+  const grants = query.data;
+  return useMemo(() => {
+    const standings = new Map<string, GrantStanding>();
+    if (!enabled || grants == null) return standings;
+    for (const [id, state] of Object.entries(grants.states))
+      standings.set(id, {
+        state,
+        endsAt: grants.ends?.[id],
+        givenAt: grants.given?.[id],
+      });
+    return standings;
+  }, [enabled, grants]);
 }
 
 export function useEventGrantMutations(id: string) {
@@ -411,11 +443,17 @@ export function useEventSetupAccess(enabled = true) {
 }
 
 /** The tenant's connections as whoever sets events up sees them. Needs `read:events`. */
+/** A removed connection stays in the answer until its webhooks are gone; no list shows it. */
+const kept = (list: AdminConnections): AdminConnections => ({
+  ...list,
+  connections: list.connections.filter((one) => !one.removing),
+});
+
 export function useEventSetupConnections(enabled = true) {
   return useQuery<AdminConnections>(
     [QueryKeys.agentEventSetupConnections],
     () => dataService.getAgentEventSetupConnections(),
-    { enabled, retry: false, refetchOnWindowFocus: true },
+    { enabled, retry: false, refetchOnWindowFocus: true, select: kept },
   );
 }
 

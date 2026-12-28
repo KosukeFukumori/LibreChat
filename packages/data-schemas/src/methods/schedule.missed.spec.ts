@@ -65,6 +65,56 @@ beforeEach(async () => {
   await Promise.all([Schedule().deleteMany({}), ScheduleRun().deleteMany({})]);
 });
 
+describe('a fired occurrence that nothing took in time', () => {
+  const settle = async (overrides: Record<string, unknown> = {}) => {
+    await seed(overrides);
+    /** Moved on by the fire, and with no run left where it runs once. */
+    const last = overrides.cadence != null;
+    await Schedule().collection.updateOne(
+      { id: 'sched-1' },
+      last ? { $unset: { nextRunAt: 1 } } : { $set: { nextRunAt: next } },
+    );
+    await ScheduleRun().collection.insertOne({
+      scheduleId: 'sched-1',
+      user,
+      scheduledFor: due,
+      firedAt: due,
+      status: 'started',
+      conversationId: 'reserved',
+      configRevision: 0,
+    });
+    await methods.recordRunOutcome({
+      scheduleId: 'sched-1',
+      scheduledFor: due,
+      status: 'missed',
+      error: 'not_started',
+      clearConversationId: true,
+      autoDisableAfterFailures: 1,
+    });
+    const [run] = await rows();
+    expect(run).toMatchObject({ status: 'missed', error: 'not_started', bookkept: true });
+    expect(run.conversationId).toBeUndefined();
+    return stored();
+  };
+
+  it('is a missed run and no failure of the schedule', async () => {
+    expect(await settle()).toMatchObject({
+      enabled: true,
+      failureCount: 2,
+      runCount: 4,
+      lastRun: { status: 'missed', error: 'not_started' },
+    });
+  });
+
+  it('ends a schedule that runs once as missed', async () => {
+    const once = await settle({
+      cadence: { frequency: 'cron', expression: '0 9 1 12 *', at: due },
+    });
+    expect(once).toMatchObject({ enabled: false, disabledReason: 'missed', failureCount: 2 });
+    expect(once?.finishedAt).toEqual(expect.any(Date));
+  });
+});
+
 describe('a missed occurrence', () => {
   it('is kept by the write that moves the schedule on, then recorded once', async () => {
     await seed();
@@ -165,6 +215,8 @@ describe('a missed occurrence', () => {
 describe('markCapacityFull', () => {
   const at = new Date(Date.UTC(2026, 11, 1, 9, 1));
 
+  const since = new Date(at.getTime() - 90_000);
+
   it('notes the schedules that are due and on, or only those named', async () => {
     await seed();
     await seed({ id: 'sched-2', slot: 1 });
@@ -173,10 +225,35 @@ describe('markCapacityFull', () => {
     const noted = async () =>
       (await Schedule().find({ capacityFullAt: at }).lean<ISchedule[]>()).map((s) => s.id).sort();
 
-    await methods.markCapacityFull(at, ['sched-2']);
+    await methods.markCapacityFull(at, since, ['sched-2']);
     expect(await noted()).toEqual(['sched-2']);
 
-    await methods.markCapacityFull(at);
+    await methods.markCapacityFull(at, since);
     expect(await noted()).toEqual(['sched-1', 'sched-2']);
+  });
+
+  it('extends a stretch of waiting until a sighting is too old, then keeps it and begins another', async () => {
+    await seed();
+    const after = (ms: number) => new Date(at.getTime() + ms);
+    const note = (ms: number) => methods.markCapacityFull(after(ms), after(ms - 90_000));
+    const first = { from: at, to: after(60_000) };
+    const second = { from: after(600_000), to: after(600_000) };
+
+    await note(0);
+    await note(60_000);
+    expect(await stored()).toMatchObject({ capacityWaits: [first], capacityFullAt: first.to });
+
+    await note(600_000);
+    expect(await stored()).toMatchObject({
+      capacityWaits: [first, second],
+      capacityFullAt: second.to,
+    });
+
+    // A slower server reports an earlier sighting.
+    await note(590_000);
+    expect(await stored()).toMatchObject({
+      capacityWaits: [first, second],
+      capacityFullAt: second.to,
+    });
   });
 });
