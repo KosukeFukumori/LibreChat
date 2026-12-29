@@ -2319,6 +2319,7 @@ describe('agent background task config', () => {
       ordinaryToolCancellation: false,
       shutdownInterruptGraceMs: 5_000,
       maxWaitMs: 300_000,
+      runEndWaitMs: 600_000,
     });
   });
 
@@ -2341,6 +2342,7 @@ describe('agent background task config', () => {
       ordinaryToolCancellation: false,
       shutdownInterruptGraceMs: 5_000,
       maxWaitMs: 300_000,
+      runEndWaitMs: 600_000,
     });
   });
 
@@ -2363,6 +2365,7 @@ describe('agent background task config', () => {
       ordinaryToolCancellation: true,
       shutdownInterruptGraceMs: 5_000,
       maxWaitMs: 300_000,
+      runEndWaitMs: 600_000,
     });
   });
 
@@ -2408,6 +2411,24 @@ describe('agent background task config', () => {
       }).success,
     ).toBe(false);
   });
+
+  const parseRunEnd = (runEndWaitMs: number) =>
+    configSchema.safeParse({
+      version: '1.0',
+      endpoints: { agents: { backgroundTasks: { runEndWaitMs } } },
+    });
+
+  it.each([0, 1_800_000])('accepts a bounded wait at the end of a run: %s', (runEndWaitMs) => {
+    const { data } = parseRunEnd(runEndWaitMs);
+    expect(data?.endpoints?.agents?.backgroundTasks?.runEndWaitMs).toBe(runEndWaitMs);
+  });
+
+  it.each([-1, 1_800_001, 1.5])(
+    'rejects an unsafe wait at the end of a run: %s',
+    (runEndWaitMs) => {
+      expect(parseRunEnd(runEndWaitMs).success).toBe(false);
+    },
+  );
 
   it('accepts a bounded durable completion result limit', () => {
     const result = configSchema.safeParse({
@@ -3011,6 +3032,25 @@ describe('allowedAddressesSchema', () => {
       expect(result.success).toBe(true);
     });
 
+    it('limits the calls that wait for an answer, with defaults', () => {
+      const read = (questions: object) =>
+        configSchema.safeParse({ version: '1.0', mcpSettings: { questions } });
+      expect(read({}).data?.mcpSettings?.questions).toEqual({
+        maxRounds: 5,
+        maxOpenCalls: 5,
+        maxResultBytes: 32 * 1024 * 1024,
+        maxWaitMs: 600_000,
+      });
+      expect(read({ maxOpenCalls: 0 }).success).toBe(true);
+      expect(read({ maxOpenCalls: -1 }).success).toBe(false);
+      expect(read({ maxOpenCalls: 101 }).success).toBe(false);
+      expect(read({ maxResultBytes: 0 }).success).toBe(false);
+      expect(read({ maxResultBytes: 256 * 1024 * 1024 + 1 }).success).toBe(false);
+      expect(read({ maxWaitMs: 86_400_000 }).success).toBe(true);
+      expect(read({ maxWaitMs: 86_400_001 }).success).toBe(false);
+      expect(read({ maxWaitMs: 0 }).success).toBe(false);
+    });
+
     it('accepts the field on mcpSettings', () => {
       const result = configSchema.safeParse({
         version: '1.0',
@@ -3438,6 +3478,38 @@ describe('bedrockModels defaults', () => {
   it('keeps Opus 5 available as a global profile', () => {
     expect(bedrockModels).toContain('global.anthropic.claude-opus-5');
     expect(bedrockModels).not.toContain('anthropic.claude-opus-5');
+  });
+});
+
+describe('rateLimits.ipv6Range', () => {
+  const parse = (ipv6Range: unknown) =>
+    configSchema.strict().safeParse({ version: '1.3.5', rateLimits: { ipv6Range } });
+
+  it.each([
+    false,
+    0,
+    {},
+    { signInFactor: 0, accountFactor: false },
+    { prefix: 48, signInFactor: 1, accountFactor: 2.5 },
+    { prefix: 64 },
+  ])('accepts %j', (value) => {
+    const result = parse(value);
+    expect(result.success && result.data.rateLimits?.ipv6Range).toEqual(value);
+  });
+
+  it.each([
+    true,
+    10,
+    { prefix: 47 },
+    { prefix: 65 },
+    { prefix: 56.5 },
+    { signInFactor: 0.5 },
+    { signInFactor: -1 },
+    { accountFactor: true },
+    { signinFactor: 0 },
+    { prefix: 64, enabled: false },
+  ])('refuses %j', (value) => {
+    expect(parse(value).success).toBe(false);
   });
 });
 

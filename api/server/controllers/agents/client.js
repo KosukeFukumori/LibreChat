@@ -1408,8 +1408,11 @@ class AgentClient extends BaseClient {
    * label resolves. Both states reach the live client via the dedicated
    * `on_activity_label` event; failures leave the counts-only part.
    * @param {string | undefined} streamId
+   * @param {AbortSignal} abortSignal
+   * @param {import('@librechat/api').ReviewedDecisions} [decisions] - On a resumed run.
+   * @param {import('@librechat/agents').RunStep[]} [steps] - Steps retained at the pause.
    */
-  buildActivityLabelWiring(streamId, abortSignal) {
+  buildActivityLabelWiring(streamId, abortSignal, decisions, steps) {
     if (!canLabelTurn(this.options, streamId)) {
       return undefined;
     }
@@ -1518,6 +1521,8 @@ class AgentClient extends BaseClient {
       charLimit: activityConfig.charLimit,
       prompt: activityConfig.prompt,
       abortSignal: labelScope.abort.signal,
+      decisions,
+      steps,
       isClosed: () => labelScope.closed,
       getContentParts: () => this.contentParts,
       bumpIndexOffset: () => {
@@ -1587,7 +1592,7 @@ class AgentClient extends BaseClient {
   }
 
   /** Builds the independently opt-in parent activity-phase collector. */
-  buildActivityPhaseWiring(streamId, abortSignal, initialSnapshot) {
+  buildActivityPhaseWiring(streamId, abortSignal, initialSnapshot, decisions, steps) {
     if (
       !canLabelTurn(this.options, streamId) ||
       typeof Run?.prototype?.generateActivityPhaseLabel !== 'function'
@@ -1644,6 +1649,8 @@ class AgentClient extends BaseClient {
       charLimit: phaseConfig.charLimit,
       prompt: phaseConfig.prompt,
       initialSnapshot,
+      decisions,
+      steps,
       abortSignal: scope.abort.signal,
       isClosed: () => scope.closed,
       getContentParts: () => this.contentParts,
@@ -2458,6 +2465,8 @@ class AgentClient extends BaseClient {
       userName: this.options?.name,
       assistantName: this.options?.modelLabel,
       isVisionModel: this.isVisionModel,
+      excludedFiles: this.options.excludedFiles,
+      resendFiles: this.options.resendFiles,
     });
 
     const formattedMessages = orderedMessages.map((message, i) => {
@@ -5090,11 +5099,18 @@ class AgentClient extends BaseClient {
       const initialSessions = buildInitialToolSessions({ skillSessions, agents });
 
       const streamId = readChatTurnState(this.options.req).streamId;
-      const activityLabel = this.buildActivityLabelWiring(streamId, abortController.signal);
+      const activityLabel = this.buildActivityLabelWiring(
+        streamId,
+        abortController.signal,
+        reviewedToolApprovals?.decisions,
+        runSteps,
+      );
       const activityPhase = this.buildActivityPhaseWiring(
         streamId,
         abortController.signal,
         activityPhaseSnapshot,
+        reviewedToolApprovals?.decisions,
+        runSteps,
       );
       const reasoningLabel = this.buildReasoningLabelWiring(streamId, abortController.signal, true);
       const offsetHandlers = createSteerIndexOffsetHandlers(
@@ -5161,6 +5177,7 @@ class AgentClient extends BaseClient {
         // Plugin SessionStart hooks match on the lifecycle source; a rebuilt run is a
         // resume, not a fresh startup.
         sessionStartSource: 'resume',
+        checkpointNamespace: this.checkpointNamespace,
         toolInputValidationErrors: this.toolInputValidationErrors,
         // Steering stays live across a pause/resume cycle: steers queued while
         // the resumed segment runs drain at its tool-batch boundaries.

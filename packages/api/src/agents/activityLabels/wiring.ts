@@ -1,12 +1,14 @@
 import { ContentTypes, stripOpaqueReasoning } from 'librechat-data-provider';
-import type { HookCallback } from '@librechat/agents';
+import type { HookCallback, RunStep } from '@librechat/agents';
 import type {
   ActivityLabelBlockContext,
   ActivityLabelInvokeCallbacks,
   ActivityLabelLLM,
   GenerateLabelPayload,
 } from './runtime';
+import type { ReviewedDecisions } from './decisions';
 import { ACTIVITY_INSTRUCTION, createActivityLabelHook } from './runtime';
+import { createEntryDescriber } from './decisions';
 
 /** Structural view of a content part; hosts pass their live parts array. */
 export interface LooseContentPart {
@@ -15,7 +17,7 @@ export interface LooseContentPart {
   think?: unknown;
   agentId?: unknown;
   groupId?: unknown;
-  tool_call?: { id?: unknown };
+  tool_call?: { id?: unknown; approval?: { decision?: unknown } };
   pending?: boolean;
   phase?: unknown;
   [key: string]: unknown;
@@ -182,6 +184,9 @@ export interface ActivityLabelHostDeps {
   /** `activityPrompt` override, applied on both generation paths. */
   prompt?: string;
   abortSignal?: AbortSignal;
+  /** What the reviewer decided, on a run that resumes from an approval pause. */
+  decisions?: ReviewedDecisions;
+  steps?: readonly RunStep[];
   /** Returns the LIVE host content array (same instance the SDK writes into). */
   getContentParts: () => Array<LooseContentPart | null | undefined>;
   /** Bumps the shared index offset so subsequent SDK indices skip the slot. */
@@ -247,6 +252,11 @@ export function createActivityLabelWiring(deps: ActivityLabelHostDeps): {
       prompt: deps.prompt ?? ACTIVITY_INSTRUCTION,
       initialGeneratedCount,
       initialLabels,
+      describeEntries: createEntryDescriber({
+        decisions: deps.decisions,
+        steps: deps.steps,
+        parts: resumedParts,
+      }),
       /** The settle must cover the whole detached task: deferred usage runs
        *  AFTER the fill resolves, so tracking fills alone would let
        *  finalization flush the usage sink mid-billing. */

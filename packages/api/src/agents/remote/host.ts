@@ -22,6 +22,9 @@ export interface ExecuteAgentRunParams<Result> {
   runId: string;
   conversationId: string;
   clientRequestId?: string;
+  /** Says from the start that the answer is stored in the conversation. A turn that stores its
+   *  question early says so then, through `announceChat`. */
+  writesChat?: boolean;
   retainTerminalPersistence?: true;
   captureTerminalOutcome?: true;
   /** Server-validated journal identity only; never copied from an API request body. */
@@ -104,6 +107,7 @@ async function hostAgentRun<Result>(
     runId,
     conversationId,
     clientRequestId,
+    writesChat,
     retainTerminalPersistence,
     captureTerminalOutcome,
     resume,
@@ -142,6 +146,7 @@ async function hostAgentRun<Result>(
         agentId,
         protocol: envelope.protocol,
         clientRequestId,
+        writesChat,
         retainTerminalPersistence,
         captureTerminalOutcome,
         isPrincipalActive,
@@ -182,6 +187,7 @@ async function hostAgentRun<Result>(
     // Settlement aborts the run's controller as it cleans up, so whether the run itself was
     // stopped is read first.
     const aborted = execution.signal.aborted;
+    const published = execution.beginTerminalPublication();
     let status: ResponseStatus | void = undefined;
     try {
       if (execution.ownsSettlement) await beforeSettle?.(execution, executionError);
@@ -204,14 +210,18 @@ async function hostAgentRun<Result>(
       onSettlementError?.(error);
       throw error;
     } finally {
-      // Settlement waited for the run's usage writes, so its spend is all counted.
-      if (recorded && record) {
-        await record.end({
-          paused: execution.isPaused,
-          aborted,
-          error: executionError,
-          ...(status && { status }),
-        });
+      try {
+        // Settlement waited for the run's usage writes, so its spend is all counted.
+        if (recorded && record) {
+          await record.end({
+            paused: execution.isPaused,
+            aborted,
+            error: executionError,
+            ...(status && { status }),
+          });
+        }
+      } finally {
+        published?.();
       }
     }
   }

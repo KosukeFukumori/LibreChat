@@ -29,6 +29,28 @@ export class SpreadsheetBusyError extends Error {
   }
 }
 
+/** The document itself could not be read: protected, damaged or too large. */
+export class DocumentReadError extends Error {
+  readonly userErrorStatusCode = 422;
+
+  constructor(readonly code: string) {
+    super('com_error_files_document_unreadable');
+    this.name = 'DocumentReadError';
+  }
+}
+
+/** Nobody could look at the document, so a later attempt may succeed. */
+export class DocumentServiceError extends Error {
+  readonly userErrorStatusCode = 503;
+
+  constructor(readonly code: 'UNAVAILABLE' | 'BUSY') {
+    super(
+      code === 'BUSY' ? 'com_error_files_documents_busy' : 'com_error_files_documents_unavailable',
+    );
+    this.name = 'DocumentServiceError';
+  }
+}
+
 /** The deployment has no Code Interpreter service to receive an upload. */
 export class CodeUploadsNotConfiguredError extends Error {
   readonly code = 'CODE_UPLOADS_NOT_CONFIGURED';
@@ -48,6 +70,19 @@ export class UnsupportedTextEncodingError extends Error {
   constructor(reason?: string) {
     super('com_error_files_unsupported_text_encoding');
     this.name = 'UnsupportedTextEncodingError';
+    this.reason = reason;
+  }
+}
+
+/** Uploaded file produced no readable text on a text extraction path. */
+export class EmptyExtractedTextError extends Error {
+  readonly code = 'EMPTY_EXTRACTED_TEXT';
+  readonly userErrorStatusCode = 400;
+  readonly reason?: string;
+
+  constructor(reason?: string) {
+    super('com_error_files_no_readable_text');
+    this.name = 'EmptyExtractedTextError';
     this.reason = reason;
   }
 }

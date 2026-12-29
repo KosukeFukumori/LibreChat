@@ -31,6 +31,7 @@ import type {
 } from '@librechat/agents';
 import type {
   CodeEnvRef,
+  ResourceType,
   PtcToolCallEvent,
   SkillLearningMode,
   TSkillLearningStamp,
@@ -87,6 +88,7 @@ import type { TurnUsage } from '~/insights/record';
 import type { BackgroundTask } from './background';
 import type { CallTrack } from '~/insights/tools';
 import type { CodeToolBatch } from './hitl/code';
+import type { KeptCallFlows } from '~/mcp/kept';
 import type { ServerRequest } from '~/types';
 import type { SkillScope } from './skills';
 import type { TextEdit } from './edits';
@@ -206,8 +208,8 @@ import {
   storesSkillReferences,
   selectCodeEnvSkillFiles,
 } from '~/skills/codeEnv';
-import { FilesUnavailableError, getProvisionedCodeFileNotice } from '~/files/provision/callback';
 import { editConflictExcerptText, formatEditConflict, parseEditConflict } from '~/code/edits';
+import { FilesUnavailableError, getProvisionedFileNotice } from '~/files/provision/callback';
 import { skillEditTitle, withSkillRevision, storeSkillSuggestion } from '~/skills/revisions';
 import { runWithDetachedTelemetry, withDetachedTelemetry } from '~/protection/detached';
 import { buildSkillPrimeMessage, isSkillFilePath, SKILL_FILE_PREFIX } from './skills';
@@ -219,6 +221,7 @@ import { SteerToolInterrupt, interruptedToolResult } from './steering/tools';
 import { RunFileAccessError, RunFileExpiredError } from './files/members';
 import { BACKGROUND_TOOL_INVOCATION_CONFIG_KEY } from './invocation';
 import { imageSaveFailure, withImageNotice } from '~/files/feedback';
+import { toInputRequired, createKeepAccess } from '~/mcp/questions';
 import { bindCalculatorLoader } from '~/protection/calculator';
 import { mergeCodeFilesIntoContext } from './codeFilesSession';
 import { DEFAULT_SKILL_IMPORT_LIMITS } from '~/skills/limits';
@@ -231,6 +234,7 @@ import { unknownArgumentsMessage } from '~/code/arguments';
 import { createSkillContentDigest } from './compatibility';
 import { isMissingSandboxPathError } from '~/files/code';
 import { observeToolExecution } from '~/telemetry/tools';
+import { getApprovalTtlMs } from '~/agents/checkpointer';
 import { MCP_TOOL_NOT_SELECTED } from '~/mcp/selection';
 import { applyHostTextEdits } from './files/processing';
 import { deleteSkillWithRetry } from '~/skills/cleanup';
@@ -243,7 +247,6 @@ import { resolveDownloadPath } from '~/storage/path';
 import { isMCPTool } from '~/tools/classification';
 import { getShutdownSignal } from '~/app/shutdown';
 import { TOOL_NOT_SELECTED } from '~/tools/scope';
-import { toInputRequired } from '~/mcp/questions';
 import { isRemoteImageUrl } from '~/mcp/parsers';
 import { HostEditError } from './files/matching';
 import { isMCPQuestion } from '~/mcp/questions';
@@ -253,6 +256,7 @@ import { primeSkillFiles } from './skillFiles';
 import { instrumentPtcToolMap } from './ptc';
 import { markSandboxReady } from './prewarm';
 import { normalizeEditArgs } from './edits';
+import { dropKeptCall } from '~/mcp/kept';
 
 export interface ToolEndCallbackData {
   /** Set by the host after execution if some generated images could not be delivered. */
@@ -408,12 +412,19 @@ interface ToolOptions {
   foregroundRunId?: string;
   /** Loads tools by name, using agentId to look up agent-specific context */
   loadTools: ToolBatchLoader;
+  /** Where the processes meet about an MCP call that one of them keeps open for an answer. */
+  keptCalls?: KeptCallFlows;
+  /** What the person must still have access to for a kept call to go on. An agent, if not given. */
+  agentResourceType?: ResourceType.REMOTE_AGENT;
   /** Trusted detached-subagent task scope for polling and parent controls. */
   subagentTasks?: SubagentTaskConfig;
   /** Shared-file grants and tool contexts scoped to the executing run instance. */
   runFiles?: Pick<RunFileSession, 'isActive' | 'prepareTools' | 'withCodeExecution'>;
   /** Trusted deployment gate for cooperative ordinary-tool cancellation. */
   ordinaryToolCancellation?: boolean;
+  /** The run waits for the calls it starts in the background and cancels the rest, so code calls
+   *  need no `persistBackgroundCodeResult`: the poll of the same run delivers their files. */
+  backgroundEndsWithRun?: boolean;
   /** Deployment-configured cap for terminal output copied into durable receipts. */
   backgroundCompletionResultMaxChars?: number;
   /** Callback to process tool artifacts (code output files, file citations, etc.) */
@@ -1034,7 +1045,7 @@ function getThrownValueMessage(error: unknown): string {
   return stringifyThrownValue(error);
 }
 
-function appendCodeProvisionNotice(result: ToolExecuteResult, notice: string): ToolExecuteResult {
+function appendFileNotice(result: ToolExecuteResult, notice: string): ToolExecuteResult {
   if (result.status === 'error') {
     if (typeof result.errorMessage === 'string') {
       return {
@@ -5632,8 +5643,9 @@ async function handleSkillToolCall(
   }
 
   let body = skill.body;
-  if (args.args) {
-    body = body.replace(/\$ARGUMENTS/g, args.args);
+  const input = args.args;
+  if (input) {
+    body = body.replace(/\$ARGUMENTS/g, () => input);
   }
   const filtered = filteredSkillResult(tc, req, {
     name: skill.name,
@@ -6072,6 +6084,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
     subagentTasks,
     runFiles,
     ordinaryToolCancellation = false,
+    backgroundEndsWithRun = false,
     backgroundCompletionResultMaxChars = AGENT_BACKGROUND_COMPLETION_RESULT_MAX_CHARS_DEFAULT,
     provisionFiles,
   } = handlerOptions;
@@ -6249,45 +6262,37 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
             allowedToolCalls = allowedToolCalls.filter(
               (tc) => !files.unavailable.has(tc.name) || canUseSkillStorage(tc, true),
             );
-            const codeProvisionNotice = getProvisionedCodeFileNotice(provisionedCodeFiles);
-            const withCodeProvisionNotice = (
+            const fileNoticeFor = (tc: ToolCallRequest): string | undefined =>
+              runSignal?.aborted === true
+                ? undefined
+                : getProvisionedFileNotice(provisionedCodeFiles, tc.name);
+            const withFileNotice = (
               tc: ToolCallRequest,
               result: ToolExecuteResult,
             ): ToolExecuteResult => {
-              if (
-                !codeProvisionNotice ||
-                !isCodeFileToolName(tc.name) ||
-                runSignal?.aborted === true
-              ) {
+              const notice = fileNoticeFor(tc);
+              if (!notice) {
                 return result;
               }
-              return appendCodeProvisionNotice(result, codeProvisionNotice);
+              return appendFileNotice(result, notice);
             };
-            const withCodeProvisionNoticeText = (tc: ToolCallRequest, text: string): string => {
-              if (
-                !codeProvisionNotice ||
-                !isCodeFileToolName(tc.name) ||
-                runSignal?.aborted === true
-              ) {
+            const withFileNoticeText = (tc: ToolCallRequest, text: string): string => {
+              const notice = fileNoticeFor(tc);
+              if (!notice) {
                 return text;
               }
-              return text ? `${text}\n\n${codeProvisionNotice}` : codeProvisionNotice;
+              return text ? `${text}\n\n${notice}` : notice;
             };
-            const withCodeProvisionNoticeContent = <T>(tc: ToolCallRequest, content: T): T => {
-              if (
-                !codeProvisionNotice ||
-                !isCodeFileToolName(tc.name) ||
-                runSignal?.aborted === true
-              ) {
+            const withFileNoticeContent = <T>(tc: ToolCallRequest, content: T): T => {
+              const notice = fileNoticeFor(tc);
+              if (!notice) {
                 return content;
               }
               if (typeof content === 'string') {
-                return (
-                  content ? `${content}\n\n${codeProvisionNotice}` : codeProvisionNotice
-                ) as T;
+                return (content ? `${content}\n\n${notice}` : notice) as T;
               }
               if (Array.isArray(content)) {
-                return [...content, { type: 'text', text: codeProvisionNotice }] as T;
+                return [...content, { type: 'text', text: notice }] as T;
               }
               return content;
             };
@@ -7625,6 +7630,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                 content: buildBackgroundHandleContent(task, {
                   completionWakeup: completionPreregistered,
                   liveArtifactPollRequired,
+                  endsWithRun: backgroundEndsWithRun,
                 }),
               };
             };
@@ -7690,6 +7696,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         recoverDeadBackgroundToolClaim: backgroundToolCompletion?.recoverDeadClaim,
                         pendingCompletions: backgroundToolCompletion?.pending,
                         ordinaryToolCancellation,
+                        endsWithRun: backgroundEndsWithRun,
                         maxWaitMs: req?.config?.endpoints?.agents?.backgroundTasks?.maxWaitMs,
                         signal: runSignal,
                         shutdownSignal: getShutdownSignal(),
@@ -7988,12 +7995,13 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                   isBackgroundRequested(tc.args) &&
                   !toolRequiresEphemeralConnection(toolMap.get(tc.name)) &&
                   /** Code tools depend on the completion-time harvest to anchor
-                   *  results; hosts that don't wire the persister (OpenAI-compat
-                   *  and Responses controllers) downgrade code calls to
-                   *  foreground rather than losing generated files. */
+                   *  results. A host that neither wires the persister nor waits for
+                   *  its background calls downgrades code calls to foreground
+                   *  rather than losing generated files. */
                   !(
                     isCodeSessionAwareToolCall(tc.name, mergedConfigurable) &&
-                    persistBackgroundCodeResult == null
+                    persistBackgroundCodeResult == null &&
+                    !backgroundEndsWithRun
                   )
                 ) {
                   if (runSignal?.reason instanceof SteerToolInterrupt) {
@@ -8004,7 +8012,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     () => dispatchBackgroundToolCall(tc),
                     'tool',
                   );
-                  const noticedBackground = withCodeProvisionNotice(tc, backgroundResult);
+                  const noticedBackground = withFileNotice(tc, backgroundResult);
                   if (noticedBackground !== backgroundResult) {
                     const filteredBackground = filteredToolOutputResult(tc, backgroundReq, {
                       content: noticedBackground.content,
@@ -8174,7 +8182,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         return errorResult(tc, modelBoundContentFilterErrorMessage(toolError.body));
                       }
                       const { message, logContext } = getSafeToolError(toolError);
-                      const noticedMessage = withCodeProvisionNoticeText(tc, message);
+                      const noticedMessage = withFileNoticeText(tc, message);
                       const filteredError = filteredToolOutputResult(tc, req, {
                         errorMessage: noticedMessage,
                         upstreamBody:
@@ -8209,7 +8217,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     if (runSignal?.reason instanceof SteerToolInterrupt) {
                       return interruptedToolResult(tc.id);
                     }
-                    const noticedHandlerResult = withCodeProvisionNotice(tc, handlerResult);
+                    const noticedHandlerResult = withFileNotice(tc, handlerResult);
                     const filteredOutput = filteredToolOutputResult(tc, req, {
                       content: noticedHandlerResult.content,
                       artifact: noticedHandlerResult.artifact,
@@ -8464,25 +8472,31 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       stripIntentForInvoke(foregroundArgs, tool),
                       tool,
                     );
-                    const filtered = filteredToolArgumentsResult(
-                      tc,
-                      mergedConfigurable?.req as ServerRequest | undefined,
-                      normalizedArgs,
-                    );
+                    const toolReq = mergedConfigurable?.req as ServerRequest | undefined;
+                    const takesQuestions = mayAsk && isMCPTool(tool);
+                    const reply = takesQuestions
+                      ? (tc.inputResponse as MCPQuestionReply | undefined)
+                      : undefined;
+                    const filtered =
+                      filteredToolArgumentsResult(tc, toolReq, normalizedArgs) ??
+                      (reply && filteredToolArgumentsResult(tc, toolReq, reply.answer));
                     if (filtered != null) {
+                      dropKeptCall(reply?.state, options.keptCalls);
                       return filtered;
                     }
-                    if (mayAsk && isMCPTool(tool)) {
-                      const reply = tc.inputResponse as MCPQuestionReply | undefined;
-                      const filteredAnswer =
-                        reply &&
-                        filteredToolArgumentsResult(
-                          tc,
-                          mergedConfigurable?.req as ServerRequest | undefined,
-                          reply.answer,
-                        );
-                      if (filteredAnswer) return filteredAnswer;
-                      const question: MCPQuestionAccess = { reply };
+                    if (takesQuestions) {
+                      const config = toolReq?.config;
+                      const question: MCPQuestionAccess = {
+                        reply,
+                        keep: createKeepAccess(config?.mcpSettings, {
+                          agentId,
+                          callId: tc.id,
+                          signal: hostRunSignal,
+                          resourceType: options.agentResourceType,
+                          round: tc.inputResponse?.round,
+                          pauseMs: getApprovalTtlMs(config?.endpoints?.agents?.checkpointer),
+                        }),
+                      };
                       toolCallConfig.question = question;
                     }
                     calls.start(tc.id);
@@ -8545,7 +8559,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       typeof result.content === 'string'
                         ? cleanCodeToolOutput(result.content)
                         : result.content;
-                    const outputContent = withCodeProvisionNoticeContent(tc, cleanedContent);
+                    const outputContent = withFileNoticeContent(tc, cleanedContent);
                     const enclosure = getEnclosure(result.artifact);
                     const artifact = enclosure == null ? result.artifact : undefined;
                     const filteredOutput = filteredToolOutputResult(
@@ -8646,7 +8660,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         backgroundControlEnabled,
                       ),
                     );
-                    const noticedMessage = withCodeProvisionNoticeText(tc, message);
+                    const noticedMessage = withFileNoticeText(tc, message);
                     /** A user Stop rejects every in-flight call at once. That is
                      *  the abort working, not a fault, so it is logged at debug.
                      *  An aborted run says the turn is over, not that THIS
@@ -8675,6 +8689,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           : undefined,
                     });
                     if (filteredError != null) {
+                      dropKeptCall(inputRequired?.state, options.keptCalls);
                       logToolFailure({
                         errorName: logContext.errorName,
                         contentFiltered: true,

@@ -65,11 +65,17 @@ import {
   getRunMCPToolAliases,
   extractInvokedSkillsFromPayload,
 } from '../run';
+import {
+  responseInputs,
+  responseSubagents,
+  responseContextMeta,
+  responseUsageRecord,
+} from './types';
 import { markNativeCodeToolApprovalRequests, resolveStoredCodeApprovalMode } from '../hitl/byom';
-import { responseContextMeta, responseSubagents, responseUsageRecord } from './types';
 import { cleanupMCPRequestContextForReq, getMCPRequestContext } from '~/mcp/request';
 import { captureAuthoredSkills, restoreAuthoredSkills } from '../authored';
 import { AgentRunBalanceError, getAgentErrorMetadata } from '../errors';
+import { isToolInputResume, readAnsweredInputs } from '../hitl/input';
 import { checkpointOwnerNamespacePrefix } from '~/stream/checkpoints';
 import { buildAggregatedOutput, generateResponseId } from './service';
 import { PreflightError, refusedMCP } from '../authority/readiness';
@@ -92,6 +98,7 @@ import { collectReachableAgents } from '../traversal';
 import { copySubagentBuffers } from '../aggregation';
 import { readChatTurnState } from '../chat/state';
 import { pauseResponseForReview } from './pause';
+import { hasAskingTools } from '../hitl/asking';
 import { SdkAgentRuntimeError } from '../sdk';
 import { withTimeout } from '~/utils/promise';
 import { mergeResponseFiles } from './files';
@@ -164,6 +171,7 @@ export interface ResponseExecutionRuntime {
       | 'discoveredToolNames'
       | 'reviewedToolApprovals'
       | 'sessionStartSource'
+      | 'checkpointNamespace'
       | 'toolApprovalStorage'
       | 'previewFollow'
       | 'toolApprovalAllows'
@@ -283,11 +291,11 @@ export async function retireWorkerResponse(
 ): Promise<void> {
   const admission = getBackgroundResponseWorkerAdmission(req);
   if (!admission) return;
-  const { record, storage, getFileCipher } = admission;
+  const { record, storage, getOwnerText } = admission;
   const retire = createResponseRetirement({
     jobs,
     storage,
-    getFileCipher,
+    getOwnerText,
     cleanupCheckpoint: cleanupResponseCheckpoint,
     cancelPausedA2A: cancelPausedA2A
       ? (tasks) => cancelPausedA2A(tasks, (req as ServerRequest).config)
@@ -360,6 +368,16 @@ export function createResponseExecutionRuntime(
   const seeded = new WeakSet<ResponseAggregator>();
   let live: ResponseAggregator | undefined;
   let finishedCalls: ReadonlySet<string> | undefined;
+  /** Adds what the owner answered in the pause this run goes on from. */
+  function addAnswers(response: Response, { review, resume }: StoredResponseRecord): void {
+    const resolution: unknown = JSON.parse(resume?.resolutionJSON ?? 'null');
+    if (!isToolInputResume(resolution)) return;
+    const action: Agents.PendingAction = JSON.parse(review?.pendingActionJSON ?? 'null');
+    const inputs = new Map(response[responseInputs]);
+    for (const { toolCallId, input } of readAnsweredInputs(action, resolution.answers))
+      inputs.set(toolCallId, [...(inputs.get(toolCallId) ?? []), input]);
+    response[responseInputs] = inputs;
+  }
   function previous(): Response | undefined {
     if (!admission?.resume) return;
     if (prefix) return prefix;
@@ -380,6 +398,7 @@ export function createResponseExecutionRuntime(
       throw new Error('Response resume output identity changed');
     const projection = admission.record.review?.projectionJSON;
     if (projection !== undefined) readResponseProjectionState(restored, JSON.parse(projection));
+    addAnswers(restored, admission.record);
     prefix = restored;
     return prefix;
   }
@@ -415,7 +434,7 @@ export function createResponseExecutionRuntime(
   const completion = admission
     ? createResponseCompletion({
         storage: admission.storage,
-        getFileCipher: admission.getFileCipher,
+        getOwnerText: admission.getOwnerText,
         cleanupCheckpoint: cleanupResponseCheckpoint,
         confirmExecution: createResponseExecutionConfirmation(continuation.jobs!),
         releaseExecution: createResponseExecutionRelease(continuation.jobs!),
@@ -877,6 +896,11 @@ export function createResponseExecutionRuntime(
           agents: agents ?? [],
           approvalsEnabled: request.config?.endpoints?.agents?.toolApproval?.enabled !== false,
         });
+      /** A run that goes on with an answer was built to wait, and must be built the same again. */
+      const toolsAsk =
+        hitlCapable &&
+        (isToolInputResume(JSON.parse(admission?.record.resume?.resolutionJSON ?? 'null')) ||
+          hasAskingTools(agents ?? [], request.config));
       const stored = request.resolvedConversation?.codeApprovalMode;
       if (!admission?.resume) {
         const { getAgentApiKeyById } = continuation;
@@ -889,7 +913,13 @@ export function createResponseExecutionRuntime(
           ...(ofPerson && { approvalCard: true }),
           ...(codeApprovalMode && { codeApprovalMode }),
         };
-        return { hitlCapable, skillLearning: learning(), ...choices, ...policy() };
+        return {
+          hitlCapable,
+          ...(toolsAsk && { toolsAsk }),
+          skillLearning: learning(),
+          ...choices,
+          ...policy(),
+        };
       }
       const action: Agents.PendingAction = JSON.parse(
         admission.record.review?.pendingActionJSON ?? 'null',
@@ -993,11 +1023,13 @@ export function createResponseExecutionRuntime(
       }
       return {
         hitlCapable,
+        ...(toolsAsk && { toolsAsk }),
         /** A call the user just approved is written as reviewed, as on the chat resume path. */
         skillLearning: learning({ decisions: decision.decisions ?? [] }),
         ...choices,
         ...policy(),
         sessionStartSource: 'resume',
+        checkpointNamespace: admission.resume.checkpointNamespace,
         ...(Array.isArray(discovered) ? { discoveredToolNames: discovered } : {}),
         reviewedToolApprovals: {
           bindings: action.toolApprovalBindings,

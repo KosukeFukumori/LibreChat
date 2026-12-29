@@ -2,7 +2,7 @@
 # https://www.librechat.ai/docs/configuration/librechat_yaml
 
 # Configuration version (required)
-version: 1.3.20
+version: 1.3.21
 
 # Where settings saved in the admin panel may use a variable (`${NAME}`). They may use it at the
 # addresses this file or the environment already sends it to, at the provider's own address for the
@@ -51,6 +51,10 @@ cache: true
 #                       # answer or takes too long: `ask` the person (refused where nobody can be
 #                       # asked), `deny` or `allow`. A plugin can demand more for its guard, never less.
 #                       # A guard whose shell cannot start is refused under every setting.
+#   requireGuards: false # `true`: LibreChat does not start when a guard that a plugin declares will
+#                        # not run, for example because DEPLOYMENT_PLUGIN_HOOKS is off or its matcher
+#                        # names a tool that LibreChat does not have. The log says which and why.
+#   hookTimeoutMs: 60000 # How long one hook of a plugin's hooks.json may run, in milliseconds.
 
 # Browser telemetry and session recording are independent opt-ins. Collector URL,
 # authentication and service settings remain in .env. YAML flags override .env;
@@ -1008,6 +1012,20 @@ registration:
 #   codeOutputDownloads: 4 # generated code output files downloaded at once before the tool result returns; 1 keeps them serial
 
 # rateLimits:
+#   # Sign-in and account limits count each address. For IPv6 they can also count a whole range, which
+#   # gets a multiple of the limit of one address. A full range answers 429 and one warning is logged;
+#   # nobody is banned. IPv4 has no range. `ipv6Range: false` switches all of it off, which is right
+#   # where IPv4 visitors arrive through a translator (NAT64) with a prefix of the network's own:
+#   # they would all share one range. 64:ff9b::/96 and 64:ff9b:1::/48 are recognized as IPv4.
+#   ipv6Range:
+#     prefix: 56          # size of a range, 48 to 64; 56 is often one home or office
+#     # Failed password sign-ins, two-factor codes and two-factor setup before sign-in. 10 means ten
+#     # times LOGIN_MAX for the range. 0 is off. A sign-in counts until its password has been
+#     # checked, so more people than that signing in at the same moment are refused too.
+#     signInFactor: 10
+#     # Every registration, password reset, email verification and email change confirmation, the
+#     # successful ones too. Off by default, because people who share a range share this number.
+#     accountFactor: 0
 #   # Per-user MCP App browser-route limits. Each limit uses a fixed one-minute window.
 #   mcpApps:
 #     resourcesPerMinute: 120
@@ -1119,8 +1137,14 @@ actions:
 #   apps: true
 #   # A server with `protocol: auto` can ask the person in the chat for details, or to open a page,
 #   # while one of its tools runs. maxRounds is how often one call may ask; 0 refuses every question.
+#   # A server on an older revision of MCP keeps its call open meanwhile: maxOpenCalls is how many such
+#   # calls one person can have at a time (0 for none), maxResultBytes how large a result may be that
+#   # one LibreChat process hands to another, and maxWaitMs how long it waits for one answer.
 #   questions:
 #     maxRounds: 5
+#     maxOpenCalls: 5
+#     maxResultBytes: 33554432
+#     maxWaitMs: 600000
 #   # Opt-in transfer of standard embedded MCP binary resources (resource.blob) to file storage
 #   # and the code execution environment. Disabled by default. Individual servers can disable or
 #   # narrow allowedMimeTypes via mcpServers.<server>.fileTransfer.
@@ -1414,7 +1438,7 @@ endpoints:
   #   modelResponseBodyTimeoutMs: 900000
   #   # Maximum wait for provider response headers. Defaults to 5 minutes; 0 disables.
   #   modelResponseHeadersTimeoutMs: 300000
-  #   # Interval between keepalive comments on a chat stream that is quiet (for example while a
+  #   # Interval between keepalive comments on a chat or agents API stream (for example while a
   #   # long tool runs), so proxies with an idle timeout (Cloudflare 100 s, nginx 60 s) keep it
   #   # open. Defaults to 25000 ms; 0 disables.
   #   streamKeepaliveIntervalMs: 25000
@@ -1479,7 +1503,7 @@ endpoints:
   #   # Header generation is a separate model call whose usage and cost are recorded.
   #   activityLabel: true
   #   activityEndpoint: openAI
-  #   activityModel: gpt-4.1-nano
+  #   activityModel: gpt-6-luna
   #   # Model settings for labels; same names as titleModelParameters. Without a length setting
   #   # a label is limited to 256 tokens, unless `thinking` is on. A block set lower than the
   #   # place that picks the label's model or endpoint is ignored. This also holds for the
@@ -1496,7 +1520,7 @@ endpoints:
   #   # With Langfuse tracing enabled, that snapshot is also recorded as generation input
   #   # unless the active redaction policy suppresses the label call.
   #   # reasoningLabel: true
-  #   # reasoningLabelModel: gpt-4.1-nano # falls back to activity/title/run model
+  #   # reasoningLabelModel: gpt-6-luna # falls back to activity/title/run model
   #   # reasoningLabelEndpoint: openAI    # falls back to activity/run endpoint
   #   # reasoningLabelModelParameters:    # falls back to activityModelParameters, unless
   #   #   reasoning_effort: none          # reasoning labels name their own model or endpoint
@@ -1546,7 +1570,8 @@ endpoints:
   #   # (optional) Maximum entries kept in the in-memory Code API HTTP 413 rejection cache. Defaults to 1024.
   #   codeApiTooLargeCacheMaxEntries: 1024
   #   # (optional) How agent avatars stored on S3 are re-signed when agents are listed. Every key
-  #   # is optional; the values shown are the defaults.
+  #   # is optional; the values shown are the defaults. Set them in this file: they bound the
+  #   # server's own work, so config overrides for roles, groups or users do not apply.
   #   avatarRefresh:
   #     # Most avatars one list response signs and saves. Raised when coverageLimit could not
   #     # remember the rest of the page, so every avatar is still reached. A page never lists
@@ -1798,6 +1823,11 @@ endpoints:
   #     completionReceiptBatching: true
   #     # Allow owners to cooperatively cancel ordinary background tools, including BYOM Bash.
   #     ordinaryToolCancellation: false
+  #     # A run started through the agents API (also from Slack or A2A) waits this long in all for
+  #     # the commands it started in the background, then finishes its answer with their results.
+  #     # What still runs then is cancelled. An approval starts the time again. Default 600000
+  #     # (10 minutes), up to 1800000; 0 cancels at once.
+  #     runEndWaitMs: 600000
   #   # (optional) Rates whether each tool call delivered what its label says, and shows it in the
   #   # chat. Off by default. Needs the `tool_intents` capability, because the label is the intent.
   #   # Turning it on sends the input and output of tool calls to the service named here.
@@ -2074,7 +2104,7 @@ endpoints:
   #   # `vision` on the endpoint itself covers every model without its own entry.
   #   models:
   #     - 'gpt-4o'
-  #     - name: 'gpt-3.5-turbo'
+  #     - name: 'gpt-6-luna'
   #       vision: false
   #   # (optional) Prompt caching on first-party OpenAI. The same four options are
   #   # available under `azureOpenAI` and, as a global default, under `endpoints.all`.
@@ -2130,7 +2160,7 @@ endpoints:
   #   # smoothing. (The legacy Ollama path sleeps this long per chunk instead.)
   #   streamRate: 20
   #   # (optional) Title model for conversation titles
-  #   titleModel: claude-3.5-haiku  # Use the visible model name (key from models config)
+  #   titleModel: claude-haiku-4.5  # Use the visible model name (key from models config)
   #   # (optional) Custom request headers, same placeholder resolution as above.
   #   # Useful for correlating reverse-proxied requests by conversation, since an
   #   # unknown header is simply ignored by the native Anthropic API.
@@ -2174,9 +2204,8 @@ endpoints:
   #     #   - "claude-opus-5"
   #     #   - "claude-opus-4-8"
   #     #   - "claude-sonnet-4-6"
-  #     #   - "claude-3-7-sonnet-20250219"
-  #     #   - "claude-3-5-sonnet-v2@20241022"
-  #     #   - "claude-3-5-haiku@20241022"
+  #     #   - "claude-haiku-5-5"
+  #     #   - "claude-haiku-4-5@20251001"
   #
   #     # Option 2: Object format with custom visible names (RECOMMENDED)
   #     # The key is the visible model name shown in the UI (can be any name you want)
@@ -2201,22 +2230,20 @@ endpoints:
   #         deploymentName: claude-opus-4-8
   #       claude-opus-4.5:
   #         deploymentName: claude-opus-4-5@20251101
-  #       claude-sonnet-4:
+  #       claude-sonnet-4.6:
   #         deploymentName: claude-sonnet-4-6
-  #       claude-3.7-sonnet:
-  #         deploymentName: claude-3-7-sonnet-20250219
-  #       claude-3.5-sonnet:
-  #         deploymentName: claude-3-5-sonnet-v2@20241022
-  #       claude-3.5-haiku:
-  #         deploymentName: claude-3-5-haiku@20241022
+  #       claude-haiku-5.5:
+  #         deploymentName: claude-haiku-5-5
+  #       claude-haiku-4.5:
+  #         deploymentName: claude-haiku-4-5@20251001
   #
   #     # Option 3: Mixed format with default deploymentName
   #     # Set a default deploymentName and use boolean values for models
   #     # deploymentName: claude-sonnet-4-6
   #     # models:
-  #     #   claude-sonnet-4: true  # Will use the default deploymentName
-  #     #   claude-3.5-haiku:
-  #     #     deploymentName: claude-3-5-haiku@20241022  # Override for this model
+  #     #   claude-sonnet-4.6: true  # Will use the default deploymentName
+  #     #   claude-haiku-4.5:
+  #     #     deploymentName: claude-haiku-4-5@20251001  # Override for this model
 
   custom:
     # xAI: Grok 4.7 uses the existing OpenAI-compatible chat and agent paths.
@@ -2254,17 +2281,17 @@ endpoints:
         anthropic-version: '2023-06-01'
       models:
         default:
-          - 'claude-sonnet-4-5'
+          - 'claude-sonnet-5-6'
           - 'claude-opus-4-5'
         fetch: false
       titleConvo: true
-      titleModel: 'claude-sonnet-4-5'
+      titleModel: 'claude-sonnet-5-6'
       # titleModelParameters:           # model settings for title calls
       #   temperature: 0.2
       # Agent activity groups: collapse each block of reasoning + tool calls
       # under a generated one-line header. Same shape as the title options.
       activityLabel: true
-      activityModel: 'claude-3-5-haiku'
+      activityModel: 'claude-haiku-5-5'
       # activityEndpoint: 'anthropic'   # run labels on another endpoint's credentials
       # Model settings for labels. Labels that run on `titleModel` because no `activityModel`
       # is set use `titleModelParameters` when they have no settings of their own.
@@ -2277,7 +2304,7 @@ endpoints:
       # Parent phase summaries are an independent opt-in. They collapse 2+
       # logical activities before the answer into one run-level summary.
       # activityPhaseLabel: true
-      # activityPhaseModel: 'claude-3-5-haiku' # falls back to activity/title/run model
+      # activityPhaseModel: 'claude-haiku-5-5' # falls back to activity/title/run model
       # activityPhaseEndpoint: 'anthropic'     # falls back to activity/run endpoint
       # activityPhaseModelParameters:          # falls back to activityModelParameters, unless
       #   temperature: 0.2                     # phase summaries name their own model or endpoint
@@ -2290,7 +2317,7 @@ endpoints:
       # With Langfuse tracing enabled, that snapshot is also recorded as generation input
       # unless the active redaction policy suppresses the label call.
       # reasoningLabel: true
-      # reasoningLabelModel: 'claude-3-5-haiku' # falls back to activity/title/run model
+      # reasoningLabelModel: 'claude-haiku-5-5' # falls back to activity/title/run model
       # reasoningLabelEndpoint: 'anthropic'     # falls back to activity/run endpoint
       # reasoningLabelModelParameters:          # falls back to activityModelParameters, unless
       #   temperature: 0.2                      # reasoning labels name their own model or endpoint
@@ -2405,8 +2432,8 @@ endpoints:
   #   # Models Configuration
   #   # Specify which models are available (equivalent to BEDROCK_AWS_MODELS env variable)
   #   models:
-  #     - "anthropic.claude-3-7-sonnet-20250219-v1:0"
-  #     - "anthropic.claude-3-5-sonnet-20241022-v2:0"
+  #     - "global.anthropic.claude-sonnet-5-6"
+  #     - "global.anthropic.claude-opus-5-6"
   #
   #   # Inference Profiles Configuration
   #   # Maps model IDs to their inference profile ARNs
@@ -2415,7 +2442,7 @@ endpoints:
   #   # Both the model ID and ARN are sent to AWS - the model ID for validation/metadata, the ARN for routing
   #   inferenceProfiles:
   #     "us.anthropic.claude-sonnet-4-6": "${BEDROCK_INFERENCE_PROFILE_CLAUDE_SONNET}"
-  #     "anthropic.claude-3-7-sonnet-20250219-v1:0": "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123"
+  #     "global.anthropic.claude-sonnet-5-6": "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123"
   #
   #   # Guardrail Configuration
   #   guardrailConfig:
@@ -2492,7 +2519,7 @@ endpoints:
 #       # No need to set groupIcon again - the first spec's icon is used
 #       preset:
 #         endpoint: "anthropic"
-#         model: "claude-sonnet-4"
+#         model: "claude-sonnet-5-6"
 #         instructions: "You are a creative writing expert..."
 #
 #     # Example 4: Custom group using built-in icon key
@@ -2567,7 +2594,7 @@ endpoints:
 #   # Turn on once every server, and every version you might roll back to, is v0.8.9 or newer.
 #   retainedFileCleanup: true
 #   # File Search files also need this: a UTC time from which every server has been v0.8.9 or newer.
-#   vectorOwnershipTrackingStart: '2027-01-15T00:00:00Z'
+#   vectorOwnershipTrackingStart: '2026-12-01T00:00:00Z' # example: use your own time, never one in the future
 #   # Responses file_url requires an exact public HTTPS origin. Omit to disable downloads.
 #   # remoteDocumentOrigins: [https://documents.example.org]
 #   skills:
@@ -2588,6 +2615,14 @@ endpoints:
 #     maxStartupMs: 10000
 #     maxIdleWorkers: 1
 #     idleWorkerMs: 30000
+#   # Operator-only: read uploaded documents (PDF, Office, OpenDocument, spreadsheets) and render their
+#   # previews in the extraction service instead of in the LibreChat server. The default Compose files
+#   # start that service and select it through EXTRACTION_URL, so they need nothing here. Values here
+#   # win over the environment. LibreChat never reads a document itself once a service is selected.
+#   extractionService:
+#     url: http://extraction:8000
+#     tokenFile: /run/extraction/token   # the file with the token of the service
+#     deadlineMs: 95000                  # longest wait for one document, 1000–600000
 #   # Operator-only limits for counting PDF pages before forwarding to Anthropic.
 #   # Linux checks child RSS and Node limits its V8 heap to half this memory limit.
 #   pdfPageCount:
@@ -2958,7 +2993,9 @@ endpoints:
 #       # a key of their own for it, itself encrypted with CREDS_KEY: changing CREDS_KEY makes stored
 #       # originals unreadable until the old value is back. The model, shares and exports get the
 #       # marker. An API caller learns from the header X-LibreChat-Redactions how many values were
-#       # replaced; their originals are not stored.
+#       # replaced; their originals are not stored. With browser monitoring (RUM) advanced network
+#       # capture enabled, routes carrying chat text are recorded without request or response bodies
+#       # while address, timing, status and errors remain.
 #       # maxCharacters: 65536 # total text per message, or of all user messages in an API request;
 #       #   above it a request with a match is blocked (maximum 262144)
 #       # maxMatches: 256 # bounded matches per transformation session

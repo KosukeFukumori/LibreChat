@@ -185,6 +185,11 @@ export interface ActivityLabelHookOptions {
    */
   initialLabels?: ReadonlyArray<{ index: number; text: string }>;
   /**
+   * Corrects the entries of a batch before anything reads them, so that the status, both prompts
+   * and the estimated cost are all taken from the same ones.
+   */
+  describeEntries?: (entries: BatchEntry[]) => BatchEntry[];
+  /**
    * Receives the whole detached task (generate → fill → deferred usage) so
    * the host's bounded settle covers the accounting too. Deferring usage
    * until after the commit moved it PAST the fill's resolution, so a settle
@@ -518,13 +523,17 @@ export function createActivityLabelHook(
     return llmPromise;
   };
 
-  return async (input: PostToolBatchInput, hookSignal?: AbortSignal) => {
-    /** Subagent scopes are skipped (`input.agentId` set), mirroring the steer
+  return async (batch: PostToolBatchInput, hookSignal?: AbortSignal) => {
+    /** Subagent scopes are skipped (`batch.agentId` set), mirroring the steer
      *  drain: subagent content is buffered per spawning tool call, so a slot
      *  claimed here would land in the WRONG transcript (the main message). */
-    if (input.agentId != null) {
+    if (batch.agentId != null) {
       return {};
     }
+    const input =
+      opts.describeEntries == null
+        ? batch
+        : { ...batch, entries: opts.describeEntries(batch.entries) };
     if (
       generated >= maxPerRun ||
       input.entries.length === 0 ||

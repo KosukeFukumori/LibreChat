@@ -182,6 +182,7 @@ jest.mock('~/server/services/ApiKeys/grants', () => ({
 jest.mock('~/server/services/Config', () => ({ getAppConfig: jest.fn() }));
 
 jest.mock('@librechat/api', () => ({
+  createTextKeyReader: () => jest.fn(),
   createToolValueReader: () => jest.fn(),
   createAgentModelHandlers: (deps) =>
     jest.requireActual('@librechat/api').createAgentModelHandlers(deps),
@@ -464,6 +465,7 @@ jest.mock('~/server/services/MCP', () => ({
 
 jest.mock('~/config', () => ({
   getMCPManager: jest.fn().mockReturnValue({}),
+  getFlowStateManager: jest.fn().mockReturnValue({}),
 }));
 
 jest.mock('~/server/services/Files/permissions', () => ({

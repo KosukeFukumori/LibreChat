@@ -20,6 +20,7 @@ import type {
 import type { GenerationProtocolVersion } from '../protocol';
 import type { DetachedRun, RunEnd } from '../steer/types';
 import type { PluginRefusal } from '../errors/plugin';
+import type { StartGenerationError } from './start';
 import type { StepEvent } from '../reducer';
 import type { ResumableRun } from './run';
 
@@ -33,12 +34,17 @@ export interface ResumableLogger {
 /** Whether the page is in the foreground, and a way to hear when that changes. */
 export interface PageVisibility {
   isVisible: () => boolean;
+  onPageHide?: (listener: () => void) => () => void;
   /** Calls `listener` on every visibility change; returns the unsubscribe. */
   subscribe: (listener: () => void) => () => void;
 }
 
 /** The document's own visibility. */
 export const documentVisibility: PageVisibility = {
+  onPageHide: (listener) => {
+    window.addEventListener('pagehide', listener);
+    return () => window.removeEventListener('pagehide', listener);
+  },
   isVisible: () => document.visibilityState === 'visible',
   subscribe: (listener) => {
     document.addEventListener('visibilitychange', listener);
@@ -332,12 +338,14 @@ export interface ResumableEvents {
   flushPendingDeltas: () => void;
   /** Discards the live usage estimate for a run that stopped streaming. */
   resetLive: (submission: TSubmission) => void;
-  /** Writes the error card for a start that failed, from the response body it failed with, or
-   *  for a recovery start the user already dealt with. */
+  /** Writes the error card or holds a refused turn for a start that failed, from the response
+   *  body and error it failed with, or for a recovery start the user already dealt with. */
   showStartFailure: (
     submission: TSubmission,
     errorData?: unknown,
     reason?: 'recovery_held',
+    startError?: StartGenerationError,
+    options?: { hadNetworkRetry?: boolean; interrupted?: boolean },
   ) => void;
   /** Writes the failed turn's error card from the text (or raw error value) the server sent. */
   showError: (
@@ -384,6 +392,12 @@ export interface ResumableHost extends SubscriptionHost {
   usage: ResumableUsage;
   /** The stream side of the app's transport, bound to the signed-in user. */
   stream: ChatTransport;
+  /** A LAN server can still be reachable when the browser reports no Internet. */
+  reachable?: () => Promise<boolean>;
+  /** A composer that can take back a confirmed refusal after the pane has left. */
+  trackDraft?: (
+    submission: TSubmission,
+  ) => { current: () => boolean; release: () => void } | undefined;
   /** POSTs a turn to the resumable generation route; resolves to the start response. */
   start: (request: ChatTransportRequest, options?: { signal?: AbortSignal }) => Promise<unknown>;
   /** Receives the dev-only controls that simulate a dropped or a clean close. */

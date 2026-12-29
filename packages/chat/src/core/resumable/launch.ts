@@ -39,14 +39,36 @@ export async function startGeneration(
   signal?: AbortSignal,
   transportSignal: AbortSignal | undefined = signal,
 ): Promise<StartGenerationResult | null> {
+  const draft = isDraftSubmission(currentSubmission)
+    ? host.trackDraft?.(currentSubmission)
+    : undefined;
   try {
-    return await requestGeneration(run, host, currentSubmission, signal, transportSignal);
+    return await requestGeneration(
+      run,
+      host,
+      currentSubmission,
+      signal,
+      transportSignal,
+      draft?.current,
+    );
   } finally {
+    draft?.release();
     /** A pane that left took its queued rows along. A reply that named no chat hands them back. */
     if (signal?.aborted) {
       host.queue.settleFirstQueue?.(currentSubmission, null);
     }
   }
+}
+
+/** Only a direct composer send consumed the draft. */
+export function isDraftSubmission(submission: TSubmission): boolean {
+  return (
+    submission.isRegenerate !== true &&
+    submission.isContinued !== true &&
+    submission.editOf == null &&
+    submission.userMessage.imageEdit == null &&
+    submission.queuedMessageOrigin == null
+  );
 }
 
 async function requestGeneration(
@@ -55,6 +77,7 @@ async function requestGeneration(
   currentSubmission: TSubmission,
   signal: AbortSignal | undefined,
   transportSignal: AbortSignal | undefined,
+  recover?: () => boolean,
 ): Promise<StartGenerationResult | null> {
   const payloadData = createPayload(currentSubmission);
   let { payload } = payloadData;
@@ -67,6 +90,50 @@ async function requestGeneration(
   let lastError: unknown = null;
   let requestAttempts = 0;
   let networkAttempts = 0;
+  let mayHaveReachedServer = false;
+  const interrupted = (error: unknown) => {
+    if (!recover?.()) return;
+    const startError = toStartGenerationError(error);
+    host.events.showStartFailure(
+      currentSubmission,
+      startError?.response?.data,
+      undefined,
+      startError,
+      {
+        interrupted: true,
+        hadNetworkRetry: mayHaveReachedServer,
+      },
+    );
+  };
+  // Both probing the local server and waiting for a retry can outlive the page.
+  // Only return a draft while no POST could have reached the server.
+  const offline = async (wait: (signal: AbortSignal) => Promise<boolean>) => {
+    const controller = new AbortController();
+    const leave = () => {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      if (!mayHaveReachedServer) {
+        interrupted(Object.assign(new Error('Offline'), { code: 'ERR_INTERNET_DISCONNECTED' }));
+      }
+    };
+    const unsubscribe = host.visibility.onPageHide?.(() => {
+      leave();
+      // The browser may freeze this page instead of destroying it.
+      if (!signal?.aborted && recover?.()) {
+        host.pane.setShowStopButton(false);
+        host.pane.setIsSubmitting(false);
+        host.pane.setSubmission(null);
+      }
+    });
+    signal?.addEventListener('abort', leave, { once: true });
+    try {
+      const result = await wait(controller.signal);
+      return controller.signal.aborted ? undefined : result;
+    } finally {
+      unsubscribe?.();
+      signal?.removeEventListener('abort', leave);
+    }
+  };
   let readinessAttempts = 0;
   const readinessDeadline = run.scheduler.now() + START_GENERATION_READINESS_TIMEOUT_MS;
 
@@ -86,7 +153,17 @@ async function requestGeneration(
       return null;
     }
     requestAttempts += 1;
+    let online = typeof navigator === 'undefined' || navigator.onLine !== false;
     try {
+      // A LAN deployment may still be reachable without Internet access.
+      if (recover && !online) {
+        const reachable = await offline(() => host.reachable?.() ?? Promise.resolve(false));
+        if (reachable == null || signal?.aborted) return null;
+        online = reachable;
+        if (!online) {
+          throw Object.assign(new Error('Offline'), { code: 'ERR_INTERNET_DISCONNECTED' });
+        }
+      }
       const data = await host.start({ server: url, payload }, { signal: transportSignal });
       if (signal?.aborted) {
         const owner = getStartGenerationConversationId(data) ?? getStartGenerationStreamId(data);
@@ -106,6 +183,9 @@ async function requestGeneration(
             original ? (getStartGenerationCreatedAt(data) ?? undefined) : undefined,
             responseMessageId,
           );
+        }
+        if (recover && !owner && !transportSignal?.aborted) {
+          interrupted({ response: { status: 200, data } });
         }
         return null;
       }
@@ -178,6 +258,11 @@ async function requestGeneration(
       break;
     } catch (error) {
       if (signal?.aborted) {
+        if (recover && !transportSignal?.aborted) {
+          mayHaveReachedServer ||=
+            online && (isRetryableNetworkError(error) || error instanceof TypeError);
+          interrupted(error);
+        }
         return null;
       }
 
@@ -200,7 +285,12 @@ async function requestGeneration(
 
       lastError = error;
       const isNetworkError = isRetryableNetworkError(error);
+      if (online && (isNetworkError || error instanceof TypeError)) {
+        mayHaveReachedServer = true;
+      }
       const isServerNotReady = isServerNotReadyError(error);
+      // A run host can return SERVER_NOT_READY even when it took the turn.
+      mayHaveReachedServer ||= isServerNotReady;
       const remainingReadinessMs = readinessDeadline - run.scheduler.now();
       const shouldRetryNetwork =
         isNetworkError && networkAttempts < START_GENERATION_NETWORK_RETRIES - 1;
@@ -222,8 +312,13 @@ async function requestGeneration(
           'ResumableSSE',
           `${reason} starting generation, retrying in ${retryDelay}ms (attempt ${attempt}/${limit})`,
         );
+        if (recover && !online && !mayHaveReachedServer) {
+          if (!(await offline((abort) => waitForRetryDelay(retryDelay, abort)))) return null;
+          continue;
+        }
         const shouldContinue = await waitForRetryDelay(retryDelay, signal);
         if (!shouldContinue) {
+          if (mayHaveReachedServer) interrupted(error);
           return null;
         }
         continue;
@@ -284,7 +379,13 @@ async function requestGeneration(
   if (signal?.aborted) {
     return null;
   }
-  host.events.showStartFailure(currentSubmission, errorData);
+  if (mayHaveReachedServer) {
+    host.events.showStartFailure(currentSubmission, errorData, undefined, startError, {
+      hadNetworkRetry: true,
+    });
+  } else {
+    host.events.showStartFailure(currentSubmission, errorData, undefined, startError);
+  }
   host.pane.setShowStopButton(false);
   host.pane.setIsSubmitting(false);
   host.pane.setSubmission(null);

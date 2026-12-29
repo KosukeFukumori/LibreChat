@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import type { PdfPageCountLimits } from 'librechat-data-provider';
 import { createConcurrencyLimiter } from '~/utils/promise';
 import { runGuardedEncode } from './encode/memoryGuard';
+import { childEnv } from '~/utils/childEnv';
 
 // Page counting is validation only. Keep its CPU and V8 heap off the request
 // process. A single parser slot is a process-wide invariant so user PDFs cannot
@@ -44,7 +45,7 @@ export function runPdfProcess({
       [`--max-old-space-size=${Math.floor(maxMemoryMiB / 2)}`, path, ...args],
       {
         stdio: ['pipe', 'pipe', 'ignore'],
-        env: {},
+        env: childEnv('worker'),
         windowsHide: true,
       },
     );

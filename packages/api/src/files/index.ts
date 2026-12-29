@@ -18,7 +18,7 @@ export * from './operations';
 export * from './dispatch';
 export * from './orphan';
 export * from './extract';
-export * from './documents/crud';
+export * from './documents/reader';
 export * from './encode';
 export * from './filter';
 export * from './format';
@@ -59,7 +59,11 @@ export * from './text';
 export * from './list';
 export * from './access';
 
-export { SpreadsheetBusyError, UnsupportedTextEncodingError } from './upload/errors';
+export {
+  EmptyExtractedTextError,
+  SpreadsheetBusyError,
+  UnsupportedTextEncodingError,
+} from './upload/errors';
 export { decodeTextBuffer, tryDecodeTextBuffer } from './decode';
 export { SpreadsheetLimitError } from './documents/workbook';
 export * from './trash';

@@ -54,6 +54,7 @@ export type {
   AgentBuilderAccess,
   MessagePartsBalanceDisplay,
 } from './react/host';
+export type { ToolLabel } from './core/parts/toolLabels';
 export { emptyToolCallChrome } from './react/host';
 export {
   useOnline,
@@ -97,7 +98,12 @@ export {
   pendingQueuedTurnEnqueueIdsByConvoId,
 } from './react/steer/queue';
 export { recoveryDispositionsFamily } from './react/steer/recovery';
-export { heldSendFamily, returnedDraftFamily } from './react/held';
+export {
+  heldSendFamily,
+  clearHeldSends,
+  returnedDraftFamily,
+  parkInterruptedDraft,
+} from './react/held';
 export { ComposerRestoreProvider, useComposerRestoreHost } from './react/steer/restore';
 export type {
   RewakeDrain,
@@ -370,8 +376,10 @@ export {
   askAnswerTextAtom,
   useAskAnswerHost,
   useLiveAskPauses,
+  useDrawnAskPauses,
   askSubmitStatusAtom,
   askAnswerCheckedAtom,
+  LiveAskPausesContext,
   AskAnswerHostProvider,
   askAnswerSelectionAtom,
   expandedAskActionsAtom,

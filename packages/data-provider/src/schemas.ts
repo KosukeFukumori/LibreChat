@@ -665,7 +665,7 @@ export const getGoogleThinkingBudgetBounds = (
 
 export const googleSettings = {
   model: {
-    default: 'gemini-1.5-flash-latest' as const,
+    default: 'gemini-3.5-flash-lite' as const,
   },
   maxContextTokens: {
     min: 10 as const,
@@ -751,7 +751,7 @@ export function isMythosClassModel(model: string): boolean {
 
 export const anthropicSettings = {
   model: {
-    default: 'claude-3-5-sonnet-latest' as const,
+    default: 'claude-sonnet-5-6' as const,
   },
   temperature: {
     min: 0 as const,
@@ -1151,7 +1151,12 @@ export const tMessageTriggerSchema = z.object({
 export type TMessageTrigger = z.infer<typeof tMessageTriggerSchema>;
 
 /** Text that a plugin gave the model along with a message. Only the server writes it. */
-export const pluginNoteSchema = z.object({ plugin: z.string(), text: z.string() });
+export const pluginNoteSchema = z.object({
+  plugin: z.string(),
+  text: z.string(),
+  /** Said as the chat started, so it counts for every branch of the chat. */
+  isStart: z.boolean().optional(),
+});
 
 export type PluginNote = z.infer<typeof pluginNoteSchema>;
 

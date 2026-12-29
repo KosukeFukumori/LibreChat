@@ -1,6 +1,6 @@
 import { logger } from '@librechat/data-schemas';
 import { hasActivePiiPatterns, ResourceType } from 'librechat-data-provider';
-import type { FileMethods } from '@librechat/data-schemas';
+import type { FileMethods, UserTextKeyMethods } from '@librechat/data-schemas';
 import type { Agent } from 'librechat-data-provider';
 import type { Response } from 'express';
 import type {
@@ -34,9 +34,11 @@ import { createResponseExecutionRuntime, retireWorkerResponse } from '../respons
 import { toAttachmentData, writeAttachmentEvent, writeDone } from '../responses/handlers';
 import { createChatCompletionOutput, handleChatStorageError } from '../openai/output';
 import { createSkillFilePrimer, primeInvokedSkillsForProfiles } from '../skillFiles';
+import { resolveStreamKeepaliveMs, startSseKeepalive } from '~/stream/keepalive';
 import { hasModelBoundContentProtection } from '~/middleware/modelBoundContent';
 import { discoverRemoteHandoffs, resolveRemoteSubagents } from './discovery';
 import { GenerationJobManager } from '~/stream/GenerationJobManager';
+import { createOwnerTextFactory, readUsageKey } from '../host/keys';
 import { createRemoteSdkFileTurn } from '../remoteSdk/attachments';
 import { sendResponsesErrorResponse } from '../responses/service';
 import { isContentFilterError } from '~/middleware/contentFilter';
@@ -48,7 +50,6 @@ import { isTemporaryTurn } from '~/conversations/retention';
 import { loadChatEndpointConfig } from '~/endpoints/config';
 import { prepareResponseTitle } from '../responses/title';
 import { buildAgentScopedContext } from '../attachments';
-import { readTextKey, readUsageKey } from '../host/keys';
 import { withRefusedMCP } from '../authority/readiness';
 import { createErrorResponse } from '../openai/service';
 import { checkMCPLoad, resolveMCPStrict } from './mcp';
@@ -120,7 +121,8 @@ export interface RemoteAgentWiring extends AppDeps, AppInitialization {
     getAgentWithVersionCount: AgentLookup;
     getRoleByName: ResolveToolRoleGrantsParams['getRoleByName'];
     getRunFileCandidates: FileMethods['getRunFileCandidates'];
-  } & RemoteRunDb &
+  } & UserTextKeyMethods &
+    RemoteRunDb &
     RemoteMemoryDb &
     RunContextDb &
     Omit<
@@ -145,6 +147,7 @@ export interface RemoteAgentWiring extends AppDeps, AppInitialization {
   cancelPausedA2A?: ResponseRuntimeOptions['cancelPausedA2A'];
   canCreateSkill(params: Pick<Http, 'req'>): Promise<boolean>;
   getSkillToolDeps(): ReturnType<RemoteAgentDeps['getSkillToolDeps']> & SkillPrimeDeps;
+  getKeptCalls: RemoteAgentDeps['getKeptCalls'];
   getEndpointModels(
     req: ServerRequest,
     ...args: Parameters<RemoteAgentServices['getEndpointModels']>
@@ -316,11 +319,18 @@ function bindServices(
   };
 }
 
+/** Opens the event stream, and keeps it open through a proxy while the run has nothing to send. */
+function openStream({ req, res }: Http, helpers: RemoteAgentHelpers): void {
+  helpers.setupStreamingResponse(res);
+  startSseKeepalive(res, resolveStreamKeepaliveMs(req.config?.endpoints?.agents));
+}
+
 function bindChatOutput(
-  { req, res }: Http,
+  http: Http,
   wiring: RemoteAgentWiring,
   helpers: RemoteAgentHelpers,
 ): RemoteChatOutput {
+  const { req, res } = http;
   const error: RemoteChatOutput['error'] = (
     status,
     message,
@@ -369,7 +379,7 @@ function bindChatOutput(
         return () => res.off('close', abortOnResponseClose);
       },
     },
-    beginStream: () => helpers.setupStreamingResponse(res),
+    beginStream: () => openStream(http, helpers),
     end: () => {
       res.end();
     },
@@ -396,15 +406,16 @@ function bindChatOutput(
 }
 
 function bindResponsesOutput(
-  { req, res }: Http,
+  http: Http,
   wiring: RemoteAgentWiring,
   helpers: RemoteAgentHelpers,
 ): RemoteResponsesOutput {
+  const { req, res } = http;
   const error = (...args: Parameters<RemoteResponsesOutput['error']>): void =>
     helpers.sendResponsesErrorResponse(res, ...args);
   return {
     writer: res,
-    beginStream: () => helpers.setupStreamingResponse(res),
+    beginStream: () => openStream(http, helpers),
     error,
     executionError: (failure, message, spent, fail) => {
       const { filters, messageFilter } = req.config ?? {};
@@ -471,6 +482,9 @@ function createDeps(wiring: RemoteAgentWiring): RemoteAgentDeps {
     getVersionedAgent: createMarketplaceAwareAgentLoader(db.getAgentWithVersionCount),
     db: {
       getConvo: db.getConvo,
+      claimSessionStart: db.claimSessionStart,
+      saveStartNotes: db.saveStartNotes,
+      findStartNotes: db.findStartNotes,
       getMessages: db.getMessages,
       saveConvo: db.saveConvo,
       saveMessage: db.saveMessage,
@@ -518,12 +532,13 @@ function createDeps(wiring: RemoteAgentWiring): RemoteAgentDeps {
     },
     getSkillMethods: wiring.getSkillMethods,
     getSkillToolDeps: wiring.getSkillToolDeps,
+    getKeptCalls: wiring.getKeptCalls,
     getAppConfig: wiring.getAppConfig,
     buildAgentToolContext: wiring.buildAgentToolContext,
     resolveMemoryAvailability: wiring.resolveMemoryAvailability,
     getLinkedInstructionsResolver: wiring.getLinkedInstructionsResolver,
     getTokenConfigStore: wiring.getTokenConfigStore,
-    getTextKey: readTextKey,
+    getOwnerText: createOwnerTextFactory('responses', db),
     getUsageKey: readUsageKey,
     getMCPManager: wiring.getMCPManager,
     agentLogHandler: wiring.agentLogHandler,

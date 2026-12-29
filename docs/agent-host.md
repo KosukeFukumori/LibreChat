@@ -9,14 +9,14 @@ This page is about Docker Compose. For Kubernetes see "Agent runs in their own p
 
 ## What each process holds
 
-|                | Web process (`api`)  | Run process (`agent-host`)                               |
-| -------------- | -------------------- | -------------------------------------------------------- |
-| Variables      | `.env`               | `.env.agent-host`, and the addresses in the Compose file |
-| MongoDB login  | `librechat`          | `agent-host`                                             |
-| Login secrets  | yes                  | none                                                     |
-| Shared secrets | yes                  | yes                                                      |
-| Networks       | default and `agents` | `agents`                                                 |
-| Published port | yes                  | none                                                     |
+|                | Web process (`api`)                | Run process (`agent-host`)                               |
+| -------------- | ---------------------------------- | -------------------------------------------------------- |
+| Variables      | `.env`                             | `.env.agent-host`, and the addresses in the Compose file |
+| MongoDB login  | `librechat`                        | `agent-host`                                             |
+| Login secrets  | yes                                | none                                                     |
+| Shared secrets | yes                                | yes                                                      |
+| Networks       | default, `agents` and `extraction` | `agents` and `extraction`                                |
+| Published port | yes                                | none                                                     |
 
 The login secrets are `JWT_SECRET`, `JWT_REFRESH_SECRET` and the client secrets of the identity
 providers. The run process does not start when it finds one of them, `RAG_JWT_SECRET`, the private
@@ -31,6 +31,10 @@ With `redact` in `filters.messages.pii` every person has a key of their own for 
 their messages. It is stored encrypted with `CREDS_KEY`, where the database login of the run process
 cannot read it. The run process gets the key of one person only with a message of theirs in which
 something was replaced.
+
+For reasoning, files and queued requests that the Responses API keeps, and for the approval of a
+paused schedule, the run process can ask for a key that the web process derives from that one. It
+gets it for the person of the run only, and it opens no message.
 
 If people connect their own computers for code execution, the variable that `pairing.tokenEnv` names
 in `librechat.yaml`, such as `CODE_BRIDGE_ADMIN_TOKEN`, is for the web process alone as well. The run
@@ -113,6 +117,16 @@ process starts none and reaches them through the run process.
   `JWT_SECRET`.
 - The folder of `DEPLOYMENT_PLUGINS_DIR`, if you use one, has to be mounted into both.
   A plugin that reads messages and is missing in `agent-host` counts as a failed check there.
+- `DEPLOYMENT_PLUGIN_HOOKS` has to have the same value in `.env` and in `.env.agent-host`. Agents
+  run in `agent-host`, so without it there the hooks of plugins check no tool call.
+- With every run the run process compares its plugins, their hooks and `agentPlugins.onGuardFailure`
+  with those of the web process, and writes an error to its log when they differ. The programs
+  behind the hooks are not compared. With `agentPlugins.requireGuards: true` in either process such
+  runs are not started. A direct API call gets a 503 at once. A new chat message is sent again for a
+  short while. Scheduled, event, queued and background work is tried again for as long as
+  `startWithinMinutes` allows.
+- `agentPlugins.requireGuards` finds a setup that is wrong or outdated. An `agent-host` of a release
+  that does not know the setting compares nothing, so update it before you rely on the setting.
 - If you limit the memory of `agent-host`, count these programs, of all users.
 - When the run process restarts, its programs end, and the web process connects to them again.
 

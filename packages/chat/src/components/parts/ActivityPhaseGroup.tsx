@@ -36,6 +36,7 @@ import { useKeptFocus } from '../../react/parts/memory';
 import { mapAttachments } from '../../core/attachments';
 import { useMessagePartsHost } from '../../react/host';
 import useServerIcons from '../../react/parts/icons';
+import useToolLabels from '../../react/parts/labels';
 import StackedToolIcons from './StackedToolIcons';
 import PackageLivePhaseHeader from './phase/Live';
 import { HeaderActionSlotContext } from './slot';
@@ -158,10 +159,11 @@ function LivePhaseHeader({
   const language = useLanguage();
   const host = useMessagePartsHost();
   const { names: mcpServerNames, icons: mcpIconMap } = useServerIcons();
+  const findLabel = useToolLabels();
   const attachmentsById = useMemo(() => mapAttachments(attachments ?? []), [attachments]);
   const activity = useMemo(
-    () => getLiveActivity(parts, localize, mcpServerNames, attachmentsById, expanded),
-    [parts, localize, mcpServerNames, attachmentsById, expanded],
+    () => getLiveActivity(parts, localize, mcpServerNames, attachmentsById, expanded, findLabel),
+    [parts, localize, mcpServerNames, attachmentsById, expanded, findLabel],
   );
   /** A code card names its sandbox startup from events outside the content
    *  array. The row reads the same signal for its newest call, so the span
@@ -340,16 +342,19 @@ export default function ActivityPhaseGroup({
     failed: failedCount,
     empty: emptyCount,
     doubtful: doubtfulCount,
+    notRun: notRunCount,
     total: toolCount,
   } = useMemo(
     () =>
       outcomeParts == null
-        ? { failed: 0, empty: 0, doubtful: 0, total: 0 }
+        ? { failed: 0, empty: 0, doubtful: 0, notRun: 0, total: 0 }
         : summarizeSpan(outcomeParts, attachmentsById),
     [outcomeParts, attachmentsById],
   );
   const emptyNote =
     emptyCount > 0 ? localize('com_ui_n_actions_empty', { 0: String(emptyCount) }) : '';
+  const notRunNote =
+    notRunCount > 0 ? localize('com_ui_n_actions_not_run', { 0: String(notRunCount) }) : '';
   const doubtLabel =
     doubtfulCount > 0 ? localize('com_ui_rating_look_label', { 0: String(doubtfulCount) }) : '';
 
@@ -629,7 +634,9 @@ export default function ActivityPhaseGroup({
              *  the previous line, and `sr-only` text still counts toward a
              *  button's computed name. */
             aria-label={
-              showLiveHeader ? undefined : [label, emptyNote, doubtLabel].filter(Boolean).join(', ')
+              showLiveHeader
+                ? undefined
+                : [label, emptyNote, notRunNote, doubtLabel].filter(Boolean).join(', ')
             }
             /** Unresolved ids are skipped, so one list covers a row with no
              *  multiplier, no outcome note and no doubt as well as a row with all. */
@@ -663,6 +670,7 @@ export default function ActivityPhaseGroup({
                 </RailGlyph>
                 <PhaseLabel text={label} animate={smoothStreaming} />
                 {emptyNote && <QuietNote>{emptyNote}</QuietNote>}
+                {notRunNote && <QuietNote>{notRunNote}</QuietNote>}
               </>
             )}
             {doubtfulCount > 0 && <DoubtCount id={doubtId} count={doubtfulCount} />}
