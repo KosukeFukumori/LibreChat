@@ -6,6 +6,7 @@ import type {
   BalanceDisplay,
   EModelEndpoint,
   TFile,
+  TMessage,
   TAttachment,
   SearchResultData,
   ToolCallPartParams,
@@ -20,6 +21,7 @@ import type { PluggableList } from 'unified';
 import type { ArtifactWriting, LibraryArtifact, SavedArtifacts } from '../core/parts/exhibit';
 import type { ErrorEnvironment, ErrorSource } from '../core/errors';
 import type { CurrencyConfig } from '../core/usage/format';
+import type { ToolLabel } from '../core/parts/toolLabels';
 import type { ApprovalResumeHost } from './approval';
 import type { AskCardMode } from './parts/ask';
 import type { PtcTrace } from '../core/ptc';
@@ -143,6 +145,13 @@ export type ToolCallChrome = {
   mcpIconUrl: (serverName: string) => string | undefined;
   /** Display name (title) for an MCP server, when the catalog has one. */
   mcpServerTitle?: (serverName: string) => string | undefined;
+  /** Words for a tool of an MCP server, said in its row instead of the tool's own name. A tool it
+   *  returns nothing for keeps its name. Pass the same function on each render. */
+  toolLabel?: (
+    toolName: string,
+    serverName: string,
+    localize: ToolCallLocalize,
+  ) => ToolLabel | undefined;
   bindMCPOAuth: (serverName: string) => Promise<unknown>;
   bindActionOAuth: (actionId: string) => Promise<unknown>;
   /** Opens a URL in a new tab. Called synchronously inside the sign-in click. */
@@ -278,6 +287,8 @@ export type ErrorActionsProps = {
   text: string;
   /** The failed message, when the caller has it; an error part reads it from its context. */
   messageId?: string;
+  /** The refused user turn when the error sits on the held-send card rather than in `messages`. */
+  failedTurn?: TMessage;
 };
 
 /** The host's panel for artifacts of the library, as the rows that open it drive it. */

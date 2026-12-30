@@ -30,7 +30,6 @@ import type {
   ScheduleMCPWait,
 } from '~/types/schedule';
 import type { TriggerRunReservation, TriggerRunClaim, ScheduleRunRef } from '~/types/triggerRun';
-import type { DuplicateKeyError } from './triggerRun';
 import type { IMessage } from '~/types/message';
 import {
   createFixedScheduleHold,
@@ -45,6 +44,7 @@ import {
 } from './triggerRun';
 import { getTenantId, getUserId, SYSTEM_TENANT_ID, tenantStorage } from '~/config/tenantContext';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { duplicateKeyFields } from '~/utils/duplicateKey';
 import { createIndexesWithRetry } from '~/utils/retry';
 import { holdFiles, holdScope } from './fileHolds';
 import { unchangedRunGrant } from './runGrant';
@@ -84,12 +84,8 @@ const TERMINAL_CARD_STATUSES = [
 
 /** A duplicate-key error whose conflict is one of the cap indexes, per user or per chat. */
 function isSlotConflict(error: unknown): boolean {
-  const err = error as DuplicateKeyError;
-  return (
-    err?.code === DUPLICATE_KEY &&
-    err.keyPattern != null &&
-    ('slot' in err.keyPattern || 'origin.place' in err.keyPattern)
-  );
+  const fields = duplicateKeyFields(error);
+  return fields != null && (fields.includes('slot') || fields.includes('origin.place'));
 }
 
 /** The lowest number no row holds, or null once `max` rows are there. */
@@ -111,10 +107,7 @@ const REARMED_AFTER_MS = 5 * 60_000;
 
 /** A duplicate-key error whose conflict is the per-user create-idempotency index. */
 function isClientRequestConflict(error: unknown): boolean {
-  const err = error as DuplicateKeyError;
-  return (
-    err?.code === DUPLICATE_KEY && err.keyPattern != null && 'clientRequestId' in err.keyPattern
-  );
+  return duplicateKeyFields(error)?.includes('clientRequestId') === true;
 }
 
 export interface ClaimDueScheduleParams {
@@ -1683,26 +1676,28 @@ export function createScheduleMethods(mongoose: typeof import('mongoose')): Sche
     // newer occurrence that raced in fails this branch and is preserved by the second.
     // DocumentDB rules out a conditional pipeline `$unset`, so this is a classic-operator
     // CAS branch rather than one update.
-    const cleared = await Schedule()
-      .findOneAndUpdate(
-        { ...filter, 'lastRun.status': 'requires_action' },
-        { ...mutation, $unset: { lastRun: 1, ...(unset ?? {}) } },
-        { returnDocument: 'after' },
-      )
-      .lean<ISchedule>();
+    const clearPause = () =>
+      Schedule()
+        .findOneAndUpdate(
+          { ...filter, 'lastRun.status': 'requires_action' },
+          { ...mutation, $unset: { lastRun: 1, ...(unset ?? {}) } },
+          { returnDocument: 'after' },
+        )
+        .lean<ISchedule>();
+    const cleared = await clearPause();
     if (cleared != null) {
       return cleared;
     }
-    // SECOND branch: no dead pause to clear (terminal history survives untouched), or the
-    // row is gone / a concurrent edit moved the revision — a null here is the true
-    // gone/conflict signal the caller distinguishes.
-    return Schedule()
+    // A run can project a pause without moving configRevision between these writes.
+    // Preserve terminal history, then retry the guarded clear once on a miss.
+    const edited = await Schedule()
       .findOneAndUpdate(
-        filter,
+        { ...filter, 'lastRun.status': { $ne: 'requires_action' } },
         { ...mutation, ...(unset ? { $unset: unset } : {}) },
         { returnDocument: 'after' },
       )
       .lean<ISchedule>();
+    return edited ?? clearPause();
   }
 
   async function updateScheduleWithSlot(

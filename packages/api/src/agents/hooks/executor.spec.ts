@@ -73,6 +73,19 @@ afterEach(async () => {
   await fs.promises.rm(path.dirname(pluginRoot), { recursive: true, force: true });
 });
 
+/** Every tool that runs commands or programs, as `Bash` stands for all of them. */
+const COMMAND_TOOLS = ['execute_code', 'bash_tool', 'run_tools_with_code', 'run_tools_with_bash'];
+const ANY_COMMAND_TOOL = /^\(\?:[a-z_]+(\|[a-z_]+){3}\)$/;
+
+/** Splits a translated matcher into the part that stands for `Bash` and the rest. */
+function readBash(translation: string | { matcher: string } | undefined) {
+  const matcher = typeof translation === 'object' ? translation.matcher : '';
+  const [group = ''] = /\(\?:[^)]*\)/.exec(matcher) ?? [];
+  expect(group).toMatch(ANY_COMMAND_TOOL);
+  expect(group.slice(3, -1).split('|').sort()).toEqual([...COMMAND_TOOLS].sort());
+  return matcher.replace(group, 'BASH');
+}
+
 describe('createCommandExecutor', () => {
   test('advertises the plan-time capabilities', () => {
     const executor = createCommandExecutor({ pluginRoot, pluginData });
@@ -89,16 +102,15 @@ describe('createCommandExecutor', () => {
 
   test('translates Claude tool aliases in matchers and payload names', () => {
     const executor = createCommandExecutor({ pluginRoot, pluginData });
-    expect(
-      executor.capabilities.translateMatcher?.({
-        sourceEvent: 'PreToolUse',
-        targetEvent: 'PreToolUse',
-        matcher: 'Bash|write_file',
-      }),
-    ).toEqual({
-      matcher: 'bash_tool|write_file',
+    const translation = executor.capabilities.translateMatcher?.({
+      sourceEvent: 'PreToolUse',
+      targetEvent: 'PreToolUse',
+      matcher: 'Bash|write_file',
+    });
+    expect(readBash(translation)).toBe('BASH|write_file');
+    expect(translation).toMatchObject({
       requiresToolNameTranslation: true,
-      translatedToolNames: ['bash_tool'],
+      translatedToolNames: expect.arrayContaining(COMMAND_TOOLS),
     });
     expect(
       executor.capabilities.toPluginToolName?.({
@@ -123,11 +135,7 @@ describe('createCommandExecutor', () => {
         targetEvent: 'PreToolUse',
         matcher,
       });
-    expect(translate('^Bash$')).toEqual({
-      matcher: '^bash_tool$',
-      requiresToolNameTranslation: true,
-      translatedToolNames: ['bash_tool'],
-    });
+    expect(readBash(translate('^Bash$'))).toBe('^BASH$');
     expect(translate('^(Write|Edit)$')).toEqual({
       matcher: '^(create_file|edit_file)$',
       requiresToolNameTranslation: true,
@@ -139,11 +147,7 @@ describe('createCommandExecutor', () => {
       'deploy-Bash-v2_action_example_com',
     );
     /** Regex metacharacters delimit aliases — runtime names never contain dots. */
-    expect(translate('^Bash.*$')).toEqual({
-      matcher: '^bash_tool.*$',
-      requiresToolNameTranslation: true,
-      translatedToolNames: ['bash_tool'],
-    });
+    expect(readBash(translate('^Bash.*$'))).toBe('^BASH.*$');
     expect(translate('[Bash]')).toBeUndefined();
     expect(translate('Bash\\d')).toBeUndefined();
     expect(translate('WebSearch')).toEqual({
@@ -198,6 +202,11 @@ describe('createCommandExecutor', () => {
       file_path: '/a.md',
     });
     expect(translate('bash_tool', { command: 'ls' })).toEqual({ command: 'ls' });
+    expect(translate('execute_code', { lang: 'py', code: 'print(1)' })).toEqual({
+      lang: 'py',
+      code: 'print(1)',
+      command: 'print(1)',
+    });
     expect(translate('my_mcp_tool', { path: '/a.md' })).toEqual({ path: '/a.md' });
   });
 
@@ -559,19 +568,20 @@ describe('createCommandExecutor', () => {
     const output = await execute(
       {
         type: 'command',
-        command: `printf '{"reason":"%s|%s|%s|%s|%s"}' "$PWD" "$PLUGIN_ROOT" "$PLUGIN_DATA" "$ALLOWED_TOKEN" "\${SECRET_TOKEN:-absent}"`,
+        command: `printf '{"reason":"%s|%s|%s|%s|%s|%s"}' "$TMPDIR" "$PWD" "$PLUGIN_ROOT" "$PLUGIN_DATA" "$ALLOWED_TOKEN" "\${SECRET_TOKEN:-absent}"`,
         allowedEnvVars: ['ALLOWED_TOKEN', 'PLUGIN_ROOT'],
       },
       {},
       {
         PATH: process.env.PATH,
+        TMPDIR: pluginData,
         ALLOWED_TOKEN: 'granted',
         SECRET_TOKEN: 's3cret',
         PLUGIN_ROOT: '/poisoned/by/host/env',
       },
     );
     expect(output).toEqual({
-      reason: `${pluginRoot}|${pluginRoot}|${pluginData}|granted|absent`,
+      reason: `${pluginData}|${pluginRoot}|${pluginRoot}|${pluginData}|granted|absent`,
     });
   });
 

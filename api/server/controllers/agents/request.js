@@ -123,6 +123,7 @@ const {
   readEventBinding,
   readChatTurnState,
   announceTurn,
+  getRunTicketId,
   updateChatTurnState,
   admitChatTurn,
   isConcurrencyExempt,
@@ -148,7 +149,12 @@ const {
   bindFixedScheduleJob,
   getFixedScheduleJob,
   saveConvo,
+  addPluginNotes,
+  claimSessionStart,
+  saveStartNotes,
   getMessages,
+  getFiles,
+  holdFiles,
   getConvo,
   getChatProjectGrant,
   getProjectFiles,
@@ -1850,7 +1856,25 @@ async function continueRequest({
     const responseModel = getAgentResponseModel(req, endpointOption);
     const executionContext = createTriggerExecutionContext(req);
     updateChatTurnState(req, { trigger: toMessageTrigger(executionContext, req) });
-    await admitChatTurn(req, { text, conversationId: effectiveConversationId });
+    const resumableRetention = resolveResumableRetention(req, createChatExpirationDate);
+    await admitChatTurn(
+      req,
+      {
+        text,
+        conversationId: effectiveConversationId,
+        isNew: isNewConvo || req.resolvedConversation === null,
+        retention: resumableRetention,
+      },
+      {
+        claimSessionStart,
+        saveStartNotes,
+        addPluginNotes,
+        getFiles,
+        holdFiles,
+        getMessages,
+        createChatExpirationDate,
+      },
+    );
     const preliminaryUserMessage = isCompaction
       ? projectCompactionAnchor({ messageId: parentMessageId, conversationId })
       : stampMessageTrigger(
@@ -1888,6 +1912,7 @@ async function continueRequest({
         idempotencyClaimToken: ownedIdempotencyClaim.claimToken,
       }),
       initialMetadata: {
+        runTicketId: getRunTicketId(),
         ...getPromptAnchorMetadata(req.config, anchor.createdAt),
         ...assistantBatchJob(req.config),
         messageHistoryRevision: req.resolvedConversation?.messageHistoryRevision,
@@ -1913,7 +1938,7 @@ async function continueRequest({
         ...getStartedCodeApproval(req),
         // Persist temporary-chat state so a HITL resume keeps the resumed response
         // non-persisted instead of trusting the resume request to re-send the flag.
-        ...resolveResumableRetention(req, createChatExpirationDate),
+        ...resumableRetention,
         ...(agentEventDelivery != null && {
           agentEventDeliveryKey: agentEventDelivery.deliveryKey,
           ...(internalDetachedCompletion == null
@@ -3843,9 +3868,8 @@ async function continueRequest({
       disposeClient(client);
     }
     await dispatch.finishInitialization(scheduleOwner(), occurrence, disconnectSnapshots, logger);
-    await releaseEventChildLease?.();
   } finally {
-    await dispatch.releaseForeground();
+    await dispatch.releaseForeground(releaseEventChildLease);
   }
 }
 

@@ -1,6 +1,7 @@
 import { UNSEEN_REPLY_WATERMARK } from 'librechat-data-provider';
 import type { TConversation, GroupedConversations } from 'librechat-data-provider';
 import type { ConversationGroupOptions } from '~/utils/convos';
+import type { ActiveJobsResponse } from '~/data-provider';
 import { isTemporaryConversation } from '~/utils/conversation';
 import { isConversationUnseen } from '~/utils/convos';
 
@@ -34,6 +35,11 @@ function newestFirst(a: TConversation, b: TConversation): number {
   return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
 }
 
+/** The chats that an answer is being written into, whether or not the page can follow its stream. */
+export function runningChats(jobs?: ActiveJobsResponse): Set<string> {
+  return new Set([...(jobs?.activeJobIds ?? []), ...Object.keys(jobs?.answering ?? {})]);
+}
+
 /** Running chats the grouped rows do not hold: chats filed in a project, pinned chats,
  *  which the date groups leave to their own section, and chats past the loaded pages. */
 export function unlistedRunningIds(
@@ -52,6 +58,15 @@ export function unlistedRunningIds(
     }
   }
   return unlisted.size === 0 ? noUnlistedIds : [...unlisted];
+}
+
+/** Tells the chats whose stream the page can follow from those that only API runs write into. */
+export function splitRunningIds(
+  ids: readonly string[],
+  jobs?: ActiveJobsResponse,
+): [followed: string[], answering: string[]] {
+  const followed = new Set(jobs?.activeJobIds);
+  return [ids.filter((id) => followed.has(id)), ids.filter((id) => !followed.has(id))];
 }
 
 /**

@@ -79,6 +79,8 @@ export const titleStreamUrl = (conversationId: string) =>
 /** Response type for active jobs query */
 export interface ActiveJobsResponse {
   activeJobIds: string[];
+  /** The chats that runs without a stream the page can follow write into, with their ids. */
+  answering?: Record<string, string[]>;
 }
 
 /** Module-level queue for title generation (survives re-renders).
@@ -567,11 +569,33 @@ export function useScheduledChat(conversationId: string | null): TScheduledChat 
   }).data;
 }
 
+/** Whether a run with no stream for the page writes into the chat, as the last answer listed it. */
+export function useIsAnswering(conversationId?: string | null): boolean {
+  const { data } = useQuery<ActiveJobsResponse, unknown, boolean>({
+    queryKey: [QueryKeys.activeJobs],
+    enabled: false,
+    select: (jobs) => conversationId != null && jobs.answering?.[conversationId] != null,
+  });
+  return data === true;
+}
+
+/** The run that writes into the chat. Of several, always the same one: they come in no order. */
+export function useAnsweringRun(conversationId?: string | null): string | undefined {
+  const { data } = useQuery<ActiveJobsResponse, unknown, string | null>({
+    queryKey: [QueryKeys.activeJobs],
+    enabled: false,
+    select: (jobs) =>
+      (conversationId != null && jobs.answering?.[conversationId]?.slice().sort().pop()) || null,
+  });
+  return data ?? undefined;
+}
+
 export function getActiveJobsRefetchInterval(
   data?: ActiveJobsResponse,
   expectsSuccessor = false,
 ): number | false {
-  if ((data?.activeJobIds?.length ?? 0) > 0) {
+  /** A run whose job has ended is still among `answering` while its answer is stored. */
+  if ((data?.activeJobIds?.length ?? 0) > 0 || Object.keys(data?.answering ?? {}).length > 0) {
     lastListedActiveJobsAt = Date.now();
     return ACTIVE_JOBS_POLL_MS;
   }

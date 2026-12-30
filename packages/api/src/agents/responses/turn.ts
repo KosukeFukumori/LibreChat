@@ -1,4 +1,5 @@
 import type { ResponseStageInput, ResponsePersistenceDependencies } from './foreground';
+import type { QuestionExecution } from '../remote/question';
 import type { ResponseExecutionRuntime } from './runtime';
 import type { ResponseFileWrites } from './files';
 import type { Response } from './types';
@@ -7,6 +8,7 @@ import {
   createResponsePersistence,
   stageResponseResult,
 } from './foreground';
+import { createEarlyQuestion } from '../remote/question';
 import { savedResponseFiles } from './files';
 
 type TurnSaved = Awaited<ReturnType<ReturnType<typeof createResponsePersistence>['saveOutput']>>;
@@ -19,6 +21,12 @@ interface TurnSources {
   fileWrites?: ResponseFileWrites;
 }
 
+type OpenInput = Omit<
+  ResponseStageInput,
+  'terminal' | 'response' | 'transport' | 'files' | 'asked' | 'onStored'
+> &
+  TurnSources;
+
 export interface ResponseTurn {
   hooks: Omit<
     ResponseExecutionRuntime['hooks'],
@@ -28,13 +36,16 @@ export interface ResponseTurn {
   beforeSettle: TurnTerminal['beforeSettle'];
   /** Call before the model runs: a run that is stopped or fails never gets to `stage`. */
   open(
-    input: Omit<ResponseStageInput, 'terminal' | 'response' | 'transport' | 'files' | 'onStored'> &
-      TurnSources & {
-        /** The answer as far as it is written. */
-        written: () => Response;
-      },
+    input: OpenInput & {
+      /** The answer as far as it is written. */
+      written: () => Response;
+      /** Told when a turn that `ask` stored ends without an answer. Must not throw. */
+      onUnanswered?: () => void;
+    },
     deps: ResponsePersistenceDependencies,
   ): void;
+  /** Stores what was asked. See `EarlyQuestion.store`. */
+  ask(execution: QuestionExecution, deps: ResponsePersistenceDependencies): void;
   stage(
     input: Omit<Parameters<typeof stageResponseTurn>[0], 'runtime' | 'terminal'>,
     deps: ResponsePersistenceDependencies,
@@ -52,22 +63,32 @@ export function createResponseTurn({
     ...options,
     completion: runtime.completion,
   });
+  let opened: { input: OpenInput; onUnanswered?: () => void } | undefined;
+  const question = createEarlyQuestion({ logger: options.logger, logPrefix: '[Responses API]' });
+  const asked = question.stored;
   return {
     hooks: {
       ...runtime.hooks,
       beforeSettle: terminal.beforeSettle,
-      afterSettle: terminal.afterSettle,
+      async afterSettle(execution, error) {
+        const { terminalOutcome: outcome } = execution;
+        if (asked() && (error != null || outcome === 'error' || outcome === 'aborted'))
+          opened?.onUnanswered?.();
+        return terminal.afterSettle(execution, error);
+      },
       onSettlementError: terminal.onSettlementError,
     },
     beforeSettle: terminal.beforeSettle,
     open(input, deps) {
-      const { fileWrites, agents, written, ...turn } = input;
+      const { fileWrites, agents, written, onUnanswered, ...turn } = input;
+      opened = { input: { ...turn, agents }, onUnanswered };
       let persistence: ReturnType<typeof createResponsePersistence> | undefined;
       /** Most runs end as they should and never ask for it. */
       const keep = () =>
         (persistence ??= createResponsePersistence(
           {
             ...turn,
+            asked,
             mcpIdentityRoots: turn.mcpIdentityRoots ?? agents,
             ...(fileWrites && {
               files: async () =>
@@ -87,11 +108,26 @@ export function createResponseTurn({
         },
       });
     },
+    ask(execution, deps) {
+      const stores = options.requestedStore === true || runtime.completion != null;
+      /** A resumed run stored it when it paused. */
+      if (!opened || !stores || runtime.hooks.resume) return;
+      const { agents, ...turn } = opened.input;
+      question.store(execution, async () => {
+        const persistence = createResponsePersistence(
+          { ...turn, mcpIdentityRoots: turn.mcpIdentityRoots ?? agents },
+          deps,
+        );
+        await persistence.saveConversation();
+        await persistence.saveInput();
+        return turn.messages.length > 0 ? turn.parentMessageId : undefined;
+      });
+    },
     stage(
       input: Omit<Parameters<typeof stageResponseTurn>[0], 'runtime' | 'terminal'>,
       deps: ResponsePersistenceDependencies,
     ) {
-      return stageResponseTurn({ ...input, runtime, terminal }, deps);
+      return stageResponseTurn({ ...input, asked, runtime, terminal }, deps);
     },
   };
 }

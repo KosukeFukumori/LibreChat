@@ -154,6 +154,9 @@ const ASK_USER_QUESTIONS_MARKER = 'E2E_ASK_USER_QUESTIONS:';
 const ASK_USER_LONG_QUESTIONS_MARKER = 'E2E_ASK_USER_LONG_QUESTIONS:';
 const RESUME_ICON_REPLY_MARKER = 'E2E_RESUME_ICON_REPLY:';
 const FORCED_ERROR_MARKER = 'E2E_FORCED_ERROR:';
+/** Fails only after a while, so messages can be queued behind a reply that will not succeed. */
+const LATE_ERROR_MARKER = 'E2E_LATE_ERROR:';
+const LATE_ERROR_DELAY_MS = 8_000;
 /** `<CODE>:<label>`: throws mid-stream the way LangChain classifies a provider failure, with a
  *  gateway's explanation after the status code (the `BARE` variant carries the status alone, the
  *  `LONG` one a multi-line explanation with a link, past a sentence's length). */
@@ -201,6 +204,10 @@ const UNWATCH_MARKER = 'E2E_UNWATCH:';
 const TOOL_APPROVAL_BATCH_MARKER = 'E2E_TOOL_APPROVAL_BATCH:';
 const TOOL_APPROVAL_RESTRICTED_MARKER = 'E2E_TOOL_APPROVAL_RESTRICTED:';
 const TOOL_APPROVAL_REWRITE_MARKER = 'E2E_TOOL_APPROVAL_REWRITE:';
+/** `E2E_TOOL_REFUSED:<label>` calls the approval probe in a way that a rule refuses unasked. */
+const TOOL_REFUSED_MARKER = 'E2E_TOOL_REFUSED:';
+/** `E2E_SUBAGENT_REFUSED:<childId>:<label>`: the same call, made by a child in the background. */
+const SUBAGENT_REFUSED_MARKER = 'E2E_SUBAGENT_REFUSED:';
 const DEFERRED_HITL_MARKER = 'E2E_DEFERRED_HITL:';
 const DEFERRED_OAUTH_MARKER = 'E2E_DEFERRED_OAUTH:';
 const SIGN_IN_TOOL_MARKER = 'E2E_SIGN_IN_TOOL:';
@@ -1016,6 +1023,15 @@ function replyResponses(text) {
     return {
       responses: [`E2E forced error prelude ${errorName}`],
       thrownError: `E2E forced stream error ${errorName}`,
+    };
+  }
+
+  const lateErrorName = getMarkerValue(text, LATE_ERROR_MARKER);
+  if (lateErrorName) {
+    return {
+      responses: [`E2E late error prelude ${lateErrorName}`],
+      thrownError: `E2E late stream error ${lateErrorName}`,
+      sleep: LATE_ERROR_DELAY_MS,
     };
   }
 
@@ -3403,6 +3419,34 @@ function approvalToolResponses(label, toolNames, review) {
   };
 }
 
+function subagentRefusedResponses(text) {
+  const [childId, label] = getMarkerValue(text, SUBAGENT_REFUSED_MARKER).split(':');
+  if (!childId || !label) {
+    return null;
+  }
+  const task = `${TOOL_REFUSED_MARKER}${label}`;
+  const id = `call_e2e_subagent_refused_${label}`;
+  return {
+    responses: [''],
+    overrideSubagentModel: true,
+    resolveInvocation: (messages) => {
+      if (getLatestUserText(messages).trim() === task) {
+        /** `toolNames` of the run are the parent's; the probe belongs to the child. */
+        const { toolCalls } = approvalToolResponses(label, new Set([APPROVAL_TOOL_NAME]), 'refuse');
+        const outcome = findLastToolMessage(messages, `${APPROVAL_TOOL_CALL_PREFIX}${label}`);
+        return outcome
+          ? { response: `E2E approval outcomes: ${getContentText(outcome.content)}` }
+          : { response: '', toolCalls };
+      }
+      if (findLastToolMessage(messages, id)) {
+        return { response: `E2E background child started ${label}` };
+      }
+      const args = { description: task, subagent_type: childId, run_in_background: true };
+      return { response: '', toolCalls: [{ id, name: 'subagent', args, type: 'tool_call' }] };
+    },
+  };
+}
+
 function batchApprovalToolResponses(label, toolNames) {
   if (!toolNames.has(APPROVAL_TOOL_NAME)) {
     return {
@@ -4672,6 +4716,16 @@ function resolveResponses({ graph, messages, text, toolNames, conversationId }) 
   const rewrittenApprovalLabel = getMarkerValue(text, TOOL_APPROVAL_REWRITE_MARKER);
   if (rewrittenApprovalLabel) {
     return approvalToolResponses(rewrittenApprovalLabel, toolNames, 'rewrite');
+  }
+
+  const subagentRefused = subagentRefusedResponses(text);
+  if (subagentRefused) {
+    return subagentRefused;
+  }
+
+  const refusedLabel = getMarkerValue(text, TOOL_REFUSED_MARKER);
+  if (refusedLabel) {
+    return approvalToolResponses(refusedLabel, toolNames, 'refuse');
   }
 
   const watch = watchResponses(text, graph);

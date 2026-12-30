@@ -21,6 +21,7 @@ import type {
   UpstreamTokenProviderResolver,
 } from '~/mcp/oauth/obo';
 import type { RunServerQuestion, RunServers, RunTokenQuestion } from '~/agents/host/context';
+import type { Redactor } from '~/agents/credentials/redact';
 import type { AuthIdentityContext } from '~/utils/identity';
 import type { FlowStateManager } from '~/flow/manager';
 import type { FlowState } from '~/flow/types';
@@ -33,6 +34,7 @@ import {
   MCPOAuthHandler,
   getMCPServerGeneration,
   getMCPOAuthLeaseId,
+  OBO_SETUP_HINT,
   OboTokenResolutionError,
   ReauthenticationRequiredError,
   resolveOboToken,
@@ -74,8 +76,10 @@ import {
   isFlowCancelled,
 } from '~/flow/manager';
 import { createLazyOboUpstreamTokenProvider, awaitOboOperation } from '~/mcp/oauth/obo';
-import { isStdioOptions, readProgramValues } from './program';
+import { isPersonal, isStdioOptions, readProgramValues } from './program';
+import { getServerSecrets } from '~/agents/credentials/server';
 import { IssuerError, getIssuerPolicy } from './oauth/issuer';
+import { createRedactor } from '~/agents/credentials/redact';
 import { refuseUnattendedOAuth } from './oauth/unattended';
 import { invokeOAuthStart } from './oauth/publication';
 import { getRunSecrets } from '~/agents/host/context';
@@ -138,6 +142,7 @@ export class MCPConnectionFactory {
   protected readonly cycles: t.BasicConnectionOptions['cycles'];
   protected readonly listingRefusals: t.BasicConnectionOptions['listingRefusals'];
   protected readonly operationLimits: t.BasicConnectionOptions['operationLimits'];
+  private readonly redact?: Redactor;
 
   // OAuth-related properties (only set when useOAuth is true)
   protected readonly userId?: string;
@@ -464,12 +469,11 @@ export class MCPConnectionFactory {
         if (!(error instanceof OboTokenResolutionError)) {
           throw error;
         }
-        oauthRequired = true;
-        shouldAttemptAuthenticatedDiscovery = false;
         logger.debug(
-          `${this.logPrefix} [Discovery] OBO token resolution failed, attempting unauthenticated tool listing`,
+          `${this.logPrefix} [Discovery] OBO token resolution failed; listing no tools`,
           error,
         );
+        return { tools: null, connection: null, oauthRequired: false, oauthUrl: null };
       }
     } else if (this.useOAuth) {
       /** The token flow is shared, and a refresh inside it may already be redeemed at the provider
@@ -509,6 +513,7 @@ export class MCPConnectionFactory {
         ...(this.capabilityProfile && { capabilityProfile: this.capabilityProfile }),
         ...(this.operationLimits && { operationLimits: this.operationLimits }),
         ...(this.startProgram && { startProgram: this.startProgram }),
+        ...(this.redact && { redact: this.redact }),
         ...(this.directBearerRecoveryEnabled && { directBearerRecoveryEnabled: true }),
       });
 
@@ -570,6 +575,13 @@ export class MCPConnectionFactory {
       await this.waitForDiscoveryRejection(rejectionRecorded);
       connection = null;
       oauthHandler = null;
+    }
+
+    /** Such a server is used only with the person's token. A list it gives to anybody is not theirs,
+     *  and there is no sign-in to the server itself that could be asked for instead. */
+    if (this.usesObo) {
+      logger.debug(`${this.logPrefix} [Discovery] No tools listed with the person's OBO token`);
+      return { tools: null, connection: null, oauthRequired: false, oauthUrl };
     }
 
     if (this.isDiscoveryCancelled()) {
@@ -714,6 +726,7 @@ export class MCPConnectionFactory {
       ...(this.capabilityProfile && { capabilityProfile: this.capabilityProfile }),
       ...(this.operationLimits && { operationLimits: this.operationLimits }),
       ...(this.startProgram && { startProgram: this.startProgram }),
+      ...(this.redact && { redact: this.redact }),
     });
 
     unauthConnection.on('oauthRequired', (event?: OAuthRequiredEvent) => {
@@ -778,7 +791,9 @@ export class MCPConnectionFactory {
       body: context?.requestBody,
       customUserVars: context?.customUserVars,
     });
-    return (server) => programs({ serverName, user, server, values });
+    const { env } = filled;
+    const personal = isPersonal(declared);
+    return (server) => programs({ serverName, user, server, env, personal, values });
   }
 
   protected constructor(
@@ -815,6 +830,12 @@ export class MCPConnectionFactory {
     this.cycles = basic.cycles;
     this.listingRefusals = basic.listingRefusals;
     this.operationLimits = basic.operationLimits;
+    const definition = this.serverDefinition as t.ParsedServerConfig;
+    const secrets =
+      definition.agentKey && options?.customUserVars
+        ? getServerSecrets(definition, options.customUserVars)
+        : [];
+    this.redact = secrets.length > 0 ? createRedactor(secrets) : undefined;
     this.connectionTimeout = options?.connectionTimeout;
     this.deadlineMs = options?.deadlineMs;
     this.refusalMaxAgeMs = options?.refusalMaxAgeMs;
@@ -928,6 +949,8 @@ export class MCPConnectionFactory {
       recoveryHint = 'Please retry.';
     } else if (error.reason === 'exchange_failed') {
       recoveryHint = 'Re-authenticate the user or verify the configured OBO scopes and retry.';
+    } else if (error.reason === 'setup_required') {
+      recoveryHint = OBO_SETUP_HINT;
     } else if (error.reason === 'missing_upstream_provider') {
       recoveryHint = 'Configure a renewable upstream credential provider before retrying.';
     }
@@ -973,6 +996,7 @@ export class MCPConnectionFactory {
       ...(this.capabilityProfile && { capabilityProfile: this.capabilityProfile }),
       ...(this.operationLimits && { operationLimits: this.operationLimits }),
       ...(this.startProgram && { startProgram: this.startProgram }),
+      ...(this.redact && { redact: this.redact }),
       ...(this.directBearerRecoveryEnabled && {
         directBearerRecoveryEnabled: true,
       }),

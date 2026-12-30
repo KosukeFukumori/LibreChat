@@ -92,6 +92,9 @@ const REDACTED = {
 /** MCP servers that a person signs in to. */
 const SIGNED_IN = new Set(['locked', 'renewed']);
 
+/** Computers that a person connects, and whether a command on one needs an approval. */
+export const MACHINES = { open: 'allow', strict: 'ask' } as const;
+
 /** Agents of this runtime answer on another system. */
 export const PARTNER = 'partner';
 
@@ -103,9 +106,12 @@ export function createConfig(
     partner?: string;
     identity?: { issuer: string };
     service?: { issuer: string };
+    machine?: string;
   },
   {
     approvalSeconds,
+    runEndMs,
+    liveChars,
     audited,
     limited,
     filtered,
@@ -113,6 +119,7 @@ export function createConfig(
     redacted,
     fixed,
     slack,
+    discord,
     delegated,
     exhibits,
     signIn,
@@ -127,8 +134,11 @@ export function createConfig(
     stored,
     holds,
     granted,
+    guarded,
     rare,
+    asking,
     bounded,
+    personal,
     priced,
     programs,
   }: Setup,
@@ -180,7 +190,12 @@ export function createConfig(
     /* And more in a minute than a person may. */
     ...(shown && { rateLimits: { fileUploads: { ipMax: 10_000, userMax: 10_000 } } }),
     ...(limited && { balance: { enabled: true, startBalance: 10_000_000 } }),
-    ...(bounded && { memory: { personalize: true } }),
+    ...(bounded && {
+      memory: {
+        personalize: true,
+        ...(personal && { agent: { enabled: true, provider: PROVIDER, model: MODELS.other } }),
+      },
+    }),
     ...(filtered && {
       memory: { personalize: true },
       filters: {
@@ -196,6 +211,14 @@ export function createConfig(
             customPatterns: [{ id: 'golden', label: 'unwanted word', regex: UNWANTED }],
           },
         },
+        ...(asking && {
+          toolArguments: {
+            pii: {
+              starterPatterns: [],
+              customPatterns: [{ id: 'golden', label: 'blocked word', regex: BLOCKED }],
+            },
+          },
+        }),
       },
     }),
     ...(reported && { filters: createReported() }),
@@ -224,6 +247,7 @@ export function createConfig(
     mcpServers: {
       ...(programs && createPrograms(programs)),
       plain: server('plain'),
+      ...(asking && { asking: { ...server('asking'), protocol: 'auto' } }),
       /* Nothing answers here; abort retry backoff quickly instead of waiting 6s per connect. */
       gone: server('gone', undefined, 500),
       /* Local mock answers in a few ms (or after a 300ms hold); fail fast when marked down. */
@@ -277,13 +301,26 @@ export function createConfig(
         },
       }),
     },
+    ...(guarded && { agentPlugins: { requireGuards: true } }),
     endpoints: {
       ...(stored && { allowedAddresses: [new URL(urls.provider).host] }),
       agents: {
         ...(runHost && { host: runHost }),
         ...(holds && { redisGenerationLease: { startWithinMs: 75_000 } }),
         ...((granted || bounded) && { events: { enabled: true } }),
-        ...(slack && { channels: { enabled: true } }),
+        ...(slack && {
+          channels: { enabled: true, ...(slack === 'webhook' && { transport: 'webhook' }) },
+        }),
+        ...(discord && {
+          channels: {
+            enabled: true,
+            discord: {
+              enabled: true,
+              gateway: { enabled: true },
+              worker: { placement: 'external' },
+            },
+          },
+        }),
         capabilities: [
           'deferred_tools',
           'subagents',
@@ -298,7 +335,8 @@ export function createConfig(
           'skills',
           ...(labelled ? ['tool_intents'] : []),
           ...(filtered || bounded ? ['memory'] : []),
-          ...(code ? ['execute_code'] : []),
+          ...(code || personal ? ['execute_code'] : []),
+          ...(personal ? ['stateful_code_sessions'] : []),
           ...(rare || bounded ? ['agent_builder'] : []),
           ...(bounded ? ['schedule'] : []),
         ],
@@ -316,6 +354,23 @@ export function createConfig(
           sessionReads: true,
         }),
         fileSharing: { enabled: true },
+        ...(urls.machine && {
+          statefulCodeSessions: {
+            allowedEnvironments: ['conversation'],
+            environments: Object.entries(MACHINES).map(([id, commands]) => ({
+              id,
+              name: id,
+              type: 'attached',
+              baseURL: urls.machine,
+              ...(id === 'open' && { default: true }),
+              owner: 'deployment',
+              pairing: { workerId: id, tokenEnv: 'GOLDEN_MACHINE_TOKEN' },
+              configSchema: {
+                permissions: { commandExecution: { allowed: ['allow', 'ask'], default: commands } },
+              },
+            })),
+          },
+        }),
         ...(urls.partner && {
           sdkRuntimes: {
             [PARTNER]: {
@@ -328,6 +383,8 @@ export function createConfig(
         ...(stable && { promptCache: { stableContext: true } }),
         ...(timed && { promptMessageTimestamps: true }),
         ...(approvalSeconds && { checkpointer: { ttl: approvalSeconds } }),
+        ...(liveChars != null && { liveAnswer: { maxRunChars: liveChars } }),
+        ...(runEndMs != null && { backgroundTasks: { runEndWaitMs: runEndMs } }),
         remoteApi: {
           background: { enabled: true },
           a2a: { enabled: true },
@@ -349,6 +406,10 @@ export function createConfig(
           /* The name that `127.0.0.1` has in the tools of an action. */
           ...(stored && { deny: ['deniedStock_action_MTI3LjAuMC'] }),
           ...(rare && { agentModes: true, allow: ['create_agent', 'update_agent'] }),
+          ...(bounded && {
+            deny: ['mcp:parented:ec*'],
+            hooks: [{ module: path.join(import.meta.dirname, 'rule.cjs') }],
+          }),
           ...(hook && {
             hooks: [
               {

@@ -1,9 +1,10 @@
-import { useRef, useEffect } from 'react';
+import { useRef, useEffect, useCallback } from 'react';
 import { QueryKeys, dataService } from 'librechat-data-provider';
 import { useQueryClient, replaceEqualDeep } from '@tanstack/react-query';
 import type { TConversation, ConversationListParams } from 'librechat-data-provider';
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
 import type { ConversationCursorData } from '~/utils/convos';
+import type { ActiveJobsResponse } from '~/data-provider';
 import {
   isNotFoundError,
   findConvoInAllQueries,
@@ -11,7 +12,9 @@ import {
   isConvoInAggregateCaches,
 } from '~/utils';
 import { REPLY_NOTIFICATION_DEFAULTS, useReplyAlertPreferences } from './replyNotificationSettings';
+import { runningChats } from '~/components/Conversations/running';
 import { useActiveJobs } from '~/data-provider';
+import useNoticeRuns from './notice';
 
 /**
  * Timestamps are the only thing worth taking from a fresher copy; everything else in the row is
@@ -123,13 +126,15 @@ const reconcileFirstPage = (
   return pagesChanged || pageParamsChanged ? { ...current, pages, pageParams } : current;
 };
 
+const discoveryKey = [QueryKeys.allConversations, { isArchived: false, replyDiscovery: true }];
+
 const discoverReplies = (
   queryClient: QueryClient,
   discovered: readonly string[] = [],
   limit: number = REPLY_NOTIFICATION_DEFAULTS.pollLimit,
 ) =>
   queryClient.fetchInfiniteQuery({
-    queryKey: [QueryKeys.allConversations, { isArchived: false, replyDiscovery: true }],
+    queryKey: discoveryKey,
     meta: { replyDiscovery: discovered },
     queryFn: () => dataService.listConversations({ isArchived: false, limit }),
     getNextPageParam: () => undefined,
@@ -393,12 +398,53 @@ const mergeTimestamps = async (
 };
 
 /**
+ * One key can start any number of API runs at once, so their chats cost at most one refresh of the
+ * lists for each active-jobs answer, instead of a request each: `batch` holds those that ended
+ * together, and `isNew` says that one began in a chat no list holds yet. The open chat, and one that
+ * ends alone, are read like any other.
+ */
+const findApiChats = (
+  queryClient: QueryClient,
+  previous: ActiveJobsResponse,
+  current: ActiveJobsResponse,
+  ended: readonly string[],
+): { batch: string[]; isNew: boolean } => {
+  const cache = queryClient.getQueryCache();
+  const isOpen = (id: string) =>
+    (cache.find([QueryKeys.messages, id])?.getObserversCount() ?? 0) > 0;
+  const batch = ended.filter((id) => previous.answering?.[id] != null && !isOpen(id));
+  return {
+    batch: batch.length > 1 ? batch : [],
+    isNew: Object.keys(current.answering ?? {}).some(
+      (id) => previous.answering?.[id] == null && !isConvoInAggregateCaches(queryClient, id),
+    ),
+  };
+};
+
+type SeenRows = ReadonlyMap<string, TConversation['updatedAt']>;
+
+/**
+ * Whether a chat has moved since `seen`, and not by a reply, which sets both stamps to one time. A
+ * question that was asked elsewhere does that as soon as it is stored, so an answer may be on its
+ * way.
+ */
+const hasNewQuestion = (seen: SeenRows, rows: readonly TConversation[]): boolean =>
+  rows.some(
+    ({ conversationId, updatedAt, lastResponseAt }) =>
+      updatedAt !== lastResponseAt && updatedAt !== seen.get(conversationId ?? ''),
+  );
+
+/**
  * Notices replies that finish without this tab holding the stream.
  *
  * `finalHandler` covers the tab that is sitting on the conversation, but navigating elsewhere
  * closes the SSE connection by design, and a run started on another device was never attached
  * here at all. Both cases feed the same unseen pipeline once the timestamps reach the cache, so
  * this hook only has to get them there.
+ *
+ * No timer asks for the running jobs while none is known. A run that begins elsewhere is noticed
+ * when the person moves the pointer or types (`useNoticeRuns`), or by its question, in the lists
+ * that the timers below read anyway, and only then are the jobs asked for.
  *
  * Two paths, because one signal cannot cover both cheaply:
  *
@@ -425,7 +471,8 @@ export default function useReplyWatcher() {
     focusedRefreshMs,
   } = useReplyAlertPreferences();
   const { data: activeJobsData } = useActiveJobs();
-  const activeJobIds = activeJobsData?.activeJobIds;
+  /* As often at most as a page in the background reads its list. */
+  useNoticeRuns(pollIntervalMs);
   /** A completion fetch can outlive the watcher. Signing out or switching accounts unmounts
    *  it, and a response for the previous session must not write into the caches the next
    *  one reads. Tracked on unmount rather than in the jobs effect's cleanup: that effect
@@ -438,7 +485,7 @@ export default function useReplyWatcher() {
       mountedRef.current = false;
     };
   }, []);
-  const runningRef = useRef<Set<string> | null>(null);
+  const jobsRef = useRef<ActiveJobsResponse | null>(null);
   /** Reply stamps whose list refetch has already been attempted for a conversation no cache
    *  knows, keyed by id. Keyed on the stamp rather than the id alone so a later reply to the
    *  same conversation earns a fresh attempt, while repeated polls carrying the same reply do
@@ -446,23 +493,52 @@ export default function useReplyWatcher() {
   const unknownIdsRef = useRef<Map<string, string>>(new Map());
   /** Reply stamps whose aggregate-cache reveal has already succeeded; see `mergeTimestamps`. */
   const aggregateRevealedRef = useRef<Map<string, string>>(new Map());
+  /** The newest chats as a timer last read them; see `hasNewQuestion`. */
+  const seenRowsRef = useRef<SeenRows>(new Map());
+  const findRuns = useCallback(
+    async (rows: readonly TConversation[]) => {
+      if (hasNewQuestion(seenRowsRef.current, rows)) {
+        try {
+          await queryClient.invalidateQueries([QueryKeys.activeJobs], {}, { throwOnError: true });
+        } catch {
+          /* The question stays unseen, so the next round of a timer asks again. */
+          return;
+        }
+      }
+      seenRowsRef.current = new Map(
+        rows.map(({ conversationId, updatedAt }) => [conversationId ?? '', updatedAt]),
+      );
+    },
+    [queryClient],
+  );
 
   useEffect(() => {
     /* `useActiveJobs` does not retry: a failed poll reads as no information, not as
        every running job having finished. */
-    if (activeJobIds === undefined) {
+    if (activeJobsData?.activeJobIds === undefined) {
       return;
     }
-    const running = new Set(activeJobIds);
-    const previous = runningRef.current;
-    runningRef.current = running;
+    const running = runningChats(activeJobsData);
+    const previous = jobsRef.current;
+    jobsRef.current = activeJobsData;
 
     if (previous === null) {
       return;
     }
 
-    for (const conversationId of previous) {
-      if (running.has(conversationId)) {
+    const ended = [...runningChats(previous)].filter((id) => !running.has(id));
+    const { batch, isNew } = findApiChats(queryClient, previous, activeJobsData, ended);
+    if (batch.length > 0 || isNew) {
+      batch.forEach((id) => queryClient.invalidateQueries([QueryKeys.messages, id]));
+      refreshConversationLists(queryClient, batch).catch(() => {
+        if (mountedRef.current) {
+          queryClient.invalidateQueries([QueryKeys.allConversations]);
+        }
+      });
+    }
+
+    for (const conversationId of ended) {
+      if (batch.includes(conversationId)) {
         continue;
       }
       /* Successive jobs can keep the same conversation continuously active. A stamp delivered
@@ -496,7 +572,7 @@ export default function useReplyWatcher() {
           queryClient.invalidateQueries([QueryKeys.allConversations]);
         });
     }
-  }, [activeJobIds, queryClient]);
+  }, [activeJobsData, queryClient]);
 
   useEffect(() => {
     const cache = queryClient.getQueryCache();
@@ -523,11 +599,18 @@ export default function useReplyWatcher() {
        page, so a lowered limit cannot starve the unseen count behind a filtered list. */
     const timer = window.setInterval(() => {
       if (document.hasFocus()) {
-        void refreshConversationLists(queryClient, []).catch(() => {});
+        void refreshConversationLists(queryClient, [])
+          .then(() => {
+            const newest = queryClient.getQueryData<ConversationPages>(discoveryKey)?.pages[0];
+            if (mountedRef.current && newest) {
+              void findRuns(newest.conversations);
+            }
+          })
+          .catch(() => {});
       }
     }, focusedRefreshMs);
     return () => window.clearInterval(timer);
-  }, [queryClient, focusedRefreshMs]);
+  }, [queryClient, focusedRefreshMs, findRuns]);
 
   useEffect(() => {
     if (!notificationsEnabled && !soundEnabled && !badgeEnabled) {
@@ -560,6 +643,7 @@ export default function useReplyWatcher() {
         if (!isCurrent()) {
           return;
         }
+        void findRuns(conversations);
         const merge = (convo: Partial<TConversation>) =>
           mergeTimestamps(queryClient, convo, aggregateRevealedRef.current, false, isCurrent);
         const pending: Promise<void>[] = [];
@@ -628,5 +712,13 @@ export default function useReplyWatcher() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [notificationsEnabled, soundEnabled, badgeEnabled, pollLimit, pollIntervalMs, queryClient]);
+  }, [
+    notificationsEnabled,
+    soundEnabled,
+    badgeEnabled,
+    pollLimit,
+    pollIntervalMs,
+    queryClient,
+    findRuns,
+  ]);
 }

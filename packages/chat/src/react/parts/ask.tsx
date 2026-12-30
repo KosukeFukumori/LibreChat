@@ -1,8 +1,11 @@
-import { createContext, useContext } from 'react';
+import { createContext, useContext, useMemo, useRef } from 'react';
 import { atom } from 'jotai';
+import { replaceEqualDeep } from '@tanstack/react-query';
 import type { TranslationKeys } from '@librechat/client';
+import type { TMessage } from 'librechat-data-provider';
+import type { Context, ReactNode } from 'react';
 import type { PrimitiveAtom } from 'jotai';
-import type { ReactNode } from 'react';
+import { collectLiveAskToolCallIds } from '../../core/parts/questions';
 
 /**
  * Action ids the user moved into the composer popover. A question starts in the chat card, where
@@ -48,10 +51,18 @@ export type AskCardMode = {
 };
 
 /**
- * Submission lifecycle shared by composer and message-content surfaces. `error` and `balance`
- * (refused because the user's balance is empty) leave the action open to another try.
+ * Submission lifecycle shared by composer and message-content surfaces. `error`, `balance`
+ * (refused because the user's balance is empty) and `unavailable` (nothing could run the agent)
+ * leave the action open to another try.
  */
-export type AskAnswerStatus = 'idle' | 'submitting' | 'submitted' | 'expired' | 'error' | 'balance';
+export type AskAnswerStatus =
+  | 'idle'
+  | 'submitting'
+  | 'submitted'
+  | 'expired'
+  | 'error'
+  | 'balance'
+  | 'unavailable';
 
 /** What a card says once its submission failed, where `error` is the card's own text for it. */
 export function getSubmitFailure(
@@ -60,6 +71,7 @@ export function getSubmitFailure(
 ): TranslationKeys | undefined {
   if (status === 'expired') return 'com_ui_approval_expired';
   if (status === 'balance') return 'com_error_token_balance_hidden';
+  if (status === 'unavailable') return 'com_ui_approval_not_sent';
   return status === 'error' ? error : undefined;
 }
 export const askSubmitStatusAtom: PrimitiveAtom<Record<string, AskAnswerStatus>> = atom<
@@ -81,8 +93,12 @@ export type AskAnswerSubmit = (
 
 const AskAnswerHostContext = createContext(false);
 
-/** No live pause. A card outside the host stays visible rather than hiding itself. */
-const LiveAskPausesContext = createContext<LiveAskPauses | null>(null);
+/**
+ * No live pause. A card outside the host stays visible rather than hiding itself. A list that
+ * draws its messages itself provides the pauses found in them here, over the host's.
+ */
+export const LiveAskPausesContext: Context<LiveAskPauses | null> =
+  createContext<LiveAskPauses | null>(null);
 
 export function AskAnswerHostProvider({
   saveDrafts,
@@ -113,4 +129,21 @@ export function useAskAnswerHost(): boolean {
 /** The host's live pauses, or none outside a provider. */
 export function useLiveAskPauses(): LiveAskPauses | null {
   return useContext(LiveAskPausesContext);
+}
+
+const noPauses: LiveAskPauses = { ids: [], hasUnattributed: false };
+
+/**
+ * The live pauses in the messages a list draws, for the list to provide over the host's, which
+ * may be told of a change a moment later, or read another conversation: the list would then draw
+ * a question twice. A hook, as the list draws every frame of a reply: a component around it would
+ * be drawn with each.
+ */
+export function useDrawnAskPauses(messages: TMessage[] | null): LiveAskPauses {
+  /** Kept while its content is the same, so a frame of a reply redraws no progress card. */
+  const previous = useRef(noPauses);
+  return useMemo(() => {
+    previous.current = replaceEqualDeep(previous.current, collectLiveAskToolCallIds(messages));
+    return previous.current;
+  }, [messages]);
 }

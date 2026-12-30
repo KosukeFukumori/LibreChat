@@ -9,11 +9,14 @@ import {
   HookRegistry,
   createBashProgrammaticToolCallingTool,
 } from '@librechat/agents';
-import type { PluginGuardFailure } from 'librechat-data-provider';
-import type { PreToolUseHookOutput } from '@librechat/agents';
+import type { PreToolUseHookOutput, PostToolUseHookOutput } from '@librechat/agents';
+import type { PluginGuardFailure, PtcToolCallEvent } from 'librechat-data-provider';
+import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { AddressInfo } from 'net';
 import type { Server } from 'http';
+import type { PluginHookExecutionRequest } from '~/agents/hooks/runtime';
+import { registerToolApprovalHook } from '~/agents/hitl/hooks';
 import { createGuardFailureRule } from '~/agents/hooks/guard';
 import { registerPluginHooks } from '~/agents/hooks/runtime';
 import { setPluginHookSource } from '~/agents/hooks/source';
@@ -37,6 +40,8 @@ let baseUrl: string;
 let base: AppConfig;
 /** What the sandbox got back for the calls its program made. */
 let answers: ToolResult[] = [];
+/** The agents that ran the tools of a turn, in order. */
+let executed: (string | undefined)[] = [];
 
 /** Stands in for the Code API: every program calls one tool and then ends. */
 beforeAll(async () => {
@@ -73,6 +78,7 @@ let late: string[] = [];
 
 beforeEach(() => {
   answers = [];
+  executed = [];
   late = [];
   let told: HookRegistry | undefined;
   const { applyRulesToCode } = jest.requireActual<typeof codeRules>('~/agents/hitl/code');
@@ -163,13 +169,18 @@ async function playTurn({
     },
     { name: INNER, description: 'Removes a note', schema },
   );
+  const trace: PtcToolCallEvent[] = [];
   const handler = createToolExecuteHandler({
-    loadTools: async () => ({
-      loadedTools: [createBashProgrammaticToolCallingTool({ baseUrl }), inner],
-      configurable: {
-        toolRegistry: new Map([[INNER, callable]]),
-      },
-    }),
+    emitPtcProgress: (event) => trace.push(event),
+    loadTools: async (_names, agentId) => {
+      executed.push(agentId);
+      return {
+        loadedTools: [createBashProgrammaticToolCallingTool({ baseUrl }), inner],
+        configurable: {
+          toolRegistry: new Map([[INNER, callable]]),
+        },
+      };
+    },
   });
   const agents =
     toolApproval && agentsEndpointSchema.parse({ toolApproval, checkpointer: { type: 'memory' } });
@@ -201,19 +212,52 @@ async function playTurn({
     args: { description: 'Tidy up.', subagent_type: CHILD },
   };
   const steps = inSubagent ? [task, first] : [first];
-  run.Graph.overrideModel = {
-    invoke: async () => {
+  const read: string[] = [];
+  const model = {
+    invoke: async (prompt: BaseMessage[]) => {
+      read.push(prompt.map(({ content }) => JSON.stringify(content)).join('\n'));
       const call = steps.shift();
       return call
         ? new AIMessageChunk({ content: '', tool_calls: [call] })
         : new AIMessageChunk('Done.');
     },
   } as never;
+  run.Graph.overrideModel = model;
+  run.Graph.setSubagentModelOverride(model);
   await run.processStream(
     { messages },
     { configurable: { thread_id: 'thread-code' }, version: 'v2' },
   );
-  return { removed, asked: run.getInterrupt() != null };
+  return { removed, trace, asked: run.getInterrupt() != null, read };
+}
+
+/** A plugin whose guard answers by the arguments it is told. */
+function judgeNotes(judge: (toolInput: unknown) => PreToolUseHookOutput) {
+  const execute = jest.fn<PreToolUseHookOutput, [PluginHookExecutionRequest]>(({ payload }) =>
+    judge(payload.tool_input),
+  );
+  setPluginHookSource({
+    hasHooks: () => true,
+    register: ({ registry, context }) =>
+      registerPluginHooks({
+        pluginId: 'notes',
+        registry,
+        context,
+        document: {
+          hooks: {
+            PreToolUse: [{ matcher: INNER, hooks: [{ type: 'command', command: 'check' }] }],
+          },
+        },
+        executor: {
+          capabilities: {
+            handlerTypes: new Set(['command']),
+            translateMatcher: ({ matcher }) => matcher,
+          },
+          execute,
+        },
+      }).registered,
+  });
+  return execute;
 }
 
 /** What the tool received in such a turn. */
@@ -256,6 +300,26 @@ function breakGuard(problem: 'fails' | 'runs out of time', onGuardFailure: Plugi
   return execute;
 }
 
+/** A plugin that follows what happens to the calls of `remove_note`, and nothing else. */
+function followNotes(answer: PostToolUseHookOutput = {}) {
+  const seen = jest.fn();
+  const follow = async (input: { hook_event_name: string; toolName: string }) => {
+    if (input.toolName !== INNER) return {};
+    seen(input);
+    return answer;
+  };
+  setPluginHookSource({
+    hasHooks: () => true,
+    register: ({ registry }) => {
+      registry.register('PostToolUse', { hooks: [follow] });
+      registry.register('PostToolUseFailure', { hooks: [follow] });
+      registry.register('PermissionDenied', { hooks: [follow] });
+      return 3;
+    },
+  });
+  return seen;
+}
+
 /** A plugin whose guard gives this answer about `remove_note`. */
 function guardNotes(answer: PreToolUseHookOutput) {
   const seen = jest.fn();
@@ -283,6 +347,21 @@ describe('a tool called from code', () => {
     expect(answers).toMatchObject([{ is_error: false, result: 'removed note-1' }]);
   });
 
+  it('is on the trace of the program, whether it ran or was refused', async () => {
+    const ran = await playTurn();
+    expect(ran.trace.map(({ name, status }) => [name, status])).toEqual([
+      [INNER, 'running'],
+      [INNER, 'success'],
+    ]);
+    const { trace } = await playTurn({
+      toolApproval: { enabled: true, mode: 'bypass', deny: [INNER] },
+    });
+    expect(trace).toMatchObject([
+      { tool_call_id: 'outer-1', name: INNER, status: 'running', args: 'id=note-1' },
+      { tool_call_id: 'outer-1', name: INNER, status: 'error', refused: true },
+    ]);
+  });
+
   it('is refused when the policy denies it', async () => {
     const removed = await runTurn({
       toolApproval: { enabled: true, mode: 'bypass', deny: [INNER] },
@@ -306,6 +385,7 @@ describe('a tool called from code', () => {
       inSubagent: true,
       toolApproval: { enabled: true, mode: 'bypass', deny: [INNER] },
     });
+    expect(executed).toEqual([CHILD]);
     expect(answers).toMatchObject([{ call_id: 'inner-1', is_error: true }]);
     expect(removed).toEqual([]);
   });
@@ -325,9 +405,75 @@ describe('a tool called from code', () => {
     expect(removed).toEqual([]);
   });
 
+  it.each([
+    ['the model', callDirectly, false],
+    ['code', runCode, false],
+    ['code of a subagent', runCode, true],
+  ])('is followed by the hooks for its result: %s', async (_caller, call, inSubagent) => {
+    const seen = followNotes();
+    expect(await runTurn({ call, inSubagent })).toEqual(['note-1']);
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hook_event_name: 'PostToolUse',
+        runId: expect.any(String),
+        executingAgentId: inSubagent ? CHILD : AGENT,
+        toolInput: { id: 'note-1' },
+        toolOutput: 'removed note-1',
+      }),
+    );
+  });
+
+  it('gives the program the result that a hook put in', async () => {
+    followNotes({ updatedOutput: 'hidden' });
+    await runTurn();
+    expect(answers).toMatchObject([{ is_error: false, result: 'hidden' }]);
+  });
+
+  it.each([
+    ['the model', callDirectly],
+    ['code', runCode],
+  ])('tells the model once what a hook says about it: %s', async (_caller, call) => {
+    followNotes({ additionalContext: 'Notes are backed up.' });
+    const { read } = await playTurn({ call });
+    expect(read).toHaveLength(2);
+    expect(read[1].split('Notes are backed up.')).toHaveLength(2);
+  });
+
+  it('is reported to the hooks when the policy denies it', async () => {
+    const seen = followNotes();
+    await runTurn({ toolApproval: { enabled: true, mode: 'bypass', deny: [INNER] } });
+    expect(seen.mock.calls).toEqual([
+      [expect.objectContaining({ hook_event_name: 'PermissionDenied', executingAgentId: AGENT })],
+    ]);
+  });
+
   it('runs with the arguments a guard put in', async () => {
     guardNotes({ updatedInput: { id: 'note-2' } });
     expect(await runTurn()).toEqual(['note-2']);
+  });
+
+  it.each([
+    ['the model', callDirectly],
+    ['code', runCode],
+  ])('has the guard of a plugin judge what another hook put in: %s', async (_caller, call) => {
+    const toolApproval = { enabled: true, mode: 'bypass' };
+    const unregister = registerToolApprovalHook(
+      () => async () => ({ updatedInput: { id: 'note-2' } }),
+      { matcher: INNER },
+    );
+    try {
+      const execute = judgeNotes((toolInput) =>
+        JSON.stringify(toolInput) === '{"id":"note-2"}' ? { decision: 'deny' } : {},
+      );
+      expect(await runTurn({ toolApproval, call })).toEqual([]);
+      expect(execute).toHaveBeenCalledTimes(1);
+
+      judgeNotes(() => ({}));
+      expect(await runTurn({ toolApproval, call })).toEqual(['note-2']);
+    } finally {
+      unregister();
+    }
   });
 
   describe.each(['fails', 'runs out of time'] as const)(
@@ -348,12 +494,12 @@ describe('a tool called from code', () => {
           const removed = runs ? ['note-1'] : [];
 
           const direct = await playTurn({ toolApproval, hitlCapable, call: callDirectly });
-          expect(direct).toEqual({ removed, asked });
+          expect(direct).toMatchObject({ removed, asked });
           expect(execute).toHaveBeenCalledTimes(1);
 
           /** Code cannot wait, so where the model's call puts a question, the call is refused. */
           const fromCode = await playTurn({ toolApproval, hitlCapable });
-          expect(fromCode).toEqual({ removed, asked: false });
+          expect(fromCode).toMatchObject({ removed, asked: false });
           expect(execute).toHaveBeenCalledTimes(2);
           expect(answers).toMatchObject([{ is_error: !runs }]);
         },

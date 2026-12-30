@@ -98,6 +98,10 @@ html {
   transform: scale(var(--icon-swap-start-scale));
   pointer-events: none;
 }
+/* A spinner waiting behind its label would otherwise draw the page again on every frame. */
+.t-icon-swap[data-state='a'] .t-icon[data-icon='b'] svg {
+  animation: none;
+}
 /* Leave room for moving parts such as the magnifier pivoting around its handle. */
 [data-icon-motion-scope] svg[class*='lucide'] {
   overflow: visible;
@@ -679,6 +683,10 @@ html {
     animation: none;
     transition: none;
   }
+}
+
+@utility pt-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
 }
 
 /* Auto-height reveals over a grid (rows 0fr to 1fr) share the resize tween with

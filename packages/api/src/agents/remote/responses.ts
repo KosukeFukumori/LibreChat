@@ -31,7 +31,6 @@ import {
   extractAgentContent,
   extractMessageContent,
   SAFE_CONVERSATION_TITLE,
-  createPrivateTextCipher,
   resolveConversationTitle,
   getBlockedOpaqueFileField,
   extractToolArgumentContent,
@@ -105,8 +104,10 @@ import { resolveA2ARequestTurn, toA2ARequestMessages } from '../a2a';
 import { createRemoteExecutionContext } from '../authority/context';
 import { formatResponseMessages } from '../responses/continuation';
 import { buildResponseInputChain } from '../responses/persistence';
+import { unlockResponseReasoning } from '../responses/reasoning';
 import { collectModelBoundAgentFiles } from '../hitl/inspection';
 import { reportLocatorTraversalFailure } from '~/app/metrics';
+import { keepStartNotes, startStored } from '../hooks/start';
 import { createRemoteRunFailure } from '../failures/remote';
 import { createMCPRuntimeRequestBody } from '~/mcp/request';
 import { incompleteResponse } from '../responses/segments';
@@ -122,6 +123,7 @@ import { getSafeErrorMetadata } from '~/utils/errors';
 import { copySubagentBuffers } from '../aggregation';
 import { getTransactionsConfig } from '~/app/config';
 import { answersWithConfiguredModel } from '../sdk';
+import { joinSkillScopes } from '~/agents/plugins';
 import { collectTurnSkills } from '../skillFiles';
 import { admitRemoteAgentRun } from './admission';
 import { withArticle } from '~/protection/label';
@@ -129,6 +131,7 @@ import { applyContextToAgent } from '../context';
 import { setUpRemoteAgentRun } from './setup';
 import { getModelEndUsage } from '../usage';
 import { buildRunToolSet } from '../tools';
+import { createRunTasks } from './tasks';
 import { executeAgentRun } from './host';
 
 const LOG_PREFIX = '[Responses API]';
@@ -529,7 +532,16 @@ export async function runRemoteResponse(
       const asked = isResume
         ? ({ ok: true } as const)
         : await admitRemoteMessage(
-            { messages: inputMessages, userId: principal.userId, sessionId: conversationId },
+            {
+              messages: inputMessages,
+              channelMessage: output.channelMessage,
+              userId: principal.userId,
+              sessionId: conversationId,
+              start:
+                request.previous_response_id == null
+                  ? { isDue: async () => true }
+                  : startStored(deps.db, principal.userId, conversationId),
+            },
             filterConfig,
           );
       if (!asked.ok) {
@@ -571,7 +583,17 @@ export async function runRemoteResponse(
         instructions: request.instructions,
         messages: [...toA2ARequestMessages(previousMessages), ...inputMessages],
       });
-      const pluginContext = 'pluginContext' in asked ? asked.pluginContext : undefined;
+      const added = 'pluginContext' in asked ? asked.pluginContext : undefined;
+      /** The checkpoint of a resumed run has them. */
+      const pluginContext =
+        request.previous_response_id && !isResume
+          ? await keepStartNotes(
+              added ?? [],
+              previousMessages,
+              () => deps.db.findStartNotes(principal.userId, conversationId),
+              filterConfig,
+            )
+          : added;
       const submitted = withNotes(
         bindStoredClientResults(inputMessages, previousMessages, previousMessageId),
         pluginContext,
@@ -660,7 +682,7 @@ export async function runRemoteResponse(
         payload: previousMessages,
         signal: execution.signal,
         agentId: primaryConfig.id,
-        accessibleSkillIds,
+        ...joinSkillScopes(accessibleSkillIds, runAgents),
         executionProfiles: collectCodeExecutionProfileRoutes(runAgents, {
           userId: principal.userId,
           conversationId,
@@ -729,7 +751,16 @@ export async function runRemoteResponse(
        *  Built once every agent of the run is known, because the interception
        *  matches on tool name across the whole graph: a name a subagent owns
        *  collides exactly as a primary one does. */
+      const tasks = createRunTasks({
+        runId: responseId,
+        userId: principal.userId,
+        conversationId,
+        signal: execution.signal,
+        agents: runAgents,
+        appConfig,
+      });
       const clientTools: ClientToolHandoff = helpers.createClientToolHandoff({
+        tasks,
         tools: request.tools,
         agentDefinitions: primaryConfig.toolDefinitions,
         serverDefinitions: modelBoundAgents.flatMap((runAgent) => runAgent.toolDefinitions ?? []),
@@ -743,7 +774,8 @@ export async function runRemoteResponse(
 
       sdkFiles = services.openSdkFiles(agent);
       runFileTurn = services.openRunFiles(agent);
-      const prompt = await prepareRemoteResponsePrompt(
+      const ownerText = deps.getOwnerText(principal.userId);
+      const preparing = prepareRemoteResponsePrompt(
         {
           onSkillPrimed: setup.turnUsage?.skill,
           primaryConfig,
@@ -774,7 +806,7 @@ export async function runRemoteResponse(
               recipients: runAgents,
               getOwnedFiles: runFileTurn?.getOwnedFiles ?? deps.db.getOwnedFiles,
               getStrategyFunctions: deps.getStrategyFunctions,
-              getFileCipher: () => createPrivateTextCipher(deps.getTextKey() ?? ''),
+              getOwnerText: () => ownerText,
               selectSdkFiles: sdkFiles?.selectFiles,
               selectRunFiles: runFileTurn?.selectFiles,
             }),
@@ -790,6 +822,10 @@ export async function runRemoteResponse(
           reportLocatorTraversalFailure,
         },
       );
+      const [prompt, text] = await Promise.all([
+        preparing,
+        ownerText && unlockResponseReasoning(ownerText, previousMessages, request.input),
+      ]);
       hasVideo = prompt.hasVideo;
 
       const {
@@ -806,7 +842,7 @@ export async function runRemoteResponse(
         principal,
         primaryConfig,
         runAgents,
-        key: deps.getTextKey(),
+        text,
         request,
         previousMessages,
         appConfig: { ...filterConfig, endpoints: appConfig?.endpoints },
@@ -869,6 +905,7 @@ export async function runRemoteResponse(
           ...turnInput,
           clientToolNames: clientTools.clientToolNames,
           mcpServerNames: aggregator?.mcpServerNames,
+          onUnanswered: title?.skip,
           written: () => {
             const usage = (aggregator ?? tracker).readUsage?.();
             return {
@@ -912,6 +949,7 @@ export async function runRemoteResponse(
         runId: responseId,
         agent,
         setup,
+        tasks,
         runtime,
         execution,
         principal,
@@ -997,6 +1035,7 @@ export async function runRemoteResponse(
               onTraversalFailure: reportLocatorTraversalFailure,
               storedMessages: asStoredContent(storedMessages),
               resolvedFiles: modelBoundFiles,
+              onAllowed: () => turn.ask(execution, turnStorage),
             }),
             collectedUsage,
             options: {
@@ -1006,7 +1045,7 @@ export async function runRemoteResponse(
             },
             sdkFiles: sdkFiles?.session,
             processRun: responseRuntime.processRun,
-            settleUsage: helpers.createRemoteUsageSettlement(step, services, deps),
+            settlement: helpers.createRemoteUsageSettlement(step, services, deps, collectedUsage),
             ...(request.store === true && { rater: createRemoteRater(step, services, deps) }),
             preview: responseRuntime.answerPreview?.(execution),
             ...(request.store === true && { subagents }),

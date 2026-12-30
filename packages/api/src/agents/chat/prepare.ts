@@ -58,6 +58,7 @@ import { createSubagentCodeRouting } from '~/code/targets';
 import { collectTurnSkills } from '~/agents/skillFiles';
 import { AgentNotFoundError } from '~/agents/errors';
 import { getMCPRequestContext } from '~/mcp/request';
+import { joinSkillScopes } from '~/agents/plugins';
 import { findModelSpecByName } from '~/modelSpecs';
 import { resolveSender } from '~/agents/sender';
 import { prepareSubagents } from './subagents';
@@ -166,6 +167,8 @@ export interface ChatRunDeps
     getSkillByName: ResolveModelSpecSkillIdsParams['getSkillByName'];
     canCreate: () => Promise<boolean>;
     findAccessible: SkillAccessDeps<SkillIds[number]>['findAccessibleResources'];
+    findPlugins: SkillAccessDeps<SkillIds[number]>['findPluginSkillIds'];
+    findPluginServers?: SkillAccessDeps<SkillIds[number]>['findPluginServers'];
     /** Uploads the files of skills the history used, once per code environment of the run. */
     prime: (
       input: Pick<
@@ -176,6 +179,7 @@ export interface ChatRunDeps
         | 'resolvedSkills'
         | 'agentId'
         | 'accessibleSkillIds'
+        | 'scopes'
         | 'skillAuthoringAvailable'
         | 'executionProfiles'
       >,
@@ -488,7 +492,7 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
       skillsToggle,
       conversationId,
       agentChain: true,
-      backgroundTools: true,
+      backgroundEndsWithRun: false,
       user: { id: user.id, role: user.role },
     },
     {
@@ -499,6 +503,8 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
         getUserById: db.getUserById,
         canCreateSkill: skills.canCreate,
         findAccessibleResources: skills.findAccessible,
+        findPluginSkillIds: skills.findPlugins,
+        findPluginServers: skills.findPluginServers,
         withDeploymentSkillIds: mergeDeploymentSkillIds,
       },
       loadTools,
@@ -517,6 +523,7 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
     editableSkillIds,
     skillCreateAllowed,
     accessibleSkillIds,
+    pluginServers,
     fileSearchAvailable,
     toolIntentsAvailable,
     defaultActiveOnShare,
@@ -541,6 +548,7 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
     allowedProviders: connected.allowedProviders,
     primaryAgentId: primaryConfig.id,
     accessibleSkillIds,
+    pluginServers,
     editableSkillIds,
     skillsCapabilityEnabled,
     ephemeralSkillsToggle,
@@ -661,7 +669,7 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
           resolvedSkills: turnSkills.resolvedSkills,
           signal,
           agentId: primaryConfig.id,
-          accessibleSkillIds,
+          ...joinSkillScopes(accessibleSkillIds, agents),
           skillAuthoringAvailable: primaryConfig.skillAuthoringAvailable,
           executionProfiles,
         })

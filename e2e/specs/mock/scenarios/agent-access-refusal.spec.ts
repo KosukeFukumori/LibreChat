@@ -23,6 +23,7 @@ import { withMongo } from '../db';
 
 const ACCESS_REFUSED = 'You do not have access to this agent.';
 const AGENT_GONE = 'This agent is no longer available.';
+const SELECT_ANOTHER = 'Select another agent to continue';
 const PROVIDER_FAILURE = 'The model provider could not complete this request.';
 
 type Member = { user: User; id: string; context: BrowserContext; page: Page };
@@ -124,15 +125,27 @@ async function expectComposerHolds(page: Page, copy: string) {
     .filter({ hasText: copy })
     .filter({ has: page.getByRole('button', { name: 'Retry' }) });
   await expect(composer).toBeVisible({ timeout: 30000 });
-  await page.getByRole('textbox', { name: 'Message input' }).fill('hello again');
+  const input = page.getByRole('textbox', { name: 'Message input' });
+  await expect(input).toHaveAttribute('placeholder', SELECT_ANOTHER);
+  await input.fill('hello again');
+  await expect(composer).toBeVisible();
   await expect(page.getByTestId('send-button')).toBeDisabled();
+}
+
+/** The button at the top has no name to show, and must not fall back to the internal id. */
+async function expectNoId(page: Page, agentId: string) {
+  await expect(
+    page.getByRole('button', { name: 'Unavailable agent, Select a model' }),
+  ).toBeVisible();
+  await expect(page.locator('body')).not.toContainText(agentId);
+  await expect(page).not.toHaveTitle(new RegExp(agentId));
 }
 
 /** Once the refusal refetches the agent, the composer's alert, with its Retry, can sit in the
  *  messages view beside the turn's card, so the card is the alert without one. */
 async function expectTurnSays(page: Page, copy: string, detail: string) {
   const turn = messagesView(page).getByRole('alert').filter({ hasNotText: 'Retry' });
-  await expect(turn).toHaveText(copy, { timeout: 30000 });
+  await expect(turn).toContainText(copy, { timeout: 30000 });
   await expect(page.getByText(PROVIDER_FAILURE)).toHaveCount(0);
   await expect(page.getByText(detail, { exact: true })).toHaveCount(0);
 }
@@ -160,6 +173,7 @@ test.describe('agent access refusal', () => {
     try {
       await openAgentChat(member.page, agent.id);
       await expectComposerHolds(member.page, ACCESS_REFUSED);
+      await expectNoId(member.page, agent.id);
     } finally {
       await member.context.close().catch(() => undefined);
       await cleanupUser(member.user);
@@ -191,6 +205,9 @@ test.describe('agent access refusal', () => {
       expect(start.status()).toBe(403);
 
       await expectTurnSays(member.page, ACCESS_REFUSED, 'Forbidden');
+      await expect(member.page.getByRole('textbox', { name: 'Message input' })).toHaveValue(
+        'hello',
+      );
       /* The refusal also reaches the composer, which holds the next send instead of offering it. */
       await expectComposerHolds(member.page, ACCESS_REFUSED);
     } finally {
@@ -220,6 +237,7 @@ test.describe('deleted agent', () => {
       await deleteAgent(page, agent);
       await page.reload();
       await expectComposerHolds(page, AGENT_GONE);
+      await expectNoId(page, agent.id);
       await expect(page.getByText('Unable to load this chat’s model or agent.')).toHaveCount(0);
     } finally {
       await deleteAgent(page, agent);
@@ -250,6 +268,9 @@ test.describe('deleted agent', () => {
       expect(start.status()).toBe(404);
 
       await expectTurnSays(member.page, AGENT_GONE, 'Not found');
+      await expect(member.page.getByRole('textbox', { name: 'Message input' })).toHaveValue(
+        'hello',
+      );
       await expectComposerHolds(member.page, AGENT_GONE);
     } finally {
       await member.context.close().catch(() => undefined);

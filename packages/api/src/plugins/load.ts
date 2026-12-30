@@ -4,7 +4,8 @@ import type { PluginDiagnostic, PluginLoadResult } from './types';
 import type { PluginHookCapabilities } from '~/agents/hooks';
 import type { PluginHooksResult } from './hooks';
 import type { ManifestResult } from './manifest';
-import { loadPluginHooks, reportPortableHooks, reportUnexecutedHooks } from './hooks';
+import type { PluginMcpResult } from './mcp';
+import { loadPluginHooks, loadPortableHooks, reportUnexecutedHooks } from './hooks';
 import { realpathAllowingMissing, resolveWithinRoot } from './paths';
 import { PLUGIN_MANIFEST_FILE, PLUGIN_MCP_FILE } from './constants';
 import { validateManifest } from './manifest';
@@ -184,6 +185,25 @@ async function readHooks(
 }
 
 /**
+ * Only the MCP servers of a package. Local ones are left out: without a folder for `PLUGIN_DATA`
+ * none of them can start.
+ */
+export async function loadPluginServers(root: string): Promise<PluginMcpResult> {
+  const realRoot = await realpathAllowingMissing(root);
+  const [manifest, { document, diagnostics }] = await Promise.all([
+    readManifest(realRoot),
+    readMcpDocument(realRoot),
+  ]);
+  if (manifest.status === 'rejected') {
+    return { servers: [], diagnostics: manifest.diagnostics };
+  }
+  if (document === undefined) {
+    return { servers: [], diagnostics };
+  }
+  return readMcpConfig(document, { realRoot, declaredVersion: manifest.version });
+}
+
+/**
  * Loads one Agent Plugins package. A manifest failure rejects the plugin;
  * every component failure below it is isolated so independently valid
  * components still load (§11.3).
@@ -206,7 +226,11 @@ export async function loadPlugin(
     loadPluginSkills(realRoot, manifest.name, options.maxLinkedFiles),
     readMcpDocument(realRoot),
     readHooks(realRoot, options.hookCapabilities, dataDirectory),
-    reportPortableHooks(realRoot, version),
+    loadPortableHooks(realRoot, {
+      dataDirectory,
+      declaredVersion: version,
+      enabled: options.hookCapabilities !== undefined,
+    }),
   ]);
 
   const diagnostics: PluginDiagnostic[] = [
@@ -215,7 +239,7 @@ export async function loadPlugin(
     ...skillsResult.diagnostics,
     ...mcpDocument.diagnostics,
     ...hooksResult.diagnostics,
-    ...portableHooks,
+    ...portableHooks.diagnostics,
   ];
 
   const mcpResult =
@@ -237,6 +261,7 @@ export async function loadPlugin(
       skills: skillsResult.skills,
       mcpServers: mcpResult.servers,
       ...(hooksResult.hooks !== undefined && { hooks: hooksResult.hooks }),
+      ...(Object.keys(portableHooks.hooks).length > 0 && { portableHooks: portableHooks.hooks }),
       diagnostics,
     },
   };

@@ -166,6 +166,24 @@ export const standardCache = (
   return cache;
 };
 
+/** First recorded timestamp per key across processes. Local callers serialize their own writes. */
+export function firstTimestampCache(ttl: number):
+  | {
+      read(key: string): Promise<number | undefined>;
+      record(key: string, at: number): Promise<boolean>;
+    }
+  | undefined {
+  const redis = ioredisClient;
+  if (!redis) return;
+  return {
+    read: async (key) => {
+      const value = await redis.get(key);
+      return value == null ? undefined : Number(value);
+    },
+    record: async (key, at) => (await redis.set(key, at, 'PX', ttl, 'NX')) === 'OK',
+  };
+}
+
 /** Convenience accessor for the TOKEN_CONFIG cache namespace. */
 export const tokenConfigCache = (): Keyv =>
   standardCache(CacheKeys.TOKEN_CONFIG, Time.THIRTY_MINUTES);
@@ -209,6 +227,14 @@ export const sessionCache = (namespace: string, ttl?: number): MemoryStore | Con
   return store;
 };
 
+/** Takes back one request, but only from a count that still exists and is above zero. */
+const TAKE_BACK_SCRIPT = `
+if (tonumber(redis.call('GET', KEYS[1])) or 0) > 0 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0
+`.trim();
+
 /**
  * Creates a rate limiter cache using Redis.
  * @param prefix - The key prefix for rate limiting.
@@ -250,7 +276,13 @@ export const limiterCache = (prefix: string): RedisStore | undefined => {
         throw err;
       }
     };
-    return new RedisStore({ sendCommand, prefix: limiterPrefix });
+    const store = new RedisStore({ sendCommand, prefix: limiterPrefix });
+    /* The store's own `DECR` would create the key again, below zero and without an expiry, when a
+     * request ends after its window. */
+    store.decrement = async (key) => {
+      await sendCommand('EVAL', TAKE_BACK_SCRIPT, '1', store.prefixKey(key));
+    };
+    return store;
   } catch (err) {
     logger.error(`Failed to create Redis rate limiter for prefix ${prefix}:`, err);
     return undefined;

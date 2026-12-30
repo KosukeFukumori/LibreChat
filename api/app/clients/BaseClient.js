@@ -5,6 +5,7 @@ const {
   countTokens,
   getBalanceConfig,
   buildMessageFiles,
+  getOwnerHistoricalFiles,
   sanitizeFileForTransmit,
   extractFileContext,
   getReferencedQuotes,
@@ -105,29 +106,6 @@ const mergeUserSubmittedMessageFieldPaths = (...entryLists) => {
     entries.push(entry);
   }
   return entries;
-};
-
-const buildOwnerFileFilter = (fileIds, user) => {
-  if (!user?.id || fileIds.length === 0) {
-    return null;
-  }
-
-  const filter = {
-    file_id: { $in: fileIds },
-    user: user.id,
-  };
-  if (user.tenantId) {
-    filter.tenantId = user.tenantId;
-  }
-  return filter;
-};
-
-const getOwnerHistoricalFiles = async (fileIds, user) => {
-  const fileFilter = buildOwnerFileFilter(fileIds, user);
-  if (!fileFilter) {
-    return [];
-  }
-  return (await db.getFiles(fileFilter, {}, {})) ?? [];
 };
 
 const TOOL_ATTACHMENT_KEYS = [
@@ -632,6 +610,10 @@ class BaseClient {
       }
     }
 
+    const noteFields = await pluginNoteFields(this.options.req, opts, {
+      history: this.currentMessages,
+      findStartNotes: () => db.findStartNotes(user, conversationId),
+    });
     Object.assign(
       userMessage,
       skillMessageFields({
@@ -642,7 +624,7 @@ class BaseClient {
         skipSaveUserMessage: this.skipSaveUserMessage,
       }),
       imageAreaMessageFields(this.options.req, opts),
-      pluginNoteFields(this.options.req, opts),
+      noteFields,
       persistedReasoningOverrideFields({
         rawReasoningOverride: this.options.req?.body?.reasoningOverride,
         isEdited: opts.isEdited,
@@ -832,7 +814,6 @@ class BaseClient {
         };
         this.currentMessages.push(userMessage, latestMessage);
       } else if (editedContent != null) {
-        // Handle editedContent for content parts
         if (editedContent && latestMessage.content && Array.isArray(latestMessage.content)) {
           const { index, type } = editedContent;
           const text = editedContent[type];
@@ -882,7 +863,11 @@ class BaseClient {
       const historicalFileState = collectModelBoundHistoricalFileIdState(modelBoundStoredMessages);
       this.modelBoundHistoricalFileIdsOverflowed ||= historicalFileState.overflowed;
       const files = this.resolveTurnAttachments(
-        await getOwnerHistoricalFiles(historicalFileState.fileIds, this.options.req?.user),
+        await getOwnerHistoricalFiles(
+          historicalFileState.fileIds,
+          this.options.req?.user,
+          db.getFiles,
+        ),
       );
       this.authorizedHistoricalFiles = new Map(
         files
@@ -1635,10 +1620,6 @@ class BaseClient {
       };
     });
 
-    if (editedType !== ContentTypes.TEXT && editedType !== ContentTypes.THINK) {
-      return existingContent.concat(adjustedCompletion);
-    }
-
     if (!mergesFirstPart) {
       return existingContent.concat(adjustedCompletion);
     }
@@ -1669,7 +1650,6 @@ class BaseClient {
       };
     }
 
-    // Add remaining completion items
     return mergedContent.concat(adjustedCompletion.slice(1));
   }
 
@@ -1859,7 +1839,11 @@ class BaseClient {
     this.modelBoundHistoricalFileIdsOverflowed ||= historicalFileState.overflowed;
     const authorizedFilesById = new Map();
     const files = this.resolveTurnAttachments(
-      await getOwnerHistoricalFiles(historicalFileState.fileIds, this.options.req?.user),
+      await getOwnerHistoricalFiles(
+        historicalFileState.fileIds,
+        this.options.req?.user,
+        db.getFiles,
+      ),
     );
     const nonSteerReplayFileIds = collectModelBoundHistoricalFileIdState(
       _messages.map((message) => ({

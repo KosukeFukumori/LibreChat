@@ -1,8 +1,8 @@
 import { useRef } from 'react';
 import { RecoilRoot } from 'recoil';
 import { MemoryRouter } from 'react-router-dom';
-import { ToastProvider } from '@librechat/client';
 import userEvent from '@testing-library/user-event';
+import { Button, ToastProvider } from '@librechat/client';
 import { createStore, Provider as JotaiProvider } from 'jotai';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -21,8 +21,14 @@ import {
   useRegisterLeaveGuard,
   useSaveShortcut,
 } from '~/components/Workspace/Page/guard';
+import { WorkspaceContext } from '~/components/Workspace/presentation';
+import List from '~/components/SidePanel/Agents/Tools/List';
 import SchedulePanelEditor from '../SchedulePanelEditor';
+import Back from '~/components/Workspace/Page/Back';
+import { useAgentEditor } from '../useAgentEditor';
 import { AuthContext } from '~/hooks/AuthContext';
+import AgentEditor from '../AgentEditor';
+import CreateMenu from '../CreateMenu';
 
 const mockNavigate = jest.fn();
 
@@ -239,6 +245,159 @@ describe('SchedulePanelEditor', () => {
     }));
     service.runScheduleNow.mockResolvedValue({ started: true } as never);
     service.deleteSchedule.mockResolvedValue(undefined as never);
+  });
+
+  it('keeps focus on a surviving row or Add when the agent list refreshes after deletion', async () => {
+    function Page({ names }: { names: string[] }) {
+      const editor = useAgentEditor('agent-1', {
+        canSchedules: true,
+        canCreateSchedules: true,
+        canEvents: false,
+        canCreateEvents: false,
+      });
+      return (
+        <WorkspaceContext.Provider value={true}>
+          <section ref={editor.section}>
+            <CreateMenu
+              triggerRef={editor.add}
+              compact
+              addLabel="Add automation"
+              canSchedule
+              atScheduleLimit={names.length > 0}
+              canEvents={false}
+              canSetup={false}
+              connections={[]}
+              onPick={() => {}}
+              onConnect={() => {}}
+            />
+            <List
+              items={names}
+              minRows={1}
+              getKey={(name) => name}
+              renderItem={(name) => (
+                <Button
+                  onClick={(event) =>
+                    editor.open(
+                      { kind: 'schedule', schedule: { ...sampleSchedule, name } },
+                      event.currentTarget,
+                    )
+                  }
+                >
+                  {name}
+                </Button>
+              )}
+            />
+          </section>
+          {editor.selection && (
+            <AgentEditor selection={editor.selection} columns={null} onClose={editor.close} />
+          )}
+        </WorkspaceContext.Provider>
+      );
+    }
+    const { rerender } = renderEditor();
+    let names = ['Morning', 'Noon', 'Evening'];
+    rerender(<Page names={names} />);
+    for (const [name, next] of [
+      ['Morning', 'Noon'],
+      ['Evening', 'Noon'],
+      ['Noon', 'Add automation'],
+    ]) {
+      fireEvent.click(screen.getByText(name));
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+      const dialog = await screen.findByRole('alertdialog');
+      names = names.filter((item) => item !== name);
+      // The last row disappears before focus returns. The other refreshes arrive later.
+      if (name === 'Evening') rerender(<Page names={names} />);
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+      await waitFor(() => expect(screen.getByRole('button', { name: next })).toHaveFocus());
+      rerender(<Page names={names} />);
+      await waitFor(() => expect(screen.getByRole('button', { name: next })).toHaveFocus());
+    }
+  });
+
+  it('creates a schedule on the agent page without submitting the agent draft', async () => {
+    service.createSchedule.mockResolvedValueOnce(sampleSchedule);
+    const { rerender } = renderEditor();
+    let savedAgent = false;
+    rerender(
+      <WorkspaceContext.Provider value={true}>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            savedAgent = true;
+          }}
+        />
+        <AgentEditor
+          selection={{
+            target: { kind: 'schedule' },
+            agentId: 'agent-1',
+            key: 1,
+            trigger: null,
+          }}
+          columns={null}
+          onClose={() => {}}
+        />
+      </WorkspaceContext.Provider>,
+    );
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Briefing' } });
+    fireEvent.change(screen.getByLabelText(/^Prompt/), { target: { value: 'Review tasks' } });
+    const create = screen.getByRole('button', { name: 'Create' });
+    await waitFor(() => expect(create).toBeEnabled());
+    fireEvent.click(create);
+    await waitFor(() =>
+      expect(service.createSchedule).toHaveBeenCalledWith(
+        expect.objectContaining({ agent_id: 'agent-1', name: 'Briefing' }),
+      ),
+    );
+    expect(savedAgent).toBe(false);
+  });
+
+  it('keeps the automation draft when the next question on the way back is cancelled', async () => {
+    const { rerender } = renderEditor();
+    const leave = jest.fn();
+    rerender(
+      <WorkspaceContext.Provider value={true}>
+        <Back
+          parent="Agents"
+          name="Helper"
+          backLabel="Back to agents"
+          unsaved
+          onLeave={leave}
+          onSaveAndLeave={leave}
+        />
+        <SchedulePanelEditor
+          schedule={sampleSchedule}
+          consentEnabled={false}
+          onBack={leave}
+          onDeleted={leave}
+        />
+      </WorkspaceContext.Provider>,
+    );
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Keep this draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Back to agents' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Keep editing' }));
+    expect(leave).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('Keep this draft');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+  });
+
+  it('takes the Save shortcut without submitting when the automation is read-only', () => {
+    const { rerender } = renderEditor({}, { canWrite: false });
+    rerender(
+      <WorkspaceContext.Provider value={true}>
+        <SchedulePanelEditor
+          schedule={sampleSchedule}
+          consentEnabled={false}
+          onBack={() => {}}
+          onDeleted={() => {}}
+        />
+      </WorkspaceContext.Provider>,
+    );
+    screen.getByRole('button', { name: 'Back to automations' }).focus();
+    expect(fireEvent.keyDown(window, { key: 's', ctrlKey: true })).toBe(false);
+    expect(fireEvent.keyDown(window, { key: 's', metaKey: true })).toBe(false);
+    expect(service.updateSchedule).not.toHaveBeenCalled();
   });
 
   it('lets the owner opt into an eligible existing chat only on create', async () => {
@@ -471,27 +630,47 @@ describe('SchedulePanelEditor', () => {
   });
 
   it('scopes Ctrl/Cmd+S to the focused editor and composes stacked leave guards without clobbering', () => {
-    const pageSubmit = jest.fn((event: React.FormEvent) => event.preventDefault());
-    const panelSubmit = jest.fn((event: React.FormEvent) => event.preventDefault());
-    const pageAsked = jest.fn((go: () => void) => go());
-    const panelAsked = jest.fn((go: () => void) => go());
+    const saved: FormDataEntryValue[] = [];
+    function save(event: React.FormEvent<HTMLFormElement>) {
+      event.preventDefault();
+      saved.push(...new FormData(event.currentTarget).getAll('name'));
+    }
+    const route: string[] = [];
+    const askPage = (go: () => void) => {
+      route.push('page');
+      go();
+    };
+    const askPanel = (go: () => void) => {
+      route.push('panel');
+      go();
+    };
 
-    function DualEditors({ showPanel }: { showPanel: boolean }) {
+    function DualEditors({
+      showPanel,
+      covered = false,
+    }: {
+      showPanel: boolean;
+      covered?: boolean;
+    }) {
+      const section = useRef<HTMLElement>(null);
       const pageFormRef = useRef<HTMLFormElement>(null);
       const panelFormRef = useRef<HTMLFormElement>(null);
-      useSaveShortcut(pageFormRef, true, false);
-      useSaveShortcut(panelFormRef, showPanel, false);
-      useRegisterLeaveGuard(true, pageAsked);
-      useRegisterLeaveGuard(showPanel, panelAsked);
+      useSaveShortcut(panelFormRef, showPanel, false, true, section);
+      useSaveShortcut(pageFormRef, !covered, false);
+      useRegisterLeaveGuard(true, askPage);
+      useRegisterLeaveGuard(showPanel, askPanel);
       return (
         <>
-          <form ref={pageFormRef} onSubmit={pageSubmit}>
-            <input aria-label="Page field" />
+          <form ref={pageFormRef} onSubmit={save}>
+            <input aria-label="Page field" name="name" defaultValue="Agent draft" />
           </form>
           {showPanel && (
-            <form ref={panelFormRef} onSubmit={panelSubmit}>
-              <input aria-label="Panel field" />
-            </form>
+            <section ref={section}>
+              <h2 tabIndex={-1}>{'Schedule'}</h2>
+              <form ref={panelFormRef} onSubmit={save}>
+                <input aria-label="Panel field" name="name" defaultValue="Schedule draft" />
+              </form>
+            </section>
           )}
         </>
       );
@@ -506,26 +685,46 @@ describe('SchedulePanelEditor', () => {
 
     screen.getByLabelText('Panel field').focus();
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
-    expect(panelSubmit).toHaveBeenCalledTimes(1);
-    expect(pageSubmit).not.toHaveBeenCalled();
+    expect(saved).toEqual(['Schedule draft']);
 
     screen.getByLabelText('Page field').focus();
     fireEvent.keyDown(window, { key: 's', ctrlKey: true });
-    expect(pageSubmit).toHaveBeenCalledTimes(1);
-    expect(panelSubmit).toHaveBeenCalledTimes(1);
+    expect(saved).toEqual(['Schedule draft', 'Agent draft']);
 
-    const finalMove = jest.fn();
-    jotaiStore.get(leaveGuardAtom)?.(finalMove);
-    expect(panelAsked).toHaveBeenCalledTimes(1);
-    expect(pageAsked).toHaveBeenCalledTimes(1);
-    expect(finalMove).toHaveBeenCalledTimes(1);
+    screen.getByLabelText('Page field').blur();
+    fireEvent.keyDown(window, { key: 's', metaKey: true });
+    expect(saved).toEqual(['Schedule draft', 'Agent draft', 'Agent draft']);
+    const dialog = document.createElement('dialog');
+    dialog.open = true;
+    document.body.append(dialog);
+    const inside = dialog.appendChild(document.createElement('input'));
+    inside.focus();
+    expect(fireEvent.keyDown(inside, { key: 's', ctrlKey: true })).toBe(false);
+    expect(saved).toEqual(['Schedule draft', 'Agent draft', 'Agent draft']);
+    dialog.remove();
+    screen.getByText('Schedule').focus();
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    expect(saved.pop()).toBe('Schedule draft');
+    screen.getByText('Schedule').blur();
+    rerender(
+      <JotaiProvider store={jotaiStore}>
+        <DualEditors showPanel covered />
+      </JotaiProvider>,
+    );
+    fireEvent.keyDown(window, { key: 's', metaKey: true });
+    expect(saved.pop()).toBe('Schedule draft');
+
+    jotaiStore.get(leaveGuardAtom)?.(() => route.push('left'));
+    expect(route).toEqual(['panel', 'page', 'left']);
 
     rerender(
       <JotaiProvider store={jotaiStore}>
         <DualEditors showPanel={false} />
       </JotaiProvider>,
     );
-    expect(jotaiStore.get(leaveGuardAtom)).toBe(pageAsked);
+    route.length = 0;
+    jotaiStore.get(leaveGuardAtom)?.(() => route.push('left'));
+    expect(route).toEqual(['page', 'left']);
   });
 
   it('asks a dirty sibling editor before navigating via Expand, View all, or recent run links', async () => {

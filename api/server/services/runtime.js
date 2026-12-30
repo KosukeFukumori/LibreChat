@@ -14,15 +14,20 @@ const {
   getRemainingShutdownMs,
   hasDeploymentPluginHooks,
   getDeploymentPluginSkills,
+  getDeploymentPluginFingerprint,
+  requiresDeploymentPluginGuards,
   initializeDeploymentSkills,
   configureAgentEventRuntime,
   startRoleCacheInvalidation,
   reportRoleCacheInvalidation,
   initializeDeploymentPlugins,
   createExpiryReasonWriter,
+  createRunSettlementHandler,
   registerDeploymentPluginHooks,
   getSubmissionPlugins,
   checkPluginSubmission,
+  startDeploymentPluginSession,
+  startsDeploymentPluginSessions,
   registerBackgroundTaskShutdown,
   warnOnUnreachableDeliveryPaths,
   createAgentEventTerminalHandler,
@@ -60,6 +65,7 @@ const configureGenerationStreams = (appConfig) => {
   );
   GenerationJobManager.setInterruptedGenerationHandler(promoteInterruptedRunSteers);
   GenerationJobManager.setLostRunHandler(endLostRun);
+  GenerationJobManager.setGenerationEndHandler(createRunSettlementHandler(appConfig));
   GenerationJobManager.initialize();
   // Stop active generations and close their SSE streams while the HTTP server drains.
   registerShutdownTask(
@@ -128,8 +134,12 @@ const startRuntime = async (app, appConfig, { getBudgetMs } = {}) => {
     hasHooks: hasDeploymentPluginHooks,
     hasToolApprovalHooks: hasDeploymentPluginToolApprovalHooks,
     register: registerDeploymentPluginHooks,
+    fingerprint: getDeploymentPluginFingerprint,
+    requiresGuards: requiresDeploymentPluginGuards,
     submissionPlugins: getSubmissionPlugins,
     checkSubmission: checkPluginSubmission,
+    startSession: startDeploymentPluginSession,
+    startsSessions: startsDeploymentPluginSessions,
   });
   await initializeDeploymentSkills({
     projectRoot,

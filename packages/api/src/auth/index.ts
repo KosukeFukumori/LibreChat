@@ -7,6 +7,15 @@ export * from './saml';
 export * from './ldap';
 export * from './starttls';
 export * from './social';
+export * from './providers';
+export {
+  getGitHubEmail,
+  getGitHubProfileId,
+  parseGitHubId,
+  profileName,
+  wrapGitHubUserProfile,
+} from './profile';
+export type { GitHubUserProfileStrategy } from './profile';
 export * from './provision';
 export * from './proxy';
 export * from './exchange';

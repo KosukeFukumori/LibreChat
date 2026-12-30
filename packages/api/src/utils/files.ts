@@ -5,10 +5,13 @@ import { readFile, stat } from 'fs/promises';
 import { redactKeys } from '@librechat/data-schemas';
 import type { Response } from 'express';
 import {
+  EmptyExtractedTextError,
   CodeUploadsNotConfiguredError,
   UnsupportedProviderFileError,
   UnsupportedProviderAudioError,
   UnsupportedTextEncodingError,
+  DocumentReadError,
+  DocumentServiceError,
 } from '~/files/upload/errors';
 import { OpenIDReauthRequiredError, sendOpenIDReauthResponse } from './oidc';
 
@@ -125,6 +128,9 @@ export function resolveUploadErrorMessage(
     error instanceof UnsupportedProviderFileError ||
     error instanceof UnsupportedProviderAudioError ||
     error instanceof UnsupportedTextEncodingError ||
+    error instanceof EmptyExtractedTextError ||
+    error instanceof DocumentReadError ||
+    error instanceof DocumentServiceError ||
     error instanceof OpenIDReauthRequiredError
   ) {
     return error.message;

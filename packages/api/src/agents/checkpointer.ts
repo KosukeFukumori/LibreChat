@@ -1,4 +1,5 @@
 import { INTERRUPT } from '@langchain/langgraph-checkpoint';
+import { isBaseMessage } from '@librechat/agents/langchain/messages';
 import {
   logger,
   setupCheckpointIndexes,
@@ -9,6 +10,7 @@ import {
   isCheckpointDatabaseAvailable,
 } from '@librechat/data-schemas';
 import type {
+  BaseCheckpointSaver,
   Checkpoint,
   CheckpointListOptions,
   CheckpointMetadata,
@@ -595,6 +597,25 @@ export function getApprovalTtlMs(cfg: TCheckpointerConfig | undefined): number {
   return resolveCheckpointerConfig(cfg).ttlSeconds * 1000;
 }
 
+/** The messages of a run as its newest checkpoint has them, with those from before a pause. */
+export async function readCheckpointMessages(
+  saver: Pick<BaseCheckpointSaver, 'getTuple'>,
+  threadId: string,
+  checkpointNamespace = '',
+): Promise<BaseMessage[]> {
+  const tuple = await saver.getTuple({
+    configurable: {
+      thread_id: threadId,
+      checkpoint_ns: '',
+      ...(checkpointNamespace !== '' && {
+        [LIBRECHAT_CHECKPOINT_NAMESPACE_KEY]: checkpointNamespace,
+      }),
+    },
+  });
+  const messages = tuple?.checkpoint.channel_values.messages;
+  return Array.isArray(messages) ? messages.filter(isBaseMessage) : [];
+}
+
 /**
  * Prove that the durable saver contains a complete interrupt checkpoint for one generation.
  *
@@ -723,22 +744,17 @@ function applyAgentEventCheckpointMessageOverlay(
   }
   const channelValues = checkpoint.channel_values;
   const messages = Array.isArray(channelValues.messages) ? channelValues.messages : [];
-  const retainedMessages = messages.filter((message) => {
+  const keepMessage = (message: unknown): boolean => {
     if (message == null || typeof message !== 'object') {
       return true;
     }
     const kwargs = (message as { additional_kwargs?: { source?: unknown } }).additional_kwargs;
     return kwargs?.source !== overlay.source;
-  });
+  };
+  const retainedMessages = messages.filter(keepMessage);
   const agentMessages = channelValues.agentMessages;
   const retainedAgentMessages = Array.isArray(agentMessages)
-    ? agentMessages.filter((message) => {
-        if (message == null || typeof message !== 'object') {
-          return true;
-        }
-        const kwargs = (message as { additional_kwargs?: { source?: unknown } }).additional_kwargs;
-        return kwargs?.source !== overlay.source;
-      })
+    ? agentMessages.filter(keepMessage)
     : agentMessages;
   return {
     ...checkpoint,

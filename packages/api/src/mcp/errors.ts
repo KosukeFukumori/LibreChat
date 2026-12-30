@@ -59,6 +59,8 @@ export const MCPErrorCodes = {
   API_KEY_REENTRY_REQUIRED: 'MCP_API_KEY_REENTRY_REQUIRED',
   AUTHENTICATION_REJECTED: 'MCP_AUTHENTICATION_REJECTED',
   AUTHENTICATION_REFRESH_FAILED: 'MCP_AUTHENTICATION_REFRESH_FAILED',
+  /** The sign-in works, but an administrator has to correct what it is used for. */
+  SETUP_REQUIRED: 'MCP_SETUP_REQUIRED',
 } as const;
 
 export type MCPErrorCode = (typeof MCPErrorCodes)[keyof typeof MCPErrorCodes];
@@ -186,7 +188,13 @@ export function toMCPError(error: unknown): unknown {
   }
   if (error.code === SdkErrorCode.EraNegotiationFailed) {
     const { cause } = error;
-    const isAnswer = cause instanceof SdkError || cause instanceof SyntaxError;
+    // Undici may end a silent discovery request before the SDK's probe timer fires.
+    const timedOut =
+      cause instanceof TypeError &&
+      cause.cause instanceof Error &&
+      'code' in cause.cause &&
+      cause.cause.code === 'UND_ERR_HEADERS_TIMEOUT';
+    const isAnswer = cause instanceof SdkError || cause instanceof SyntaxError || timedOut;
     return cause instanceof Error && !isAnswer ? cause : error;
   }
   return error;

@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { EModelEndpoint } from 'librechat-data-provider';
 import { useRecoilValue, useSetRecoilState, useResetRecoilState } from 'recoil';
@@ -180,6 +180,9 @@ export default function Presentation({
   const { data: startupConfig, isSuccess: hasStartupConfig } = useGetStartupConfig();
 
   useEffect(() => migrateStoredFileDeletions(), []);
+
+  /** `index.html` gives the page the chat's canvas while it loads. From here the chat draws its own. */
+  useLayoutEffect(() => document.documentElement.removeAttribute('data-chat-boot'), []);
 
   /* The deployment's answer about the undocked window, resolved once by the
    * host and handed to the pane. Until the config has actually answered the
@@ -392,7 +395,10 @@ export default function Presentation({
                   {/* A size container: the composer caps its width against this column
                     (`cqw`), so it keeps clear of the edges when the sidebar or a side panel
                     narrows the column, which a viewport unit cannot see. */}
-                  <main className="@container flex h-full flex-col overflow-y-auto" role="main">
+                  <main
+                    className="pt-safe-top @container flex h-full flex-col overflow-y-auto"
+                    role="main"
+                  >
                     <MessageSurfaceContext.Provider value="bg-surface-canvas">
                       {children}
                     </MessageSurfaceContext.Provider>

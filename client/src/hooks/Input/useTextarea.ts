@@ -36,6 +36,7 @@ import { useAgentsMapContext } from '~/Providers/AgentsMapContext';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import useGetSender from '~/hooks/Conversations/useGetSender';
 import useUploadOptions from '~/hooks/Files/useUploadOptions';
+import { useTargetContext } from '~/Providers/TargetContext';
 import { useInteractionHealthCheck } from '~/data-provider';
 import { useChatContext } from '~/Providers/ChatContext';
 import { globalAudioId } from '~/common';
@@ -78,6 +79,9 @@ export default function useTextarea({
   const { setValue } = useChatFormContext();
   const isComposing = useRef(false);
   const agentsMap = useAgentsMapContext();
+  const { pending, missing, denied } = useTargetContext();
+  /** The selected agent is known to be out of reach, so another one has to be picked. */
+  const agentGone = missing || denied;
   const { showToast } = useToastContext();
   const {
     getOptions: getUploadOptions,
@@ -186,8 +190,17 @@ export default function useTextarea({
         return localize('com_endpoint_config_placeholder');
       }
       const currentAgentId = conversation?.agent_id ?? '';
-      if (isAgent && (!currentAgentId || !agentsMap?.[currentAgentId])) {
-        return localize('com_endpoint_agent_placeholder');
+      if (isAgent) {
+        /* No text while the agent is still loading: it may well be there. */
+        if (pending && !agentsMap?.[currentAgentId]) {
+          return '';
+        }
+        if (!currentAgentId) {
+          return localize('com_endpoint_agent_placeholder');
+        }
+        if (agentGone) {
+          return localize('com_endpoint_agent_gone_placeholder');
+        }
       }
 
       if (isNotAppendable) {
@@ -235,6 +248,8 @@ export default function useTextarea({
     playground,
     getSender,
     agentsMap,
+    pending,
+    agentGone,
     entityName,
     textAreaRef,
     conversation,

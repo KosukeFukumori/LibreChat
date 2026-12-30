@@ -6,6 +6,7 @@ import {
   isMemoryTool,
   A2A_STEP_TOOL,
   parseCommandOutput,
+  isBlockedToolOutput,
   isMemoryFailureOutput,
   resolveDisplayToolCall,
 } from 'librechat-data-provider';
@@ -49,6 +50,8 @@ export interface ToolMeta {
   empty?: boolean;
   /** Set for a call whose result may not be what its label says. A failed call already says more. */
   doubtful?: boolean;
+  /** Set for a call that a reviewer or a rule kept from running; see {@link isNotRun}. */
+  notRun?: boolean;
   /** Set for a remote agent's step that ended without a result, so nothing says that it ran. */
   unreported?: boolean;
   /** Set for a detached task: its dispatch step is long closed, so whether the
@@ -68,6 +71,32 @@ export function settledStatus({
   runStepStatus,
 }: Pick<PartMetadata, 'cause' | 'runStepStatus'>): PartMetadata['runStepStatus'] {
   return runStepStatus === 'completed' && FAILURES.has(cause) ? 'failed' : runStepStatus;
+}
+
+/**
+ * True once a call ended without running: the reviewer rejected it or answered in its place, or a
+ * rule refused it without asking anybody. The run closes all of them as completed, with an output
+ * like any other: `Blocked: …`, or the reviewer's own words. The decision tells a reviewed call from
+ * one that ran. A rule leaves no decision, but its call was never handed to the tool, so a tool that
+ * prints the same words keeps its result.
+ */
+export function isNotRun({
+  approval,
+  output,
+  runStepStatus,
+  toolDispatchedAt,
+  toolExecutionDurationMs,
+}: Pick<Agents.ToolCall, 'approval'> &
+  Pick<PartMetadata, 'runStepStatus' | 'toolDispatchedAt' | 'toolExecutionDurationMs'> & {
+    output?: string | null;
+  }): boolean {
+  const isReviewed = approval?.decision === 'reject' || approval?.decision === 'respond';
+  const isRefused =
+    isBlockedToolOutput(output) && toolDispatchedAt == null && toolExecutionDurationMs == null;
+  if (!isReviewed && !isRefused) {
+    return false;
+  }
+  return runStepStatus == null ? !!output : runStepStatus === 'completed';
 }
 
 function isPreparingTool(
@@ -171,6 +200,17 @@ export function getToolMeta(
      *  agents" on completion even when the child returned no text. */
     const completed = !!tc.output || tc.progress === 1;
     const name = tc.name ?? '';
+    /** What it returned is a refusal or the reviewer's, never the tool's own verdict. */
+    if (isNotRun(tc)) {
+      return {
+        name,
+        iconName: getToolIconName(name, tc.args),
+        hasOutput: true,
+        failed: false,
+        cancelled: false,
+        notRun: true,
+      };
+    }
     const iconName = getToolIconName(name, tc.args, tc.output);
     const label = name === A2A_STEP_TOOL ? readA2AStep(tc.args).tool : '';
     /** Memory tools report failure in prose ("Invalid key ...") that generic
@@ -313,6 +353,8 @@ export type SpanSummary = SpanOutcome & {
   empty: number;
   /** Calls whose result may not be what their label says. */
   doubtful: number;
+  /** Calls the reviewer rejected, or answered in place of. */
+  notRun: number;
   /** Actual tool calls, excluding reasoning, labels and sparse slots. */
   total: number;
   /** Consecutive uses of the last tool, reset by another tool or an agent handoff.
@@ -403,6 +445,7 @@ export function summarizeSpan(
   let cancelled = 0;
   let empty = 0;
   let doubtful = 0;
+  let notRun = 0;
   let total = 0;
   let trailingToolCount = 0;
   let trailingTool: string | undefined;
@@ -431,6 +474,9 @@ export function summarizeSpan(
     if (meta?.doubtful === true) {
       doubtful += 1;
     }
+    if (meta?.notRun === true) {
+      notRun += 1;
+    }
   }
-  return { failed, cancelled, empty, doubtful, total, trailingToolCount, metaOf };
+  return { failed, cancelled, empty, doubtful, notRun, total, trailingToolCount, metaOf };
 }

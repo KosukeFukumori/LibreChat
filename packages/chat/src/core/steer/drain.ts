@@ -152,12 +152,48 @@ export const isStopPassed = (
     ));
 
 /**
+ * Whether this row waits until an earlier row is settled by its sender. The server starts its
+ * rows in order and does not go past one that failed, except with a message sent after the stop
+ * that held it; an admission it cannot confirm holds every other server row. Likewise, a local
+ * row does not overtake an earlier local row whose delivery is uncertain; server-owned rows
+ * are ordered and admitted by the server.
+ */
+export function isQueuedTurnBlocked(queue: QueuedMessage[], item: QueuedMessage): boolean {
+  const at = queue.indexOf(item);
+  if (at < 0) {
+    return false;
+  }
+  if (item.server == null) {
+    return (
+      item.needsExplicitSend !== true &&
+      queue.some((row, index) => index < at && row.deliveryUncertain === true)
+    );
+  }
+  if (!isAdmissibleQueuedTurn(item)) {
+    return false;
+  }
+  return queue.some(({ server }, index) => {
+    if (server?.id == null || index === at) {
+      return false;
+    }
+    if (server.status === 'indeterminate') {
+      return true;
+    }
+    return (
+      index < at &&
+      server.status === 'rejected' &&
+      !(item.afterStop === true && server.errorCode === 'PREDECESSOR_ABORTED')
+    );
+  });
+}
+
+/**
  * The server-owned row the backend will admit behind a run that just
- * completed cleanly: the first durably enqueued row that has not settled.
- * Rows ahead of it never stand in for the successor: a local row cannot
- * drain while the server owns the boundary, and a rejected or still-sending
- * server row is not what the backend will admit. An error leaves every chip in
- * place, and so does a Stop, except the messages sent after it.
+ * completed cleanly: the first durably enqueued row that has not settled,
+ * unless a failed row ahead of it holds it back. A local row ahead of it never
+ * stands in for the successor, as it cannot drain while the server owns the
+ * boundary. An error leaves every chip in place, and so does a Stop, except the
+ * messages sent after it.
  */
 export function selectQueuedTurnReveal(end: RunEnd, queue: QueuedMessage[]): QueuedMessage | null {
   if (end.responseMessageId == null || end.generationCreatedAt == null) {
@@ -166,7 +202,9 @@ export function selectQueuedTurnReveal(end: RunEnd, queue: QueuedMessage[]): Que
   return (
     queue.find(
       (item) =>
-        isAdmissibleQueuedTurn(item) && (end.outcome === 'completed' || isSentAfterStop(item, end)),
+        isAdmissibleQueuedTurn(item) &&
+        !isQueuedTurnBlocked(queue, item) &&
+        (end.outcome === 'completed' || isSentAfterStop(item, end)),
     ) ?? null
   );
 }

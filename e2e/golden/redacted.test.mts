@@ -1,19 +1,22 @@
 import fs from 'node:fs';
-import { Redis } from 'ioredis';
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDecipheriv, createHmac, hkdfSync, randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import type { Document } from 'mongodb';
+import type { Redis } from 'ioredis';
 import type { Route } from './remote.mts';
 import type { Json } from './json.mts';
 import { ask, ENTRIES, over, PATHS, Remote, ROUTES } from './remote.mts';
 import { connectSlack } from './slack.mts';
 import { Case, setup } from './harness.mts';
 import { at, parse, text } from './json.mts';
+import { DAILY } from './daily.mts';
 import { A2A, message, state } from './a2a.mts';
-import { REDIS_URI } from './server.mts';
 import { Chat, ROOT } from './chat.mts';
+import { Gate } from './timeline.mts';
+import { watch } from './monitor.mts';
+import { until } from './ways.mts';
 
 /**
  * With `redact` a person's own text goes on without the addresses in it. Whatever way it came in,
@@ -40,22 +43,22 @@ const MARKER = /\[EMAIL_1_[a-p]{16}\]/g;
 
 /** Every Redis command of the server, whose keys all begin with its prefix. */
 const commands: string[] = [];
-let redis: Redis | undefined;
-let monitor: Redis | undefined;
+let monitor: Promise<Redis> | undefined;
 
-before(async () => {
-  redis = new Redis(REDIS_URI);
-  monitor = await redis.monitor();
-  monitor.on('monitor', (_time: string, args: string[]) => {
-    const command = args.join(' ');
-    if (command.includes(harness.server.prefix)) commands.push(command);
-  });
-});
+before(
+  async () => {
+    monitor = watch();
+    (await monitor).on('monitor', (_time: string, args: string[]) => {
+      const command = args.join(' ');
+      if (command.includes(harness.server.prefix)) commands.push(command);
+    });
+  },
+  { timeout: 60_000 },
+);
 
-after(() => {
-  monitor?.disconnect();
-  redis?.disconnect();
-});
+/* This runs while the monitor still connects when the server did not start, and a connection that
+ * is left open keeps the file from ending. */
+after(async () => (await monitor)?.disconnect(), { timeout: 60_000 });
 
 const rows = (name: string, filter: Document = {}) =>
   harness.store.db.collection(name).find(filter).sort({ createdAt: 1 }).toArray();
@@ -239,7 +242,7 @@ async function occur(way: 'by hand' | 'when it is due', body: Json): Promise<voi
     body: {
       name: 'Golden schedule',
       prompt: FOUND,
-      cadence: { frequency: 'daily', hour: 8, minute: 0 },
+      cadence: DAILY,
       timezone: 'America/New_York',
       target: 'new',
       enabled: true,
@@ -267,6 +270,12 @@ async function occur(way: 'by hand' | 'when it is due', body: Json): Promise<voi
   }
   await harness.store.settled(() => chat.idle());
   await harness.client.expect(path, { method: 'DELETE', token });
+  /* While its run still holds it, it stays until the schedules are listed again. */
+  await until('the end of the schedule', async () => {
+    await harness.client.expect('/api/schedules', { token });
+    const [left] = await rows('schedules', { id, prompt: { $exists: true } });
+    return left === undefined || undefined;
+  });
 }
 
 /** The newest message of the owner has the marker, the model got it too, and they see their text. */
@@ -451,6 +460,35 @@ for (const { route, mode } of ENTRIES) {
     await assertHidden(answers);
   });
 }
+
+test('responses: a question that is stored while the model still works', async () => {
+  const wait = new Gate();
+  const run = new Case(harness);
+  run.script('main', { wait, text: ['Fine'] });
+  const agent = await run.agent('main');
+  const asked = () => rows('messages', { model: agent, isCreatedByUser: true });
+  const { attempts } = harness.provider;
+  const before = attempts.length;
+  const answer = call('responses', ask('responses', agent, FOUND, { store: true }));
+  let early: Document[];
+  try {
+    early = await until('the question', async () => {
+      const found = await asked();
+      return attempts.length > before && found.length > 0 ? found : undefined;
+    });
+    assert.deepEqual(
+      early.map((row) => row.text),
+      [`Write to ${marker()}`],
+    );
+    await assertHidden([]);
+  } finally {
+    wait.open();
+  }
+  const answers = [await answer];
+  await harness.store.settled(() => chat.idle());
+  assert.deepEqual(await asked(), early);
+  await assertHidden(answers);
+});
 
 test('a background response, asked for twice with one key', async () => {
   const agent = await agentThatSays('Fine');

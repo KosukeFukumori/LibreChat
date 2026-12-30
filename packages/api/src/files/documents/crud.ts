@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import yauzl from 'yauzl';
+import path from 'node:path';
 import { megabyte, excelMimeTypes, FileSources } from 'librechat-data-provider';
 import type { SpreadsheetParsing } from 'librechat-data-provider';
 import type { TextItem } from 'pdfjs-dist/types/src/display/api';
@@ -20,19 +21,25 @@ type FileParseFn = (file: DocumentFile) => Promise<string>;
 export const DOCUMENT_PARSER_MAX_FILE_SIZE: number = 15 * megabyte;
 const ODT_MAX_DECOMPRESSED_SIZE = 50 * megabyte;
 
+export interface ParseDocumentParams {
+  file: DocumentFile;
+  req?: Pick<TurnCaller, 'config'>;
+  /** Reads the document in place of the parser here, which then never opens it. */
+  read?: (file: DocumentFile) => Promise<string>;
+}
+
 /**
  * Parses an uploaded document and extracts its text content and metadata.
  * Handled types must stay in sync with `documentParserMimeTypes` from data-provider.
+ * The server calls `parseDocument` of `./reader`, which knows who may open documents.
  *
  * @throws {Error} if `file.mimetype` is not handled, file exceeds size limit, or no text is found.
  */
 export async function parseDocument({
   file,
   req,
-}: {
-  file: DocumentFile;
-  req?: Pick<TurnCaller, 'config'>;
-}): Promise<MistralOCRUploadResult> {
+  read,
+}: ParseDocumentParams): Promise<MistralOCRUploadResult> {
   const parseFn = getParserForMimeType(file.mimetype, req?.config?.spreadsheetParsing);
   if (!parseFn) {
     throw new Error(`Unsupported file type in document parser: ${file.mimetype}`);
@@ -47,7 +54,7 @@ export async function parseDocument({
     );
   }
 
-  const text = await parseFn(file);
+  const text = await (read ?? parseFn)(file);
 
   if (!text?.trim()) {
     throw new Error('No text found in document');
@@ -67,34 +74,45 @@ function getParserForMimeType(
   mimetype: string,
   configured?: Partial<SpreadsheetParsing>,
 ): FileParseFn | undefined {
-  if (mimetype === 'application/pdf') {
+  const normalized = mimetype.split(';', 1)[0].trim().toLowerCase();
+  if (normalized === 'application/pdf') {
     return pdfToText;
   }
-  if (mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+  if (normalized === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
     return wordDocToText;
   }
   if (
-    excelMimeTypes.test(mimetype) ||
-    mimetype === 'application/vnd.oasis.opendocument.spreadsheet'
+    excelMimeTypes.test(normalized) ||
+    normalized === 'application/vnd.oasis.opendocument.spreadsheet'
   ) {
     return (file) => spreadsheetToText(file, configured);
   }
-  if (mimetype === 'application/vnd.oasis.opendocument.text') {
+  if (normalized === 'application/vnd.oasis.opendocument.text') {
     return odtToText;
   }
-  if (mimetype === 'application/vnd.openxmlformats-officedocument.presentationml.presentation') {
+  if (normalized === 'application/vnd.openxmlformats-officedocument.presentationml.presentation') {
     return slidesToText;
   }
   return undefined;
 }
 
-/** Parses PDF, returns the text of each page. */
-export async function readPdfPages(filePath: string): Promise<string[]> {
+const findCharacterMaps = (): string =>
+  path.join(path.dirname(require.resolve('pdfjs-dist/package.json')), 'cmaps');
+
+/**
+ * Parses PDF, returns the text of each page. `maps` is the folder of pdf.js with the character maps
+ * that a PDF may name without including them. Without it, their Chinese, Japanese and Korean text
+ * is dropped with no error.
+ */
+export async function readPdfPages(
+  filePath: string,
+  maps: string = findCharacterMaps(),
+): Promise<string[]> {
   // Imported inline so that Jest can test other routes without failing due to loading ESM
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
 
   const data = new Uint8Array(await fs.promises.readFile(filePath));
-  const pdf = await getDocument({ data }).promise;
+  const pdf = await getDocument({ data, cMapUrl: `${maps}/`, cMapPacked: true }).promise;
 
   const pages: string[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
