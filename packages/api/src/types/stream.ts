@@ -55,6 +55,10 @@ export interface GenerationJobMetadata {
   a2aAnswers?: string;
   /** The ticket this run was handed over with, ended for it if its process dies. */
   runTicketId?: string;
+  /** The run has a stream of its own and writes its answer into the chat it names. */
+  writesChat?: true;
+  /** The stored message such a run answers, so that an open page can place the answer. */
+  questionId?: string;
   /** Immutable generation protocol. Missing on legacy records means v1. */
   sessionBudgetExecutionId?: string;
   sessionMessageCapable?: true;

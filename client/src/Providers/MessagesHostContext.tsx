@@ -32,8 +32,13 @@ import {
   getMessageClipboardSource,
   useCopyMessageToClipboard,
 } from '~/hooks';
+import {
+  useIsAnswering,
+  useCachedMessages,
+  useForkConvoMutation,
+  useGetEndpointsQuery,
+} from '~/data-provider';
 import { useSelectedSender, useHideSelectedAuthor } from '~/components/Chat/Menus/Endpoints/shown';
-import { useForkConvoMutation, useCachedMessages, useGetEndpointsQuery } from '~/data-provider';
 import EventSubscription from '~/components/Chat/Messages/Content/EventSubscription';
 import EventNotice from '~/components/Chat/Messages/Content/EventNotice';
 import { runPlaygroundAction } from '~/components/Chat/Playground/state';
@@ -53,6 +58,7 @@ import { useAgentsMapContext } from './AgentsMapContext';
 import { getSessionPrincipal } from '~/utils/session';
 import useClockFormat from '~/hooks/useClockFormat';
 import { useShareContext } from './ShareContext';
+import useAnswer from '~/hooks/Chat/answer';
 import { enqueue } from '~/utils/queue';
 import store from '~/store';
 
@@ -218,6 +224,8 @@ export const appMessagesHost: MessagesHost = {
   useAutoScroll: () => useAtomValue(autoScrollAtom),
   useFollowResponse: () => useAtomValue(followResponseAtom),
   useSeenSource: useConversationSeenSource,
+  useIsAnswering,
+  useAnswer,
   useEndpointsConfig,
   useMaximizeChatSpace: () => useRecoilValue(store.maximizeChatSpace),
   useFlatThread: () => FLAT_THREAD,

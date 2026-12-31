@@ -21,7 +21,11 @@ import type {
   Types,
   UpdateQuery,
 } from 'mongoose';
-import type { ToolRating, UserSubmittedMessageFieldPath } from 'librechat-data-provider';
+import type {
+  PluginNote,
+  ToolRating,
+  UserSubmittedMessageFieldPath,
+} from 'librechat-data-provider';
 import type { SearchParams } from 'meilisearch';
 import type {
   PlaygroundHistory,
@@ -1183,6 +1187,15 @@ export interface MessageMethods {
     kind: 'manual' | 'wakeup';
     claimId: string;
   }): Promise<boolean>;
+  /** Adds text of plugins to a stored message of a person. False where there is no such message. */
+  addPluginNotes(params: {
+    user: string;
+    conversationId: string;
+    messageId: string;
+    notes: readonly PluginNote[];
+  }): Promise<boolean>;
+  /** What plugins said as the chat started. */
+  findStartNotes(user: string, conversationId: string): Promise<PluginNote[]>;
   updateMessage(
     userId: string,
     message: Partial<IMessage> & { newMessageId?: string },
@@ -1654,6 +1667,7 @@ export function createMessageMethods(
       };
       /** Written only from the provider items `saveMessage` splits off a response's content. */
       deleteProviderItemsFields(update);
+      delete update.trashAware;
       delete update.artifactRevisions;
       delete update.checkpointReservation;
       delete update.playgroundEdge;
@@ -2152,6 +2166,7 @@ export function createMessageMethods(
           else scopes.set(key, { user, conversationId, retention });
         }
         const normalizedMessage = sanitizeMessageUpdate(message);
+        delete normalizedMessage.trashAware;
         delete normalizedMessage.playgroundOrigin;
         deleteProviderItemsFields(normalizedMessage);
         const splitBulkContent = splitProviderItems(normalizedMessage.content);
@@ -3466,6 +3481,35 @@ export function createMessageMethods(
     return result.modifiedCount === 1;
   }
 
+  async function addPluginNotes({
+    notes,
+    ...message
+  }: Parameters<MessageMethods['addPluginNotes']>[0]): Promise<boolean> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const result = await Message.updateOne(
+      { ...message, isCreatedByUser: true },
+      { $push: { pluginContext: { $each: [...notes] } } },
+    );
+    return result.matchedCount === 1;
+  }
+
+  async function findStartNotes(user: string, conversationId: string): Promise<PluginNote[]> {
+    const Message = mongoose.models.Message as Model<IMessage>;
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const [stored, chat] = await Promise.all([
+      Message.findOne(
+        { user, conversationId, 'pluginContext.isStart': true },
+        { _id: 0, pluginContext: 1 },
+      ).lean(),
+      /** The message is missing where the first turn failed, or was not stored. */
+      Conversation.findOne({ user, conversationId })
+        .select('startNotes -_id')
+        .lean<Pick<IConversation, 'startNotes'>>(),
+    ]);
+    const notes = stored?.pluginContext?.filter((note) => note.isStart === true);
+    return notes ?? chat?.startNotes ?? [];
+  }
+
   /**
    * Updates a message and returns sanitized fields.
    */
@@ -3477,6 +3521,7 @@ export function createMessageMethods(
     const claim = fixedScheduleClaim(deps);
     try {
       const { messageId, ...update } = message;
+      delete update.trashAware;
       deleteProviderItemsFields(update);
       const splitUpdateContent = splitProviderItems(update.content);
       if (splitUpdateContent != null) {
@@ -5936,6 +5981,8 @@ export function createMessageMethods(
     claimBackgroundToolResults,
     confirmBackgroundToolResultClaim,
     releaseBackgroundToolResultClaims,
+    addPluginNotes,
+    findStartNotes,
     updateMessage,
     recordSubagentTaskControlReceipt,
     getSubagentTaskControlReceipt,

@@ -1,5 +1,10 @@
-import { getActivityLabelPart, getActivityLabelText } from '@librechat/chat';
 import { ContentTypes, ToolCallTypes, stripOpaqueReasoning } from 'librechat-data-provider';
+import {
+  visualWords,
+  visualsToText,
+  getActivityLabelPart,
+  getActivityLabelText,
+} from '@librechat/chat';
 import type { StoredContentPart, TMessage, TMessageContentParts } from 'librechat-data-provider';
 import type { LocalizeFunction } from '~/common';
 
@@ -86,6 +91,15 @@ const formatReasoning = ({
   return `${label}:\n${reasoning}`;
 };
 
+/** The visuals of a reply in words. What a person typed is kept as it is. */
+const writeOut = (text: string, localize: LocalizeFunction, isCreatedByUser?: boolean): string =>
+  isCreatedByUser === true ? text : visualsToText(text, visualWords(localize));
+
+const getPlainText = (
+  { text, isCreatedByUser }: Partial<TMessage>,
+  localize: LocalizeFunction,
+): string => writeOut(text ?? '', localize, isCreatedByUser);
+
 const getUrlText = (value: string | { url?: string } | undefined): string => {
   if (typeof value === 'string') {
     return value;
@@ -110,11 +124,13 @@ const getSummaryText = (content: ExportSummaryContentPart): string | undefined =
 export function formatMessageContent({
   sender,
   content,
+  isCreatedByUser,
   format = 'text',
   localize,
 }: {
   sender: string;
   content?: ExportableContentPart;
+  isCreatedByUser?: boolean;
   format?: ExportFormat;
   localize: LocalizeFunction;
 }): MessageContentExport {
@@ -131,7 +147,7 @@ export function formatMessageContent({
     if (text.trim().length === 0) {
       return [];
     }
-    return [sender, text];
+    return [sender, writeOut(text, localize, isCreatedByUser)];
   }
 
   if (content.type === ContentTypes.THINK) {
@@ -148,7 +164,7 @@ export function formatMessageContent({
     if (text.trim().length === 0) {
       return [];
     }
-    return [sender, text];
+    return [sender, writeOut(text, localize, isCreatedByUser)];
   }
 
   if (content.type === ContentTypes.TOOL_CALL) {
@@ -233,7 +249,7 @@ export function formatMessageText({
   };
 
   if (!message.content) {
-    return formatText(message.sender || '', message.text || '');
+    return formatText(message.sender || '', getPlainText(message, localize));
   }
 
   return message.content
@@ -242,6 +258,7 @@ export function formatMessageText({
       formatMessageContent({
         sender: message.sender || '',
         content,
+        isCreatedByUser: message.isCreatedByUser,
         format,
         localize,
       }),
@@ -263,7 +280,7 @@ export function formatMessageCSVText({
   }
 
   if (!message.content || message.content.length === 0) {
-    return message.text || '';
+    return getPlainText(message, localize);
   }
 
   const sender = message.sender || '';
@@ -273,6 +290,7 @@ export function formatMessageCSVText({
       formatMessageContent({
         sender,
         content,
+        isCreatedByUser: message.isCreatedByUser,
         format: 'text',
         localize,
       }),
@@ -283,5 +301,5 @@ export function formatMessageCSVText({
     )
     .join('\n\n');
 
-  return formatted || message.text || '';
+  return formatted || getPlainText(message, localize);
 }

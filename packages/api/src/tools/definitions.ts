@@ -6,7 +6,7 @@ import { bindToolApproval, bindToolApprovalIdentity, getToolApprovalIdentity } f
  * @module packages/api/src/tools/definitions
  */
 
-import { Providers, GitHubCompareToolName, CalculatorToolName } from '@librechat/agents';
+import { Providers, GitHubCompareToolName } from '@librechat/agents';
 import {
   Constants,
   isActionTool,
@@ -196,8 +196,6 @@ async function resolveServerCatalogs({
   serverKeys: readonly string[];
   concurrency: number;
   accessibleServerNames?: readonly string[];
-  /** With `promptCache.stableContext` the tools of an `mcp_all` server are ordered by name. */
-  config?: PromptCacheConfig;
   serverNameAliases: ReadonlyMap<string, string>;
   getOrFetchMCPServerTools: LoadToolDefinitionsDeps['getOrFetchMCPServerTools'];
 }): Promise<ServerCatalog[]> {
@@ -626,7 +624,7 @@ export async function loadToolDefinitions(
         description: builtInDef.description,
         parameters: builtInDef.parameters,
         allowed_callers: ['direct'],
-        ...(builtInDef.name === CalculatorToolName && { toolType: 'builtin' }),
+        toolType: 'builtin',
       });
     }
   }

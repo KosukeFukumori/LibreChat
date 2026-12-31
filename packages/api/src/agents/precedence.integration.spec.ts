@@ -82,11 +82,13 @@ const controller: AgentTriggerFetch = async (_url, init) => {
     parentMessageId: string;
     clientRequestId: string;
     agentContinuationAdmission?: unknown;
+    expectedPredecessorCreatedAt?: number;
   };
   let createdAt: number;
   try {
     ({ createdAt } = await manager.createJob(conversationId, userId, conversationId, {
       rejectActivePredecessor: true,
+      expectedPredecessorCreatedAt: body.expectedPredecessorCreatedAt,
     }));
   } catch (error) {
     if ((error as { code?: string }).code !== 'GENERATION_PREDECESSOR_MISMATCH') {
@@ -150,6 +152,7 @@ async function startDelivery(): Promise<{
   const lifecycle = createAgentQueuedTurnLifecycle({
     methods,
     getGenerationJob,
+    getGenerationEpoch: (id) => manager.getGenerationEpoch(id),
     getGenerationAdmissionEvidence,
     enqueue: (envelope, options) => triggers.enqueue(envelope, options),
   });
@@ -214,6 +217,7 @@ async function enqueueWakeup(triggers: AgentTriggerService): Promise<string> {
 async function enqueueQueuedTurn(
   lifecycle: ReturnType<typeof createAgentQueuedTurnLifecycle>,
   predecessorCreatedAt: number,
+  clientRequestId = 'queued-follow-up',
 ) {
   const { turn } = await methods.enqueueAgentQueuedTurn({
     user: new mongoose.Types.ObjectId(userId),
@@ -221,7 +225,7 @@ async function enqueueQueuedTurn(
     conversationId,
     agentId: AGENT_ID,
     parentMessageId: RUN_RESPONSE_ID,
-    clientRequestId: 'queued-follow-up',
+    clientRequestId,
     text: 'follow-up queued while the run was busy',
     expectedPredecessorCreatedAt: predecessorCreatedAt,
   });
@@ -332,6 +336,103 @@ describe('completion wake-ups and queued user turns at run end', () => {
     await expect(
       mongoose.models.AgentTriggerDelivery.findOne({ deliveryKey: wakeupKey }).lean(),
     ).resolves.toMatchObject({ attempts: 1 });
+  });
+
+  it('starts a queued turn behind an ordinary message sent after the run it waited for', async () => {
+    const run = await manager.createJob(conversationId, userId, conversationId);
+    const { lifecycle } = await startDelivery();
+    await enqueueQueuedTurn(lifecycle, run.createdAt);
+    await waitForDeferral(AGENT_QUEUED_TURN_SOURCE);
+
+    const ordinary = await manager.createJob(conversationId, userId, conversationId);
+    expect(ordinary.createdAt).not.toBe(run.createdAt);
+    await mongoose.models.Message.create({
+      messageId: 'ordinary-response',
+      conversationId,
+      user: userId,
+      tenantId: TENANT_ID,
+      parentMessageId: RUN_RESPONSE_ID,
+      isCreatedByUser: false,
+      endpoint: 'agents',
+      content: [],
+    });
+    await manager.completeJob(conversationId, undefined, ordinary.createdAt);
+
+    const [turn] = await waitUntil(
+      async () => (dispatches.length > 0 ? dispatches : undefined),
+      'the queued turn after the ordinary one',
+    );
+    expect(turn).toMatchObject({ kind: 'queued-turn', parentMessageId: 'ordinary-response' });
+  });
+
+  describe('two messages queued behind a reply that failed', () => {
+    const rowOf = (id: string) =>
+      mongoose.models.AgentQueuedTurn.findById(id).lean<{ status: string; attempts: number }>();
+    const waitForStatus = (id: string, status: string) =>
+      waitUntil(async () => {
+        const row = await rowOf(id);
+        return row?.status === status ? row : undefined;
+      }, `the turn to be ${status}`);
+
+    /** The first is held for its sender, and the second waits behind it. */
+    async function failReply() {
+      const run = await manager.createJob(conversationId, userId, conversationId);
+      const { service: triggers, lifecycle } = await startDelivery();
+      const first = await enqueueQueuedTurn(lifecycle, run.createdAt, 'first');
+      const second = await enqueueQueuedTurn(lifecycle, run.createdAt, 'second');
+      await mongoose.models.Message.updateOne({ messageId: RUN_RESPONSE_ID }, { error: true });
+      await manager.completeJob(conversationId, 'the provider failed', run.createdAt);
+      await waitForStatus(first.queuedTurnId, 'dead');
+      expect((await rowOf(second.queuedTurnId))?.status).toBe('queued');
+      const cancelFirst = (resend?: boolean) =>
+        lifecycle.cancel({
+          user: new mongoose.Types.ObjectId(userId),
+          tenantId: TENANT_ID,
+          conversationId,
+          queuedTurnId: first.queuedTurnId,
+          resend,
+        });
+      const wake = () =>
+        triggers.expediteCompletionWakeups({ user: userId, conversationId, settled: true });
+      return { second, cancelFirst, wake };
+    }
+
+    it('starts the second behind the first, also when it was tried before the first began', async () => {
+      const { second, cancelFirst, wake } = await failReply();
+      await cancelFirst(true);
+      wake();
+      await waitUntil(async () => {
+        const row = await rowOf(second.queuedTurnId);
+        return row != null && row.attempts > 0 && row.status !== 'claimed' ? row : undefined;
+      }, 'the second to be tried');
+      expect((await rowOf(second.queuedTurnId))?.status).toBe('queued');
+
+      const sent = await manager.createJob(conversationId, userId, conversationId);
+      await mongoose.models.Message.create({
+        messageId: 'first-response',
+        conversationId,
+        user: userId,
+        tenantId: TENANT_ID,
+        parentMessageId: RUN_RESPONSE_ID,
+        isCreatedByUser: false,
+        endpoint: 'agents',
+        content: [],
+      });
+      await manager.completeJob(conversationId, undefined, sent.createdAt);
+      const [turn] = await waitUntil(
+        async () => (dispatches.length > 0 ? dispatches : undefined),
+        'the second to start',
+      );
+      expect(turn).toMatchObject({ kind: 'queued-turn', parentMessageId: 'first-response' });
+    });
+
+    it('holds the second for its sender when the first is removed', async () => {
+      const { second, cancelFirst, wake } = await failReply();
+      await cancelFirst();
+      wake();
+      await waitForStatus(second.queuedTurnId, 'dead');
+      expect(dispatches).toEqual([]);
+    });
   });
 
   it('runs the wake-up at run end when no queued turn is pending', async () => {

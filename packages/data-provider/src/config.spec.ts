@@ -120,10 +120,11 @@ describe('local configuration cache limits', () => {
 });
 
 describe('server readiness checks', () => {
-  it('defaults Redis on and OIDC off', () => {
+  it('defaults Redis on, and OIDC and the database off', () => {
     expect(configSchema.parse({ version: '1.3.18' }).server.readiness.checks).toEqual({
       redis: true,
       oidc: false,
+      database: false,
     });
   });
 
@@ -131,22 +132,41 @@ describe('server readiness checks', () => {
     expect(
       configSchema.parse({
         version: '1.3.18',
-        server: { readiness: { checks: { redis: false, oidc: true } } },
+        server: { readiness: { checks: { redis: false, oidc: true, database: true } } },
       }).server.readiness.checks,
-    ).toEqual({ redis: false, oidc: true });
+    ).toEqual({ redis: false, oidc: true, database: true });
   });
 
   it('defaults omitted checks and rejects unknown checks', () => {
     expect(
       configSchema.parse({ version: '1.3.18', server: { readiness: { checks: { oidc: true } } } })
         .server.readiness.checks,
-    ).toEqual({ redis: true, oidc: true });
+    ).toEqual({ redis: true, oidc: true, database: false });
     expect(
       configSchema.safeParse({
         version: '1.3.18',
-        server: { readiness: { checks: { database: true } } },
+        server: { readiness: { checks: { mongo: true } } },
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('server readiness silence', () => {
+  const read = (readiness?: object) =>
+    configSchema.safeParse({ version: '1.3.18', ...(readiness && { server: { readiness } }) });
+
+  it('is 5 seconds by default, whichever part of the section is given', () => {
+    for (const readiness of [undefined, {}, { checks: { database: true } }]) {
+      expect(read(readiness).data?.server.readiness.silentMs).toBe(5000);
+    }
+  });
+
+  it('accepts 3 seconds to 5 minutes', () => {
+    expect(read({ silentMs: 3000 }).data?.server.readiness.silentMs).toBe(3000);
+    expect(read({ silentMs: 300_000 }).success).toBe(true);
+    for (const silentMs of [2999, 300_001, 4000.5, '5000']) {
+      expect(read({ silentMs }).success).toBe(false);
+    }
   });
 });
 
@@ -1170,6 +1190,24 @@ describe('Agent Management authentication config', () => {
     expect(result.success).toBe(true);
   });
 
+  it('leaves `any` token use to the remote API', () => {
+    const oidc = {
+      enabled: true,
+      issuer: 'https://identity.example.com',
+      audience: 'agents-api',
+      tokenUse: 'any',
+    };
+    const parse = (agents: object) =>
+      configSchema.safeParse({ version: '1.0', endpoints: { agents } });
+
+    expect(parse({ managementApi: { auth: { oidc, clients: [binding] } } }).success).toBe(false);
+    const remote = parse({ remoteApi: { auth: { oidc } } });
+    expect(remote.data?.endpoints?.agents?.remoteApi?.auth?.oidc?.tokenUse).toBe('any');
+    expect(parse({ remoteApi: { auth: { oidc: { ...oidc, tokenUse: 'id' } } } }).success).toBe(
+      false,
+    );
+  });
+
   it('accepts audience-bound access-token validation without required scopes', () => {
     const result = configSchema.safeParse({
       version: '1.0',
@@ -1375,6 +1413,17 @@ describe('attached code environment user config schema', () => {
       ).toBe(false);
     },
   );
+
+  it.each([
+    [{ maxReadImageBytes: 1, maxReadImageDimension: 200 }, true],
+    [{ maxReadImageBytes: 10 * 1024 * 1024, maxReadImageDimension: 8000 }, true],
+    [{ maxReadImageBytes: 0 }, false],
+    [{ maxReadImageBytes: 10 * 1024 * 1024 + 1 }, false],
+    [{ maxReadImageDimension: 199 }, false],
+    [{ maxReadImageDimension: 8001 }, false],
+  ])('checks the limits for pictures %j', (limits, accepted) => {
+    expect(codeEnvironmentUserConfigSchema.safeParse({ limits }).success).toBe(accepted);
+  });
 
   it.each([1, 200, 500])('accepts a default read window of %i lines', (defaultReadFileLines) => {
     expect(codeEnvironmentUserConfigSchema.parse({ limits: { defaultReadFileLines } })).toEqual({
@@ -2319,6 +2368,7 @@ describe('agent background task config', () => {
       ordinaryToolCancellation: false,
       shutdownInterruptGraceMs: 5_000,
       maxWaitMs: 300_000,
+      runEndWaitMs: 600_000,
     });
   });
 
@@ -2341,6 +2391,7 @@ describe('agent background task config', () => {
       ordinaryToolCancellation: false,
       shutdownInterruptGraceMs: 5_000,
       maxWaitMs: 300_000,
+      runEndWaitMs: 600_000,
     });
   });
 
@@ -2363,6 +2414,7 @@ describe('agent background task config', () => {
       ordinaryToolCancellation: true,
       shutdownInterruptGraceMs: 5_000,
       maxWaitMs: 300_000,
+      runEndWaitMs: 600_000,
     });
   });
 
@@ -2408,6 +2460,24 @@ describe('agent background task config', () => {
       }).success,
     ).toBe(false);
   });
+
+  const parseRunEnd = (runEndWaitMs: number) =>
+    configSchema.safeParse({
+      version: '1.0',
+      endpoints: { agents: { backgroundTasks: { runEndWaitMs } } },
+    });
+
+  it.each([0, 1_800_000])('accepts a bounded wait at the end of a run: %s', (runEndWaitMs) => {
+    const { data } = parseRunEnd(runEndWaitMs);
+    expect(data?.endpoints?.agents?.backgroundTasks?.runEndWaitMs).toBe(runEndWaitMs);
+  });
+
+  it.each([-1, 1_800_001, 1.5])(
+    'rejects an unsafe wait at the end of a run: %s',
+    (runEndWaitMs) => {
+      expect(parseRunEnd(runEndWaitMs).success).toBe(false);
+    },
+  );
 
   it('accepts a bounded durable completion result limit', () => {
     const result = configSchema.safeParse({
@@ -3011,6 +3081,25 @@ describe('allowedAddressesSchema', () => {
       expect(result.success).toBe(true);
     });
 
+    it('limits the calls that wait for an answer, with defaults', () => {
+      const read = (questions: object) =>
+        configSchema.safeParse({ version: '1.0', mcpSettings: { questions } });
+      expect(read({}).data?.mcpSettings?.questions).toEqual({
+        maxRounds: 5,
+        maxOpenCalls: 5,
+        maxResultBytes: 32 * 1024 * 1024,
+        maxWaitMs: 600_000,
+      });
+      expect(read({ maxOpenCalls: 0 }).success).toBe(true);
+      expect(read({ maxOpenCalls: -1 }).success).toBe(false);
+      expect(read({ maxOpenCalls: 101 }).success).toBe(false);
+      expect(read({ maxResultBytes: 0 }).success).toBe(false);
+      expect(read({ maxResultBytes: 256 * 1024 * 1024 + 1 }).success).toBe(false);
+      expect(read({ maxWaitMs: 86_400_000 }).success).toBe(true);
+      expect(read({ maxWaitMs: 86_400_001 }).success).toBe(false);
+      expect(read({ maxWaitMs: 0 }).success).toBe(false);
+    });
+
     it('accepts the field on mcpSettings', () => {
       const result = configSchema.safeParse({
         version: '1.0',
@@ -3438,6 +3527,38 @@ describe('bedrockModels defaults', () => {
   it('keeps Opus 5 available as a global profile', () => {
     expect(bedrockModels).toContain('global.anthropic.claude-opus-5');
     expect(bedrockModels).not.toContain('anthropic.claude-opus-5');
+  });
+});
+
+describe('rateLimits.ipv6Range', () => {
+  const parse = (ipv6Range: unknown) =>
+    configSchema.strict().safeParse({ version: '1.3.5', rateLimits: { ipv6Range } });
+
+  it.each([
+    false,
+    0,
+    {},
+    { signInFactor: 0, accountFactor: false },
+    { prefix: 48, signInFactor: 1, accountFactor: 2.5 },
+    { prefix: 64 },
+  ])('accepts %j', (value) => {
+    const result = parse(value);
+    expect(result.success && result.data.rateLimits?.ipv6Range).toEqual(value);
+  });
+
+  it.each([
+    true,
+    10,
+    { prefix: 47 },
+    { prefix: 65 },
+    { prefix: 56.5 },
+    { signInFactor: 0.5 },
+    { signInFactor: -1 },
+    { accountFactor: true },
+    { signinFactor: 0 },
+    { prefix: 64, enabled: false },
+  ])('refuses %j', (value) => {
+    expect(parse(value).success).toBe(false);
   });
 });
 
@@ -4719,11 +4840,15 @@ describe('two-factor credential lifetimes', () => {
       acknowledgementTtlSeconds: 300,
       finalizationTtlSeconds: 300,
       loginChallengeTtlSeconds: 300,
+      externalSignIn: true,
     };
     expect(configSchema.parse({ version: '1' }).twoFactor).toEqual(defaults);
     expect(
       configSchema.parse({ version: '1', twoFactor: { setupTtlSeconds: 25 } }).twoFactor,
     ).toEqual({ ...defaults, setupTtlSeconds: 25 });
+    expect(
+      configSchema.parse({ version: '1', twoFactor: { externalSignIn: false } }).twoFactor,
+    ).toEqual({ ...defaults, externalSignIn: false });
   });
 
   it.each([
@@ -4787,7 +4912,7 @@ describe('custom endpoint bearerAuth schema', () => {
   });
 });
 
-describe('speech.stt.openai language and extraParams schema', () => {
+describe('speech.stt.openai schema', () => {
   const baseOpenAI = {
     apiKey: 'sk-test',
     model: 'whisper-1',
@@ -4802,6 +4927,29 @@ describe('speech.stt.openai language and extraParams schema', () => {
         },
       },
     });
+
+  it.each([undefined, null])(
+    'rejects missing or null model %p when a custom URL is set',
+    (model) => {
+      expect(parseOpenAI({ model }).success).toBe(true);
+      expect(parseOpenAI({ model, url: '' }).success).toBe(true);
+      const result = parseOpenAI({ model, url: 'http://localhost:8000/v1/audio/transcriptions' });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues[0]).toMatchObject({
+        path: ['speech', 'stt', 'openai', 'model'],
+        message: expect.stringContaining('speech.stt.openai.url'),
+      });
+    },
+  );
+
+  it.each(['', '   '])('allows string model %p with or without a custom URL', (model) => {
+    expect(parseOpenAI({ model }).success).toBe(true);
+    const result = parseOpenAI({ model, url: 'http://localhost:8000/v1/audio/transcriptions' });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.speech?.stt?.openai?.model).toBe(model);
+    }
+  });
 
   it('works without optional language and extraParams fields', () => {
     const result = parseOpenAI();
@@ -4857,12 +5005,20 @@ describe('speech.stt.openai language and extraParams schema', () => {
     expect(parseOpenAI({ extraParams }).success).toBe(false);
   });
 
-  it.each(['file', 'model', 'language', 'stream', 'response_format', 'constructor', 'prototype'])(
-    'rejects reserved extraParams key %p',
-    (key) => {
-      expect(parseOpenAI({ extraParams: { [key]: 'bad', vad_filter: true } }).success).toBe(false);
-    },
-  );
+  it.each([
+    'file',
+    'model',
+    'language',
+    'languages',
+    'languages[]',
+    ' language ',
+    'stream',
+    'response_format',
+    'constructor',
+    'prototype',
+  ])('rejects reserved extraParams key %p', (key) => {
+    expect(parseOpenAI({ extraParams: { [key]: 'bad', vad_filter: true } }).success).toBe(false);
+  });
 
   it('strips __proto__ as an own key in extraParams without polluting Object.prototype', () => {
     const extraParams = JSON.parse('{"__proto__":"bad","vad_filter":true}');

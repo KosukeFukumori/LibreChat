@@ -12253,6 +12253,33 @@ describe('laneGit review hardening', () => {
   });
 });
 
+it('lists only live human chats owned by the task owner in this tenant', async () => {
+  const rows = [
+    {},
+    { tenantId: '' },
+    { user: 'someone-else' },
+    { tenantId: 'other' },
+    { subagentThread: { parentConversationId: uuidv4() } },
+    { isTemporary: true },
+    { expiredAt: new Date(0) },
+  ].map((extra) => ({
+    conversationId: uuidv4(),
+    user: 'worker',
+    title: 'Town map',
+    endpoint: 'agents',
+    messages: [],
+    ...extra,
+  }));
+  await Conversation.collection.insertMany(rows);
+  const ids = rows.map((row) => row.conversationId);
+  expect((await methods.getListedChatIds('worker', [...ids, uuidv4()])).sort()).toEqual(
+    [ids[0], ids[1]].sort(),
+  );
+  expect(await methods.getListedChatIds('worker', ids, 'other')).toEqual([ids[3]]);
+  await Conversation.deleteMany({ conversationId: { $in: [ids[0], ids[1]] } });
+  expect(await methods.getListedChatIds('worker', ids)).toEqual([]);
+});
+
 describe('getConvosLaneGit', () => {
   const head = 'a'.repeat(40);
   const seedLane = async (
@@ -12385,5 +12412,81 @@ describe('conversation context anchor', () => {
       },
     ]);
     expect(await readStored(imported)).not.toHaveProperty('contextAnchor');
+  });
+});
+
+describe('the start of a chat', () => {
+  const user = 'user-start';
+  const stored = (conversationId: string) =>
+    Conversation.findOne({ user, conversationId }).select('+startDue').lean();
+  const save = (
+    conversationId: string,
+    metadata?: Parameters<ConversationMethods['saveConvo']>[2],
+  ) => methods.saveConvo({ userId: user }, { conversationId, title: 'Chat' }, metadata);
+
+  beforeEach(() => Conversation.deleteMany({ user }));
+
+  it('is due in a chat that is copied or imported, for one caller only', async () => {
+    const conversationId = uuidv4();
+    await methods.bulkSaveConvos([{ user, conversationId, endpoint: EModelEndpoint.agents }]);
+    expect(await methods.getConvo(user, conversationId)).not.toHaveProperty('startDue');
+    expect(await methods.claimSessionStart('someone-else', conversationId)).toBe(false);
+
+    const claims = await Promise.all(
+      Array.from({ length: 5 }, () => methods.claimSessionStart(user, conversationId)),
+    );
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect(await methods.claimSessionStart(user, conversationId)).toBe(false);
+
+    /** Saving the same rows again starts nothing. */
+    await methods.bulkSaveConvos([{ user, conversationId, endpoint: EModelEndpoint.agents }]);
+    expect(await methods.claimSessionStart(user, conversationId)).toBe(false);
+  });
+
+  it('is due in a chat that is saved without a turn, and not in one that a turn saves', async () => {
+    const [later, now] = [uuidv4(), uuidv4()];
+    await save(later, { startsLater: true });
+    await save(now);
+    expect(await stored(later)).toHaveProperty('startDue', true);
+    expect(await stored(now)).not.toHaveProperty('startDue');
+    await save(now, { startsLater: true });
+    expect(await methods.claimSessionStart(user, now)).toBe(false);
+  });
+
+  it('keeps what plugins said for a first turn that fails, and out of what people get', async () => {
+    const [conversationId, copied] = [uuidv4(), uuidv4()];
+    const messages = createMessageMethods(mongoose);
+    const notes = [{ plugin: 'Style', text: 'Be kind.', isStart: true }];
+    await methods.bulkSaveConvos([{ user, conversationId, endpoint: EModelEndpoint.agents }]);
+    await methods.saveStartNotes('someone-else', conversationId, notes);
+    expect(await messages.findStartNotes(user, conversationId)).toEqual([]);
+
+    await methods.saveStartNotes(user, conversationId, notes);
+    expect(await messages.findStartNotes(user, conversationId)).toEqual(notes);
+    expect(await messages.findStartNotes('someone-else', conversationId)).toEqual([]);
+    expect(await methods.getConvo(user, conversationId)).not.toHaveProperty('startNotes');
+
+    await methods.saveConvo(
+      { userId: user },
+      { conversationId, startNotes: [] },
+      { unsetFields: { startNotes: 1 } },
+    );
+    expect(await messages.findStartNotes(user, conversationId)).toEqual(notes);
+    await methods.bulkSaveConvos([{ user, conversationId: copied, startNotes: notes }]);
+    expect(await messages.findStartNotes(user, copied)).toEqual([]);
+  });
+
+  it('is no field that a save can set or clear', async () => {
+    const conversationId = uuidv4();
+    await methods.saveConvo({ userId: user }, { conversationId, startDue: true });
+    expect(await stored(conversationId)).not.toHaveProperty('startDue');
+    const copied = uuidv4();
+    await methods.bulkSaveConvos([{ user, conversationId: copied, startDue: false }]);
+    await methods.saveConvo(
+      { userId: user },
+      { conversationId: copied, startDue: false },
+      { unsetFields: { startDue: 1 } },
+    );
+    expect(await methods.claimSessionStart(user, copied)).toBe(true);
   });
 });

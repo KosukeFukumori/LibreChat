@@ -51,6 +51,7 @@ jest.mock('@librechat/api', () => {
   };
 
   return {
+    createOwnerTextFactory: () => () => undefined,
     ...jest.requireActual('../__test-utils__/playground'),
     handleArtifactEdit: jest.requireActual('../../../../packages/api/src/artifacts/edit')
       .handleArtifactEdit,
@@ -663,6 +664,7 @@ describe('message route conversation ownership filters', () => {
       },
       {
         context: 'POST /api/messages/:conversationId',
+        startsLater: true,
         appendMessageIds: [savedMessage._id],
       },
     );

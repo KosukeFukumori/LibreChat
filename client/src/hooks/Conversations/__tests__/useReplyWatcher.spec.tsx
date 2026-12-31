@@ -33,9 +33,10 @@ jest.mock('librechat-data-provider', () => ({
 }));
 
 let mockActiveJobIds: string[] | undefined = [];
+let mockAnswering: Record<string, string[]> | undefined;
 jest.mock('~/data-provider', () => ({
   ...jest.requireActual('~/data-provider'),
-  useActiveJobs: () => ({ data: { activeJobIds: mockActiveJobIds } }),
+  useActiveJobs: () => ({ data: { activeJobIds: mockActiveJobIds, answering: mockAnswering } }),
 }));
 
 const CONVO_ID = 'convo-watched';
@@ -120,6 +121,7 @@ describe('useReplyWatcher', () => {
   beforeEach(() => {
     jest.useFakeTimers();
     mockActiveJobIds = [];
+    mockAnswering = undefined;
     mockGetConversationById.mockReset();
     mockListConversations.mockReset();
     jest.spyOn(document, 'hasFocus').mockReturnValue(false);
@@ -223,6 +225,61 @@ describe('useReplyWatcher', () => {
 
   /* Signing out or switching accounts unmounts the watcher while a completion fetch can still
      be in flight; its answer belongs to the previous session and must not reach the caches. */
+  it.each([2, 100])('asks as often for %i API runs at once', async (count) => {
+    const chats = Array.from({ length: count }, (_, index) => `api-chat-${index}`);
+    const list = (lastResponseAt: string | null) =>
+      mockListConversations.mockImplementation(async () => ({
+        conversations: chats.map((conversationId) => ({ conversationId, lastResponseAt })),
+        nextCursor: null,
+      }));
+    const { rerender, queryClient } = setup();
+    const step = async (answering?: Record<string, string[]>) => {
+      mockListConversations.mockClear();
+      mockAnswering = answering;
+      rerender();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      return mockListConversations.mock.calls.length;
+    };
+    const runs = () => Object.fromEntries(chats.map((id) => [id, [`resp_${id}`]]));
+
+    list(null);
+    expect(await step(runs())).toBe(1);
+    expect(await step(runs())).toBe(0);
+    list(RESPONDED_AT);
+    expect(await step(undefined)).toBe(1);
+    expect(mockGetConversationById).not.toHaveBeenCalled();
+    const answered = queryClient
+      .getQueriesData<InfiniteData<ConversationCursorData>>([QueryKeys.allConversations])
+      .flatMap(([, data]) => data?.pages.flatMap((page) => page.conversations) ?? [])
+      .filter((convo) => convo.lastResponseAt === RESPONDED_AT);
+    expect(answered).toHaveLength(count);
+  });
+
+  it('reads the open chat, and one that ends alone, as before', async () => {
+    mockGetConversationById.mockResolvedValue({ conversationId: CONVO_ID });
+    mockListConversations.mockResolvedValue({ conversations: [], nextCursor: null });
+    const { rerender, queryClient } = setup();
+    const close = new QueryObserver(queryClient, {
+      queryKey: [QueryKeys.messages, CONVO_ID],
+      queryFn: async () => [],
+    }).subscribe(() => {});
+    const step = async (answering?: Record<string, string[]>) => {
+      mockAnswering = answering;
+      rerender();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+    };
+    await step({ [CONVO_ID]: ['resp_1'], first: ['resp_2'], second: ['resp_3'] });
+    await step({ third: ['resp_4'] });
+    expect(mockGetConversationById.mock.calls).toEqual([[CONVO_ID]]);
+    await step(undefined);
+    expect(mockGetConversationById.mock.calls).toEqual([[CONVO_ID], ['third']]);
+    close();
+  });
+
   it('discards a completion that resolves after the watcher has gone', async () => {
     let resolveFetch: (value: unknown) => void = () => undefined;
     mockGetConversationById.mockReturnValue(
@@ -801,6 +858,79 @@ describe('useReplyWatcher', () => {
     await waitFor(() => expect(mockListConversations).toHaveBeenCalled());
     expect(mockListConversations.mock.calls.map(([params]) => params.limit)).toContain(100);
     expect(mockListConversations.mock.calls.map(([params]) => params.limit)).not.toContain(10);
+  });
+
+  describe('asks for the running jobs when a question was asked elsewhere', () => {
+    const rows = (updatedAt: string, lastResponseAt = RESPONDED_AT) =>
+      mockListConversations.mockResolvedValue({
+        conversations: [
+          { conversationId: CONVO_ID, updatedAt, lastResponseAt },
+          { conversationId: 'other', updatedAt: RESPONDED_AT, lastResponseAt: RESPONDED_AT },
+        ],
+        nextCursor: null,
+      });
+    /** How often the jobs are asked for in one round of the timer. */
+    async function rounds(isFocused: boolean) {
+      (document.hasFocus as jest.Mock).mockReturnValue(isFocused);
+      const { queryClient } = setup({ badge: true });
+      const invalidate = jest.spyOn(queryClient, 'invalidateQueries');
+      return async () => {
+        invalidate.mockClear();
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(isFocused ? 300_000 : 30_000);
+        });
+        return invalidate.mock.calls.filter(
+          ([key]) => JSON.stringify(key) === JSON.stringify([QueryKeys.activeJobs]),
+        ).length;
+      };
+    }
+
+    it.each([true, false])('and not while nothing moves (focused: %s)', async (isFocused) => {
+      rows(RESPONDED_AT);
+      const round = await rounds(isFocused);
+      expect(await round()).toBe(0);
+
+      rows('2026-08-16T10:05:00.000Z');
+      expect(await round()).toBe(1);
+      expect(await round()).toBe(0);
+
+      const answered = '2026-08-16T10:09:00.000Z';
+      rows(answered, answered);
+      expect(await round()).toBe(0);
+
+      rows('2026-08-16T10:12:00.000Z', '2026-08-16T10:11:00.000Z');
+      expect(await round()).toBe(1);
+    });
+
+    it('and again in the next round when the jobs could not be read', async () => {
+      rows('2026-08-16T10:05:00.000Z');
+      const { queryClient } = setup({ badge: true });
+      const readJobs = jest.fn().mockResolvedValue({ activeJobIds: [] });
+      const close = new QueryObserver(queryClient, {
+        queryKey: [QueryKeys.activeJobs],
+        queryFn: readJobs,
+        staleTime: Infinity,
+      }).subscribe(() => {});
+      const round = async () => {
+        readJobs.mockClear();
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(30_000);
+        });
+        return readJobs.mock.calls.length;
+      };
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+
+      readJobs.mockRejectedValueOnce(new Error('offline'));
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+      expect(readJobs).toHaveBeenCalledTimes(2);
+      expect(await round()).toBe(1);
+      expect(await round()).toBe(0);
+      close();
+    });
   });
 
   it('refreshes only the newest page while preserving scrolled rows and cursors', async () => {

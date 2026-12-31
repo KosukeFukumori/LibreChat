@@ -32,6 +32,8 @@ export type CodeMockOptions = {
   environments: MockEnvironment[];
   /** Serve an MCP server with two tools and give Lia both. */
   mcp?: boolean;
+  /** Lia's conversation starters. */
+  starters?: string[];
 };
 
 export const LIA_ID = 'agent_liaMockAgent0000001';
@@ -195,7 +197,7 @@ async function fetchRecord(route: Route): Promise<JsonRecord> {
 
 /** Install every mock a coding agent needs; call before the first navigation. */
 export async function installCodeMocks(page: Page, options: CodeMockOptions): Promise<void> {
-  const { environments, mcp = false } = options;
+  const { environments, mcp = false, starters = [] } = options;
   const [first, second] = environments;
   const agents: JsonRecord[] = [
     agentRecord(LIA_ID, 'Lia', first, {
@@ -203,6 +205,7 @@ export async function installCodeMocks(page: Page, options: CodeMockOptions): Pr
         ? ['execute_code', ...mcpTools.map(({ pluginKey }) => pluginKey)]
         : ['execute_code'],
       agent_ids: second ? [SUBAGENT_ID] : [],
+      conversation_starters: starters,
     }),
   ];
   if (second) {
@@ -331,8 +334,8 @@ export async function installCodeMocks(page: Page, options: CodeMockOptions): Pr
   });
 }
 
-/** Open a new chat with the mocked coding agent selected and the code rail rendered. */
+/** Open a new chat with the mocked coding agent selected and its workspace control available. */
 export async function openCodeChat(page: Page): Promise<void> {
   await page.goto(`/c/new?endpoint=agents&agent_id=${LIA_ID}`, { timeout: 15000 });
-  await expect(page.getByTestId('composer-context-rail')).toBeVisible({ timeout: 30000 });
+  await expect(page.getByTestId('code-workspace')).toBeVisible({ timeout: 30000 });
 }

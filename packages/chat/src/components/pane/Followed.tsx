@@ -9,6 +9,7 @@ import type { ChatScreenMessagesSlots } from './messages';
 import type { FollowedChat } from '../../react/follow';
 import { useMessagesHost, inertSeenSource, MessagesHostProvider } from '../../react/messages/host';
 import { ChatContext, ResumePendingContext, useChatContext } from '../../react/chat/context';
+import { LiveAskPausesContext, useDrawnAskPauses } from '../../react/parts/ask';
 import { UserTurnAuthorContext } from '../../react/messages/author';
 import { useFollowedContract } from '../../react/chat/followed';
 import Thread from '../messages/thread/Thread';
@@ -76,7 +77,7 @@ function useFollowedMessagesHost(own: boolean): MessagesHost {
 /**
  * A conversation that is not the page's main one, drawn by main chat's own message list: the
  * same thread, rows, parts and scrolling, reading the chat contract it is given. The hosts those
- * rows read come from the tree it is mounted in, except the three that would act on main chat.
+ * rows read come from the tree it is mounted in, except the ones that would act on main chat.
  * It leaves the page-wide end marker and screenshot target to the main list.
  */
 export function ContractThread({
@@ -84,20 +85,28 @@ export function ContractThread({
   followed,
   slots,
   userAuthor,
+  scope,
   own = false,
 }: {
   contract: ChatContract;
   /** The conversation as read so far: its rows, and whether older ones are still to be read. */
   followed: Pick<
     FollowedChat,
-    'messages' | 'hasEarlier' | 'isLoadingEarlier' | 'isEarlierError' | 'loadEarlier'
+    | 'messages'
+    | 'hasEarlier'
+    | 'isLoadingEarlier'
+    | 'isEarlierError'
+    | 'earlierError'
+    | 'loadEarlier'
   >;
   slots?: ChatScreenMessagesSlots;
   userAuthor?: TMessageAuthor;
+  scope?: string;
   /** Whether this is a conversation of the reader's own, whose replies they catch up with here. */
   own?: boolean;
 }): ReactElement {
-  const { messages, hasEarlier, isLoadingEarlier, isEarlierError, loadEarlier } = followed;
+  const { messages, hasEarlier, isLoadingEarlier, isEarlierError, earlierError, loadEarlier } =
+    followed;
   const messagesTree = useMemo(() => buildTree({ messages }), [messages]);
   /** The rows are the package's own, under whatever of the conversation is still to be read. */
   const listSlots = useMemo<ChatScreenMessagesSlots>(
@@ -106,27 +115,32 @@ export function ContractThread({
       renderThread: (props) => (
         <>
           <EarlierMessages
-            followed={{ hasEarlier, isLoadingEarlier, isEarlierError, loadEarlier }}
+            scope={scope}
+            followed={{ hasEarlier, isLoadingEarlier, isEarlierError, earlierError, loadEarlier }}
           />
           <Thread {...props} />
         </>
       ),
       ...slots,
     }),
-    [own, slots, hasEarlier, isLoadingEarlier, isEarlierError, loadEarlier],
+    [own, scope, slots, hasEarlier, isLoadingEarlier, isEarlierError, earlierError, loadEarlier],
   );
   const messagesHost = useFollowedMessagesHost(own);
+  /** The questions open here; the host's are main chat's. */
+  const pauses = useDrawnAskPauses(messages);
   return (
     <ResumePendingContext.Provider value={false}>
       <ChatContext.Provider value={contract}>
         <MessagesHostProvider host={messagesHost}>
           <UserTurnAuthorContext.Provider value={userAuthor}>
-            <ScreenMessages
-              messagesTree={messagesTree}
-              messages={messages}
-              slots={listSlots}
-              primary={false}
-            />
+            <LiveAskPausesContext.Provider value={pauses}>
+              <ScreenMessages
+                messagesTree={messagesTree}
+                messages={messages}
+                slots={listSlots}
+                primary={false}
+              />
+            </LiveAskPausesContext.Provider>
           </UserTurnAuthorContext.Provider>
         </MessagesHostProvider>
       </ChatContext.Provider>
@@ -145,6 +159,12 @@ export default function FollowedThread({
 }: FollowedThreadProps): ReactElement {
   const contract = useFollowedContract({ id, followed, index, conversation });
   return (
-    <ContractThread contract={contract} followed={followed} slots={slots} userAuthor={userAuthor} />
+    <ContractThread
+      contract={contract}
+      followed={followed}
+      slots={slots}
+      userAuthor={userAuthor}
+      scope={id}
+    />
   );
 }

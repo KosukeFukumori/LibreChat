@@ -316,7 +316,6 @@ const loadTools = async ({
     tavily_search_results_json: timeoutOptions,
     flux: imageGenOptions,
     'stable-diffusion': imageGenOptions,
-    gemini_image_gen: imageGenOptions,
   };
 
   /** @type {Record<string, string>} */
@@ -406,6 +405,8 @@ const loadTools = async ({
         agent,
         toolRegistry,
         channel: options.artifactChannel,
+        codeExecutionContext: options.codeExecutionContext,
+        sharesRunFiles: options.runFileSharingActive,
         res: options.res,
         serverNames: options.accessibleMcpServerNames,
         upstreamTokenProvider: options.upstreamTokenProvider,

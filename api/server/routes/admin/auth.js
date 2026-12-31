@@ -47,6 +47,7 @@ const {
 const { getLdapConfig } = require('~/server/services/Config/ldap');
 const { getAppConfig } = require('~/server/services/Config');
 const getLogStores = require('~/cache/getLogStores');
+const { getSealer } = require('~/cache/sealer');
 const { getOpenIdConfig } = require('~/strategies');
 const middleware = require('~/server/middleware');
 
@@ -177,6 +178,7 @@ router.post(
   middleware.logHeaders,
   middleware.requireSameOrigin,
   middleware.loginLimiter,
+  middleware.loginRangeLimiter,
   middleware.checkBan,
   middleware.validateEmailLogin,
   loginAuth,
@@ -488,7 +490,7 @@ router.get(
     }
 
     return passport.authenticate('facebookAdmin', {
-      scope: ['public_profile'],
+      scope: ['public_profile', 'email'],
       session: false,
       state,
     })(req, res, next);
@@ -614,7 +616,7 @@ router.post('/oauth/exchange', middleware.loginLimiter, async (req, res) => {
 
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
     const requestOrigin = resolveRequestOrigin(req);
-    const result = await exchangeAdminCode(cache, code, requestOrigin, codeVerifier);
+    const result = await exchangeAdminCode(cache, code, requestOrigin, codeVerifier, getSealer());
 
     if (!result) {
       return res.status(401).json({
@@ -661,10 +663,12 @@ router.post('/oauth/exchange', middleware.loginLimiter, async (req, res) => {
  *   503 OPENID_NOT_CONFIGURED  — OpenID is not configured on this server
  *   503 GOOGLE_NOT_CONFIGURED  — Google admin OAuth is not configured on this server
  *   500 INTERNAL_ERROR         — anything else (logged server-side)
+ *
+ * `adminRefreshLimiter` answers 429 after LOGIN_MAX refused renewals (4xx) from one address.
  */
 router.post(
   '/oauth/refresh',
-  middleware.loginLimiter,
+  middleware.adminRefreshLimiter,
   middleware.checkBan,
   preAuthTenantMiddleware,
   async (req, res) => {

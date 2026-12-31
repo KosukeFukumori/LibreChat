@@ -3,6 +3,7 @@ const {
   createArtifactStore,
   createArtifactAccess,
   createArtifactFilter,
+  createArtifactImporter,
   createArtifactService,
   createArtifactBuilder,
   createArtifactSweeper,
@@ -44,6 +45,7 @@ const { createOboTrustChecker } = require('~/server/services/OboPolicyService');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { grantPermission } = require('~/server/services/PermissionService');
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
+const { clearPlugins } = require('~/server/services/AgentPlugins');
 const { getFileStrategy } = require('~/server/utils/getFileStrategy');
 const { getAppConfig } = require('~/server/services/Config');
 const isBanned = require('~/cache/accountBan');
@@ -59,6 +61,7 @@ const startArtifactSweep = createArtifactSweeper({
   getRegion: getLocalStorageRegion,
   loadConfig: () => getAppConfig({ baseOnly: true }),
   isShuttingDown: isShutdownInProgress,
+  clearPlugins,
 });
 
 const check = createArtifactAccess({ db, hasCapability });
@@ -119,6 +122,13 @@ const artifactTools = {
   live: { ...mcpSession, review: liveService.review },
   appUrl: process.env.DOMAIN_CLIENT,
   service: artifactService,
+  importer: createArtifactImporter({
+    db,
+    logger,
+    getStrategyFunctions,
+    request: createAxiosInstance(),
+    getAuthHeaders: (user) => getCodeApiAuthHeaders({ user }),
+  }),
   checker: createDraftChecker(draftWorkerPath(), {
     logger,
     isShuttingDown: isShutdownInProgress,

@@ -1,7 +1,7 @@
 import { useState, useRef, useMemo, useEffect, useContext, useCallback } from 'react';
 import { cn, useLocalize } from '@librechat/client';
+import { Tools, Constants, ContentTypes } from 'librechat-data-provider';
 import { ListChecks, MessageCircleQuestion, TriangleAlert, Users } from 'lucide-react';
-import { Tools, Constants, ContentTypes, resolveDisplayToolCall } from 'librechat-data-provider';
 import type { TAttachment, StoredContentPart } from 'librechat-data-provider';
 import type { CSSProperties } from 'react';
 import type { ToolMeta } from '../../core/parts/outcome';
@@ -10,6 +10,7 @@ import {
   LoneGroupContext,
   SoleToolContext,
   DisclosureReportContext,
+  RecoveredContext,
   GeneratedToolLabelContext,
 } from '../../react/parts/disclosure';
 import { useFoldPath, FoldRail, useRailHover, revealFoldHeader, FoldHeaderContext } from './rail';
@@ -20,12 +21,17 @@ import { hasPendingApprovalInPart, hasPendingAuthInPart } from '../../core/pendi
 import { memberKeys, ReplyContext, useKeptFocus } from '../../react/parts/memory';
 import { getToolDisplayLabel, parseToolName } from '../../core/parts/toolLabels';
 import { getOutcomeStatus, summarizeSpan } from '../../core/parts/outcome';
-import { getSubmittedAskAnswer } from '../../core/parts/questions';
+import { isToolCompleted, isLivePausedAsk } from './group/paused';
 import { ToolAuthWarning, ToolAuthWarningContext } from './auth';
 import { FOLD_RAIL_CLASSES, ROW_GLYPH_SLOT } from './rows';
+import { awaitingRefusal } from '../../react/parts/pause';
+import { useLiveAskPauses } from '../../react/parts/ask';
+import { useIsAnswered } from '../../react/parts/inputs';
 import { mapAttachments } from '../../core/attachments';
+import { getStandardToolCall } from './phase/activity';
 import { useMessagePartsHost } from '../../react/host';
 import useServerIcons from '../../react/parts/icons';
+import useToolLabels from '../../react/parts/labels';
 import useExpandCollapse from './useExpandCollapse';
 import { ASK_USER_QUESTION } from '../../core/ask';
 import StackedToolIcons from './StackedToolIcons';
@@ -37,6 +43,7 @@ import SearchVerticals from './verticals';
 import ToolGroupBody from './group/Body';
 import { DoubtCount } from './rating';
 import { useFoldParts } from './fold';
+import { Fix } from './Fix';
 
 export interface ToolCallGroupProps {
   parts: PartWithIndex[];
@@ -80,6 +87,22 @@ export type ToolCallGroupExpansionState = {
   userOverride: boolean;
 };
 
+function waitingLabel(
+  localize: ReturnType<typeof useLocalize>,
+  ran: number,
+  waiting: number,
+): string {
+  if (!ran) {
+    return localize(waiting === 1 ? 'com_ui_action_waiting' : 'com_ui_pending_actions', {
+      0: String(waiting),
+    });
+  }
+  return localize(ran === 1 ? 'com_ui_one_action_waiting' : 'com_ui_actions_waiting', {
+    0: String(ran),
+    1: String(waiting),
+  });
+}
+
 export default function ToolCallGroup({
   parts,
   isSubmitting,
@@ -99,9 +122,11 @@ export default function ToolCallGroup({
 }: ToolCallGroupProps): React.JSX.Element {
   const localize = useLocalize();
   const host = useMessagePartsHost();
+  const liveAskPauses = useLiveAskPauses();
   /** The host's preference, so an embedding host that turns smoothing off is honored. */
   const smoothStreaming = host.useSmoothStreaming();
   const { names: mcpServerNames, icons: mcpIconMap } = useServerIcons();
+  const findLabel = useToolLabels();
   const rootRef = useRef<HTMLDivElement | null>(null);
   useFoldParts(rootRef, parts);
   const headerRef = useRef<HTMLDivElement | null>(null);
@@ -119,30 +144,45 @@ export default function ToolCallGroup({
   /** `parts` may include interleaved reasoning ("Thoughts") parts that render
    *  inside the body but are not actions. Count and summarize only the real
    *  tool calls so the header and stacked icons stay accurate. */
-  const toolMetadata = useMemo(() => {
+  const recovered = useContext(RecoveredContext);
+  const toolEntries = useMemo(() => {
     const summary = summarizeSpan(
       parts.map(({ part }) => part),
       attachmentsByToolCallId,
+      recovered,
     );
-    return parts.map(({ part }) => summary.metaOf(part)).filter((m): m is ToolMeta => m != null);
-  }, [parts, attachmentsByToolCallId]);
-  const count = toolMetadata.length;
+    const entries: Array<{ meta: ToolMeta; part: StoredContentPart }> = [];
+    for (const { part } of parts) {
+      const meta = summary.metaOf(part);
+      if (meta == null) {
+        continue;
+      }
+      const refused = isSubmitting && !meta.hasOutput && awaitingRefusal(getStandardToolCall(part));
+      entries.push({ meta: refused ? { ...meta, notRun: true } : meta, part });
+    }
+    return entries;
+  }, [parts, attachmentsByToolCallId, recovered, isSubmitting]);
+  const count = toolEntries.length;
   const generatedPhaseLabel = useContext(GeneratedToolLabelContext);
   const phaseSole = useContext(SoleToolContext);
   const parentActionSlot = useContext(HeaderActionSlotContext);
   const [actionSlot, setActionSlot] = useState<HTMLSpanElement | null>(null);
-  /** Approval state is read from the RAW parts, not `toolMetadata`: a pending
+  /** Approval state is read from the RAW parts, not `toolEntries`: a pending
    *  call can be nested inside a subagent's content, which never surfaces as
    *  a tool entry here. */
-  const hasPendingApproval = useMemo(
-    () => parts.some(({ part }) => hasPendingApprovalInPart(part)),
-    [parts],
+  const isAnswered = useIsAnswered();
+  const pendingCount = useMemo(
+    () => parts.reduce((n, { part }) => n + Number(hasPendingApprovalInPart(part, isAnswered)), 0),
+    [parts, isAnswered],
   );
+  const hasPendingApproval = pendingCount > 0;
   const activityLabel = getBatchActivityLabelPart(labelPart?.part);
   const activityLabelText = getActivityLabelText(activityLabel);
   /** The label's verdict outranks the calls' only when the whole batch failed;
    *  a partial batch has mixed outcomes, and its failed rows say what went wrong. */
-  const activityFailed = activityLabel?.status === 'failed';
+  const activityFailed =
+    activityLabel?.status === 'failed' &&
+    (count === 0 || toolEntries.every(({ meta }) => meta.failed));
   /** A settled, filled label is itself a completion proof: the PostToolBatch
    *  claim only happens after every output in the batch returned. Without
    *  it, a tool that legitimately returns an empty string reads as
@@ -157,24 +197,71 @@ export default function ToolCallGroup({
    *  not contradict the row it sits above. */
   const detachedRunning = useMemo(
     () =>
-      toolMetadata.some(
-        (m) =>
-          m.background === 'running' &&
-          !m.cancelled &&
-          !m.failed &&
-          parseToolName(m.name, mcpServerNames).friendlyKey === 'com_ui_tool_name_code',
+      toolEntries.some(
+        ({ meta }) =>
+          meta.background === 'running' &&
+          !meta.cancelled &&
+          !meta.failed &&
+          parseToolName(meta.name, mcpServerNames).friendlyKey === 'com_ui_tool_name_code',
       ),
-    [toolMetadata, mcpServerNames],
+    [toolEntries, mcpServerNames],
   );
-  const allCompleted = useMemo(
-    () => !detachedRunning && (labelSettled || toolMetadata.every((m) => m.hasOutput === true)),
-    [toolMetadata, labelSettled, detachedRunning],
-  );
+  const {
+    allCompleted,
+    ran,
+    pausedAskCount,
+    hasLiveAskPause,
+    hasRunningCall,
+    hasActiveToolCall,
+    preparingCount,
+    executingCount,
+  } = useMemo(() => {
+    let ran = 0;
+    let everyCompleted = true;
+    let pausedAsk = 0;
+    let activeNonPaused = false;
+    let activeAny = false;
+    let preparing = 0;
+    let executing = 0;
+    for (const { meta, part } of toolEntries) {
+      if (meta.notRun) continue;
+      const completed = isToolCompleted(meta, part);
+      if (!meta.unreported && (completed || meta.failed || meta.cancelled)) ran++;
+      if (completed) {
+        continue;
+      }
+      everyCompleted = false;
+      activeAny = true;
+      if (hasPendingApprovalInPart(part, isAnswered)) continue;
+      if (isSubmitting && isLivePausedAsk(meta, part, liveAskPauses)) {
+        pausedAsk++;
+        continue;
+      }
+      if (!meta.failed && !meta.cancelled) {
+        if (meta.preparing) {
+          preparing++;
+        } else {
+          executing++;
+        }
+        activeNonPaused = true;
+      }
+    }
+    return {
+      ran,
+      allCompleted: !detachedRunning && pausedAsk === 0 && (labelSettled || everyCompleted),
+      pausedAskCount: pausedAsk,
+      hasLiveAskPause: pausedAsk > 0,
+      hasRunningCall: detachedRunning || (isSubmitting && !labelSettled && activeNonPaused),
+      hasActiveToolCall: isSubmitting && activeAny,
+      preparingCount: preparing,
+      executingCount: executing,
+    };
+  }, [toolEntries, isSubmitting, labelSettled, detachedRunning, liveAskPauses, isAnswered]);
   const sourceDomains = useMemo(
     () => getSourceDomains(sourceAttachments ?? groupAttachments, 3),
     [sourceAttachments, groupAttachments],
   );
-  const iconToolNames = useMemo(() => toolMetadata.map((m) => m.iconName), [toolMetadata]);
+  const iconToolNames = useMemo(() => toolEntries.map(({ meta }) => meta.iconName), [toolEntries]);
 
   /** Summarize tool families and outcomes without repeating call counts. */
   const activitySummary = useMemo(() => {
@@ -189,17 +276,9 @@ export default function ToolCallGroup({
     let unreportedCount = 0;
     let emptyCount = 0;
     let doubtfulCount = 0;
-    let preparingCount = 0;
-    let executingCount = 0;
+    let notRunCount = 0;
 
-    for (const tool of toolMetadata) {
-      if (!tool.hasOutput && !tool.failed && !tool.cancelled) {
-        if (tool.preparing) {
-          preparingCount++;
-        } else {
-          executingCount++;
-        }
-      }
+    for (const { meta: tool } of toolEntries) {
       if (tool.name === Tools.web_search) {
         webSearchCount++;
       } else if (tool.name === 'file_search' || tool.name === 'retrieval') {
@@ -223,13 +302,19 @@ export default function ToolCallGroup({
       if (tool.doubtful) {
         doubtfulCount++;
       }
+      if (tool.notRun) {
+        notRunCount++;
+      }
       if (tool.unreported) {
         unreportedCount++;
       }
       if (!tool.name) {
         continue;
       }
-      const label = tool.label ?? getToolDisplayLabel(tool.name, localize, mcpServerNames);
+      const label =
+        tool.label ??
+        findLabel(tool.name)?.name ??
+        getToolDisplayLabel(tool.name, localize, mcpServerNames);
       toolLabels.add(label);
     }
 
@@ -250,11 +335,10 @@ export default function ToolCallGroup({
       unreportedCount,
       emptyCount,
       doubtfulCount,
-      preparingCount,
-      executingCount,
+      notRunCount,
       toolNameSummary,
     };
-  }, [toolMetadata, localize, mcpServerNames]);
+  }, [toolEntries, localize, mcpServerNames, findLabel]);
 
   /** Reasoning interleaved with the tool calls renders inside the body but is
    *  hidden while collapsed. Note it in the header's accessible label so screen
@@ -288,59 +372,35 @@ export default function ToolCallGroup({
     activitySummary.askQuestionCount > 0 && activitySummary.askQuestionCount === count;
   const allTaskChecks =
     activitySummary.taskCheckCount > 0 && activitySummary.taskCheckCount === count;
-  /**
-   * An answered question is the group's completion proof. The `tool_call`
-   * part carries no output until the turn finalizes, so `allCompleted` stays
-   * false and the header read "Asking 1 question" for the rest of the turn,
-   * long after the user answered. Position cannot settle it either: a LIVE
-   * pause appends its interactive card after this group, so the group is not
-   * the message's last part precisely while the question is open.
-   *
-   * The locally-recorded answer is the same fallback the durable record card
-   * uses — the streaming handler's message copy can overwrite the optimistic
-   * output stamp mid-stream, and only this survives it.
-   */
-  const askQuestionsAnswered = useMemo(
-    () =>
-      parts.every(({ part }) => {
-        if (part.type !== ContentTypes.TOOL_CALL) {
-          return true;
-        }
-        const toolCall = part[ContentTypes.TOOL_CALL] as
-          | { name?: string; id?: string; args?: unknown; output?: string | null }
-          | undefined;
-        if (toolCall == null || resolveDisplayToolCall(toolCall).name !== ASK_USER_QUESTION) {
-          return true;
-        }
-        return (
-          (toolCall.output?.length ?? 0) > 0 || getSubmittedAskAnswer(toolCall.id) !== undefined
-        );
-      }),
-    [parts],
-  );
-  /** Past tense once the turn is settled — matches the Asking/Asked record
-   *  card. While a multi-question turn streams, the still-open question's
-   *  tool_call part has no output yet, so keep the present tense. */
   /** A detached task keeps the group in the running tense after the response
    *  ends: its handle is the call's output, but the work is still going. */
   const groupDone = (allCompleted || !isSubmitting) && !detachedRunning;
-  const askQuestionsDone = allAskQuestions && (groupDone || askQuestionsAnswered);
-
-  /** One verdict for the header's tense, its glyph and its icon animation —
-   *  they read as a single control, so a group whose label already says
-   *  "Asked 1 question" must not keep pulsing beside it. */
-  const isGroupLive = allAskQuestions ? !askQuestionsDone : !groupDone;
+  const isGroupLive = !groupDone;
+  /** Only pulse the header icon while a call is actually running: a group
+   *  paused solely on a live question is waiting on the reader, whereas a
+   *  sibling running or detached background call keeps the pulse. */
+  const isIconAnimating = isGroupLive && hasRunningCall;
 
   /** For a single-tool group, lead with the tool's own (capitalized) label
    *  instead of the generic "Used 1 tool: name", which reads awkwardly. */
   const singleToolIsCode =
-    toolMetadata[0]?.name != null &&
-    parseToolName(toolMetadata[0].name, mcpServerNames).friendlyKey === 'com_ui_tool_name_code';
+    toolEntries[0]?.meta.name != null &&
+    parseToolName(toolEntries[0].meta.name, mcpServerNames).friendlyKey === 'com_ui_tool_name_code';
+  /** The host's words for that tool, unless the call brought a label of its own. */
+  const singleToolWords = useMemo(() => {
+    const tool = toolEntries[0]?.meta;
+    return tool?.name && tool.label == null ? findLabel(tool.name) : undefined;
+  }, [toolEntries, findLabel]);
   const singleToolLabel = useMemo(() => {
-    const [tool] = toolMetadata;
-    const raw = tool?.label ?? getToolDisplayLabel(tool?.name ?? '', localize, mcpServerNames);
+    const tool = toolEntries[0]?.meta;
+    const raw =
+      tool?.label ??
+      singleToolWords?.name ??
+      getToolDisplayLabel(tool?.name ?? '', localize, mcpServerNames);
     return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : '';
-  }, [toolMetadata, localize, mcpServerNames]);
+  }, [toolEntries, singleToolWords, localize, mcpServerNames]);
+  /** Inside a sentence, such as "Failed: table list", the host's name stays as it wrote it. */
+  const singleToolSubject = singleToolWords?.name ?? singleToolLabel;
 
   const autoExpand = host.useAutoExpandTools();
   /** A labeled activity block is summarized by its header, so it collapses
@@ -355,11 +415,12 @@ export default function ToolCallGroup({
    *  hand (on reload the body is not even mounted). */
   const autoCollapse =
     !autoExpand &&
+    !hasPendingApproval &&
     !(showThinking && hasReasoning) &&
     allCompleted &&
     (!isSubmitting || labelSettled || followedByAnswer) &&
     (count >= 1 || activityLabelText.length > 0);
-  const suppressAutoExpand = withinActivityPhase && !hasPendingApproval;
+  const suppressAutoExpand = withinActivityPhase && !hasPendingApproval && !hasLiveAskPause;
   const reply = useContext(ReplyContext);
   const keysOf = useCallback(
     (items: PartWithIndex[]) =>
@@ -381,10 +442,16 @@ export default function ToolCallGroup({
     recalled ?? (autoExpand || (!autoCollapse && !suppressAutoExpand)),
   );
   const [userOverride, setUserOverride] = useState(recalled != null);
-  /** A sole call's title replaces the group's header, unless the reader closed the group. */
-  const flattenGroup = generatedPhaseLabel && count === 1 && !(userOverride && !isExpanded);
+  // Both live and settled phases already own the disclosure, focus and failure action.
+  const flattenGroup =
+    parentPhaseOwnsFailurePill ||
+    withinActivityPhase ||
+    (generatedPhaseLabel && count === 1 && !(userOverride && !isExpanded));
+  /** A shown title names a lone call in place of the call's own row. A group without its header
+   *  names nothing, unless the phase above it was named for this very call. */
+  const loneTitled = count === 1 && !hasReasoning && (!flattenGroup || generatedPhaseLabel);
   const [shouldRenderBody, setShouldRenderBody] = useState(isExpanded);
-  useFoldPath(rootRef, shouldRenderBody);
+  useFoldPath(rootRef, flattenGroup || shouldRenderBody);
   const previousIsExpandedRef = useRef(isExpanded);
   const { style: expandStyle, ref: expandRef } = useExpandCollapse(flattenGroup || isExpanded);
   const notifyLayoutChange = useCallback(() => {
@@ -418,7 +485,7 @@ export default function ToolCallGroup({
   }, [chosen, userOverride]);
 
   useEffect(() => {
-    if (autoCollapse && !userOverride && chosenRef.current !== true) {
+    if (!flattenGroup && autoCollapse && !userOverride && chosenRef.current !== true) {
       /** A row that held focus goes inert with the collapse, so focus moves to
        *  the header first rather than falling to the document. */
       const header = headerRef.current?.querySelector<HTMLElement>('button');
@@ -434,7 +501,7 @@ export default function ToolCallGroup({
       }
       setIsExpanded(false);
     }
-  }, [autoCollapse, userOverride]);
+  }, [autoCollapse, userOverride, flattenGroup]);
 
   const report = useContext(DisclosureReportContext);
   /** Read when told, so the rows inside keep the same `onToolExpand` while the group opens and
@@ -483,7 +550,7 @@ export default function ToolCallGroup({
    *  opens, then issues the request to its rows once they are mounted — a
    *  request passed straight through would reach rows that do not exist yet. */
   const { value: revealValue, requestReveal } = useFailedRevealTrigger(
-    isExpanded && shouldRenderBody,
+    flattenGroup || (isExpanded && shouldRenderBody),
   );
   const handleRevealFailed = useCallback(() => {
     handleToolExpand();
@@ -534,7 +601,7 @@ export default function ToolCallGroup({
    *  read as the activity the assistant performed. Mixed implementation-level
    *  tool calls fall back to the user-facing concept of "actions". */
   const resolveGroupLabel = (): string => {
-    if (isGroupLive && activitySummary.preparingCount > 0 && activitySummary.executingCount === 0) {
+    if (isGroupLive && preparingCount > 0 && executingCount === 0) {
       /** A batch of subagents being written reads as the agents it is about to start. */
       if (allSubagents) {
         return count === 1
@@ -543,15 +610,21 @@ export default function ToolCallGroup({
       }
       if (count === 1) {
         return singleToolLabel
-          ? localize('com_ui_tool_preparing', { 0: singleToolLabel })
+          ? localize('com_ui_tool_preparing', { 0: singleToolSubject })
           : localize('com_ui_preparing_action');
       }
       return localize(
-        activitySummary.preparingCount === 1
-          ? 'com_ui_preparing_one_action'
-          : 'com_ui_preparing_n_actions',
-        { 0: String(activitySummary.preparingCount) },
+        preparingCount === 1 ? 'com_ui_preparing_one_action' : 'com_ui_preparing_n_actions',
+        { 0: String(preparingCount) },
       );
+    }
+    /** No verb below holds for a call that never ran, so the header only counts them. */
+    if (groupDone && activitySummary.notRunCount > 0) {
+      return count === 1
+        ? localize('com_ui_not_run_subject', {
+            0: singleToolSubject || localize('com_ui_tool_call'),
+          })
+        : localize('com_ui_n_actions', { 0: String(count) });
     }
     if (allSubagents) {
       if (count === 1) {
@@ -563,11 +636,9 @@ export default function ToolCallGroup({
     }
     if (allAskQuestions) {
       if (count === 1) {
-        return localize(
-          askQuestionsDone ? 'com_ui_asked_one_question' : 'com_ui_asking_one_question',
-        );
+        return localize(groupDone ? 'com_ui_asked_one_question' : 'com_ui_asking_one_question');
       }
-      return askQuestionsDone
+      return groupDone
         ? localize('com_ui_asked_n_questions', { 0: String(count) })
         : localize('com_ui_asking_n_questions', { 0: String(count) });
     }
@@ -589,13 +660,13 @@ export default function ToolCallGroup({
     }
     if (count === 1) {
       /** A bare "Code" reads as a category, not as what the call is doing, so
-       *  the code tool says the verb its live row says. Other tools already
-       *  name an action ("Create File"). */
-      if (singleToolLabel && singleToolIsCode) {
+       *  the code tool says the verb its live row says, and so does a tool the
+       *  host has words for. Other tools already name an action ("Create File"). */
+      if (singleToolLabel && (singleToolIsCode || singleToolWords)) {
         /** Only a success signal earns "Ran": a detached task's output is its
          *  handle, a stopped or failed call did not run to the end, and a
          *  legacy record that was cut off has no output to show for it. */
-        const only = toolMetadata[0];
+        const only = toolEntries[0]?.meta;
         const rawCall = parts.find(({ part }) => part.type === ContentTypes.TOOL_CALL)?.part;
         const legacyCall =
           rawCall?.type === ContentTypes.TOOL_CALL
@@ -607,17 +678,21 @@ export default function ToolCallGroup({
         const interrupted =
           !isSubmitting && legacyCall?.runStepStatus == null && (legacyCall?.progress ?? 0.1) < 1;
         if (only?.failed) {
-          return localize('com_ui_failed_subject', { 0: singleToolLabel });
+          return localize('com_ui_failed_subject', { 0: singleToolSubject });
         }
         if (only?.cancelled || interrupted) {
           return localize('com_ui_cancelled');
         }
         if (!groupDone) {
-          return localize('com_ui_running_var', { 0: singleToolLabel });
+          return singleToolWords?.running ?? localize('com_ui_running_var', { 0: singleToolLabel });
         }
-        return only?.hasOutput
-          ? localize('com_ui_completed_function', { 0: singleToolLabel })
-          : singleToolLabel;
+        if (!only?.hasOutput) {
+          return singleToolLabel;
+        }
+        return (
+          singleToolWords?.completed ??
+          localize('com_ui_completed_function', { 0: singleToolLabel })
+        );
       }
       return singleToolLabel || localize('com_ui_used_one_tool');
     }
@@ -629,10 +704,10 @@ export default function ToolCallGroup({
       { 0: String(count) },
     );
   };
-  /** The generated line wins over the generic category verb — but only once
-   *  it exists. An unfilled label part leaves the block rendering exactly as
-   *  it would without the feature. */
-  const groupLabel = activityLabelText.length > 0 ? activityLabelText : resolveGroupLabel();
+  const waitingCount = pendingCount + pausedAskCount;
+  const waiting = isSubmitting && waitingCount > 0 && !hasRunningCall;
+  const title = activityLabelText.length > 0 ? activityLabelText : resolveGroupLabel();
+  const groupLabel = waiting ? waitingLabel(localize, ran, waitingCount) : title;
   const groupDetailParts: string[] = [];
   if (searchesOnly && count > 1) {
     groupDetailParts.push(localize('com_ui_n_searches', { 0: String(count) }));
@@ -654,15 +729,25 @@ export default function ToolCallGroup({
   /** A stopped action is settled but not successful, and its only other notice
    *  lives inside the panel the group is about to collapse, so the header has
    *  to say so. */
-  if (activitySummary.cancelledCount > 0) {
-    groupDetailParts.push(
-      localize(
-        activitySummary.cancelledCount === 1
-          ? 'com_ui_one_action_cancelled'
-          : 'com_ui_n_actions_cancelled',
-        { 0: String(activitySummary.cancelledCount) },
-      ),
-    );
+  const cancelledNote =
+    activitySummary.cancelledCount > 0
+      ? localize(
+          activitySummary.cancelledCount === 1
+            ? 'com_ui_one_action_cancelled'
+            : 'com_ui_n_actions_cancelled',
+          { 0: String(activitySummary.cancelledCount) },
+        )
+      : '';
+  if (cancelledNote !== '') {
+    groupDetailParts.push(cancelledNote);
+  }
+  /** The label of a lone call says so, unless it was written for it. */
+  const notRunNote =
+    activitySummary.notRunCount > 0 && (count > 1 || activityLabelText.length > 0)
+      ? localize('com_ui_n_actions_not_run', { 0: String(activitySummary.notRunCount) })
+      : '';
+  if (notRunNote !== '') {
+    groupDetailParts.push(notRunNote);
   }
   /** A lone call says so on its own row, so its header adds no count. */
   const emptyNote =
@@ -682,7 +767,7 @@ export default function ToolCallGroup({
       ),
     );
   }
-  const groupDetail = groupDetailParts.filter(Boolean).join(' · ');
+  const groupDetail = groupDetailParts.filter(Boolean).join(', ');
   const { doubtfulCount } = activitySummary;
   const groupAriaLabel = [
     groupLabel,
@@ -692,9 +777,12 @@ export default function ToolCallGroup({
   ]
     .filter(Boolean)
     .join(', ');
+  /** Never cut. In the order of the phase header. */
+  const headerNotes = [cancelledNote, emptyNote, notRunNote].filter(Boolean);
   const visibleGroupDetail = groupDetailParts
-    .filter((part) => part && part !== failedNote && part !== emptyNote)
-    .join(' · ');
+    .filter((part) => part && part !== failedNote && !headerNotes.includes(part))
+    .join(', ');
+  const headerNote = headerNotes.join(', ');
   /** Single category glyph for homogeneous groups (else StackedToolIcons). */
   let CategoryIcon = ListChecks;
   if (allSubagents) {
@@ -702,7 +790,16 @@ export default function ToolCallGroup({
   } else if (allAskQuestions) {
     CategoryIcon = MessageCircleQuestion;
   }
+  const recoveredAttempt =
+    recovered.size > 0 &&
+    parts.some(
+      ({ part }) =>
+        part.type === ContentTypes.TOOL_CALL &&
+        part.tool_call?.id != null &&
+        recovered.has(part.tool_call.id),
+    );
   const partialMarkerFallback =
+    !recoveredAttempt &&
     activityLabel?.status === 'partial' &&
     (activitySummary.failedCount === 0 || activitySummary.failedCount >= count);
   const iconStatus = activityFailed
@@ -713,10 +810,6 @@ export default function ToolCallGroup({
         total: count,
       });
 
-  const hasActiveToolCall = useMemo(
-    () => isSubmitting && toolMetadata.some((m) => m && !m.hasOutput),
-    [toolMetadata, isSubmitting],
-  );
   const hasPendingAuthRequest = useMemo(
     () => parts.some(({ part }) => hasPendingAuthInPart(part)),
     [parts],
@@ -738,9 +831,19 @@ export default function ToolCallGroup({
     <HeaderActionSlotContext.Provider value={flattenGroup ? parentActionSlot : actionSlot}>
       <div className="mt-1 mb-2" ref={setRoot} data-fold-root={flattenGroup ? undefined : ''}>
         <ToolGroupHeader
-          label={groupLabel}
+          label={
+            isGroupLive &&
+            count > 1 &&
+            executingCount > 0 &&
+            !allAskQuestions &&
+            !allSubagents &&
+            !searchesOnly &&
+            !activityLabelText
+              ? `${localize('com_ui_background_tasks_running')} ${executingCount}`
+              : groupLabel
+          }
           detail={visibleGroupDetail}
-          note={emptyNote}
+          note={headerNote}
           doubt={doubtfulCount > 0 && <DoubtCount count={doubtfulCount} />}
           ariaLabel={groupAriaLabel}
           expanded={isExpanded}
@@ -749,6 +852,11 @@ export default function ToolCallGroup({
           hover={railHover}
           headerRef={headerRef}
           actionSlotRef={setActionSlot}
+          suggestion={
+            !flattenGroup &&
+            !isExpanded &&
+            activitySummary.failedCount > 0 && <Fix parts={toolEntries.map(({ part }) => part)} />
+          }
           onToggle={handleToggle}
           failure={
             !withinActivityPhase && !parentPhaseOwnsFailurePill
@@ -768,7 +876,7 @@ export default function ToolCallGroup({
                     className={cn(
                       ROW_GLYPH_SLOT,
                       'text-text-secondary',
-                      isGroupLive && 'text-text-primary animate-pulse',
+                      isIconAnimating && 'text-text-primary animate-pulse',
                     )}
                     aria-hidden="true"
                   >
@@ -783,7 +891,7 @@ export default function ToolCallGroup({
                       maxIcons={4}
                       sourceDomains={sourceDomains}
                       status={iconStatus}
-                      isAnimating={isGroupLive}
+                      isAnimating={isIconAnimating}
                     />
                   </div>
                 ))}
@@ -824,13 +932,9 @@ export default function ToolCallGroup({
               <ToolAuthWarningContext.Provider value>
                 <FailedRevealContext.Provider value={revealValue}>
                   <GeneratedToolLabelContext.Provider
-                    value={
-                      count === 1 &&
-                      !hasReasoning &&
-                      (activityLabelText.length > 0 || generatedPhaseLabel)
-                    }
+                    value={loneTitled && (activityLabelText.length > 0 || generatedPhaseLabel)}
                   >
-                    <LoneGroupContext.Provider value={count === 1 && !hasReasoning}>
+                    <LoneGroupContext.Provider value={loneTitled}>
                       <SoleToolContext.Provider value={!hasReasoning && (phaseSole ?? count === 1)}>
                         <ToolGroupBody
                           parts={parts}

@@ -67,6 +67,7 @@ jest.mock('@librechat/api', () => ({
   }),
   createProjectHandlers: mockCreateProjectHandlers,
   createProjectSummarizer: jest.fn(),
+  createProjectHandOver: () => ({ handOver: mockHandler, countShared: mockHandler }),
 }));
 jest.mock('~/models', () => ({
   getRoleByName: (...args) => mockGetRoleByName(...args),
@@ -213,6 +214,18 @@ const routeCases = [
     resolvesConfig: false,
   },
   {
+    name: 'count shared projects',
+    method: 'get',
+    path: '/api/projects/owned/shared',
+    resolvesConfig: false,
+  },
+  {
+    name: 'hand projects over',
+    method: 'post',
+    path: '/api/projects/project-id/owner',
+    resolvesConfig: false,
+  },
+  {
     name: 'get projects',
     method: 'get',
     path: '/api/projects/project-id',
@@ -283,15 +296,30 @@ describe('Projects route permissions', () => {
     mockGetRoleByName.mockReset();
   });
 
-  it.each(routeCases)('$name answers 403 without PROJECTS.USE', async ({ method, path }) => {
-    mockGetRoleByName.mockResolvedValue(projectsRole({ USE: false, CREATE: true }));
+  const counting = ({ name }) => name === 'count shared projects';
+
+  it('counts the shared projects that go with an account, also without PROJECTS.USE', async () => {
+    mockGetRoleByName.mockResolvedValue(projectsRole({ USE: false, CREATE: false }));
+    const { method, path } = routeCases.find(counting);
 
     const response = await member[method](path);
 
-    expect(response.status).toBe(403);
-    expect(mockHandler).not.toHaveBeenCalled();
-    expect(mockGetRoleByName).toHaveBeenCalledWith('USER');
+    expect(response.status).toBe(200);
+    expect(mockHandler).toHaveBeenCalledTimes(1);
   });
+
+  it.each(routeCases.filter((route) => !counting(route)))(
+    '$name answers 403 without PROJECTS.USE',
+    async ({ method, path }) => {
+      mockGetRoleByName.mockResolvedValue(projectsRole({ USE: false, CREATE: true }));
+
+      const response = await member[method](path);
+
+      expect(response.status).toBe(403);
+      expect(mockHandler).not.toHaveBeenCalled();
+      expect(mockGetRoleByName).toHaveBeenCalledWith('USER');
+    },
+  );
 
   it.each(routeCases)('$name refuses a banned account first', async ({ method, path }) => {
     mockCheckBan.mockImplementationOnce((_req, res) => res.status(403).json({ message: 'banned' }));

@@ -3473,7 +3473,7 @@ describe('createToolExecuteHandler', () => {
         { id: 'call_gate_on', name: Constants.SKILL_TOOL, args: { skillName: 'brand-guidelines' } },
       ]);
 
-      expect(listSkillFiles).toHaveBeenCalledWith(SKILL_ID);
+      expect(listSkillFiles).toHaveBeenCalledWith(SKILL_ID, 1);
     });
 
     it('returns a raw-free filter error without injecting a blocked bundled file', async () => {
@@ -8400,6 +8400,80 @@ describe('createToolExecuteHandler', () => {
       );
     });
 
+    describe('copying into an artifact', () => {
+      const fresh = {
+        id: 'fresh-1',
+        resource_id: 'user-1',
+        storage_session_id: 'sess-fresh',
+        name: 'input.csv',
+        kind: 'user' as const,
+      };
+      const copy = (id: string, name = 'create_artifact') => ({
+        id,
+        name,
+        args: { title: 'Hours', from_workspace: [{ path: '/mnt/data/input.csv' }] },
+      });
+      const plain = { id: 'plain', name: 'create_artifact', args: { title: 'Hours', files: [] } };
+
+      function makeArtifactHandler(provisionFiles: jest.Mock) {
+        const seen: Array<{ id?: unknown; files?: unknown }> = [];
+        const artifactTool = (name: string) => ({
+          name,
+          invoke: jest.fn(async (_args: unknown, config: { toolCall: Record<string, unknown> }) => {
+            seen.push({ id: config.toolCall.id, files: config.toolCall._injected_files });
+            return { content: '{"saved":true}' };
+          }),
+        });
+        const handler = createToolExecuteHandler({
+          provisionFiles,
+          loadTools: jest.fn(async () => ({
+            loadedTools: ['create_artifact', 'update_artifact'].map(artifactTool) as never,
+            configurable: { req, codeEnvAvailable: true },
+          })),
+        });
+        return { handler, seen };
+      }
+
+      it.each(['create_artifact', 'update_artifact'])(
+        'gives %s the files that the sandbox does not hold yet, prepared as for a read',
+        async (name) => {
+          const provisionFiles = jest.fn(async () => [fresh]);
+          const { handler, seen } = makeArtifactHandler(provisionFiles);
+
+          const [result] = await invokeHandler(handler, [copy('copy', name)]);
+
+          expect(result.status).toBe('success');
+          expect(provisionFiles.mock.calls[0]).toEqual(
+            expect.arrayContaining([[name, Constants.READ_FILE]]),
+          );
+          expect(seen).toEqual([{ id: 'copy', files: [fresh] }]);
+        },
+      );
+
+      it('prepares nothing for a call that copies nothing', async () => {
+        const provisionFiles = jest.fn(async () => []);
+        const { handler, seen } = makeArtifactHandler(provisionFiles);
+
+        await invokeHandler(handler, [plain]);
+
+        expect(provisionFiles.mock.calls[0]).toEqual(expect.arrayContaining([['create_artifact']]));
+        expect(seen).toEqual([{ id: 'plain', files: undefined }]);
+      });
+
+      it('refuses only the call that copies when the files could not be prepared', async () => {
+        const provisionFiles = jest.fn(async () => {
+          throw new Error('the sandbox is away');
+        });
+        const { handler, seen } = makeArtifactHandler(provisionFiles);
+
+        const results = await invokeHandler(handler, [copy('copy'), plain]);
+
+        expect(results.map(({ status }) => status)).toEqual(['error', 'success']);
+        expect(results[0].errorMessage).toContain('The required files could not be prepared.');
+        expect(seen.map(({ id }) => id)).toEqual(['plain']);
+      });
+    });
+
     it('rejects exact replacement amplification before writing a non-attached sandbox file', async () => {
       const writeSandboxFile = jest.fn();
       const handler = makeSandboxAuthoringHandler({
@@ -10791,7 +10865,7 @@ describe('createToolExecuteHandler', () => {
       const { read, getSkillFileByPath } = readFixture('cached', text, undefined, path);
       const result = await read({ max_lines: 1 });
       expect(result.status).toBe('success');
-      expect(getSkillFileByPath).toHaveBeenCalledWith(expect.anything(), relativePath);
+      expect(getSkillFileByPath).toHaveBeenCalledWith(expect.anything(), relativePath, 1);
     });
 
     it.each(sources)('preserves a no-range full read for %s text', async (source) => {
@@ -12999,25 +13073,17 @@ describe('createToolExecuteHandler', () => {
     });
 
     describe('binary file guard', () => {
-      /* 1x1 transparent PNG; decoded bytes start with the PNG magic so the
-       * handler's `sniffImageMime` resolves `image/png` regardless of the
-       * path extension. `pngBytes` feeds the integrity check that guards
-       * against codeapi truncating a large `/exec` stdout. */
+      /* Whole pictures of 3x2 pixels: they are decoded before the model gets them. `pngBytes`
+       * feeds the check against codeapi truncating a large `/exec` stdout. */
       const PNG_B64 =
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+        'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWNQTX4NQQxwFgBSZAizGC/rIwAAAABJRU5ErkJggg==';
       const pngBytes = Buffer.from(PNG_B64, 'base64').length;
-
-      /* Minimal magic-byte headers for the other supported formats — enough
-       * for `sniffImageMime` to resolve the MIME from the actual bytes. The
-       * `read_file` MIME is always sniffed, never taken from the extension. */
       const b64 = (bytes: number[]) => Buffer.from(bytes).toString('base64');
-      const JPEG_B64 = b64([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-      const GIF_B64 = b64([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00]);
-      /* RIFF container with a size field (bytes 4-7 LE = 12) that matches the
-       * 20-byte total, so the completeness check accepts it as intact. */
-      const WEBP_B64 = b64([
-        0x52, 0x49, 0x46, 0x46, 0x0c, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0, 0, 0, 0, 0, 0, 0, 0,
-      ]);
+      const JPEG_B64 =
+        '/9j/2wBDABQODxIPDRQSEBIXFRQYHjIhHhwcHj0sLiQySUBMS0dARkVQWnNiUFVtVkVGZIhlbXd7gYKBTmCNl4x9lnN+gXz/2wBDARUXFx4aHjshITt8U0ZTfHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHz/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAT/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAABf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AIgDw9//2Q==';
+      const GIF_B64 = 'R0lGODlhAwACAIAAAExpcSVj6yH5BAUAAAAALAAAAAADAAIAAAICjF8AOw==';
+      const WEBP_B64 =
+        'UklGRjoAAABXRUJQVlA4IC4AAADQAQCdASoDAAIAAUAmJaACdLoB+AADsAD+71Ev/ucD2cD2cD+Ov/5sCBmh86AA';
       /* PNG magic header with NO IEND trailer — a truncated/interrupted write. */
       const TRUNCATED_PNG_B64 = b64([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
       /* Plausible text bytes with no image magic — a file mislabeled `.png`. */
@@ -13192,8 +13258,14 @@ describe('createToolExecuteHandler', () => {
           ]);
 
           expect(result.status).toBe('success');
-          expect(result.content).toContain(expectedMime);
-          expect(imageUrlOf(result)).toBe(`data:${expectedMime};base64,${base64}`);
+          expect(result.content).toContain(`${expectedMime}, 3x2)`);
+          /* Not every provider takes GIF and WebP, so those two are sent as PNG. */
+          const url = imageUrlOf(result);
+          if (ext === '.gif' || ext === '.webp') {
+            expect(url).toMatch(/^data:image\/png;base64,/);
+          } else {
+            expect(url).toBe(`data:${expectedMime};base64,${base64}`);
+          }
         },
       );
 
