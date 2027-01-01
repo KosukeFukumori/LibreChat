@@ -4,6 +4,7 @@ import {
   collectReachableAgents,
   resolveCodeWorkspaceLock,
   inferCodeEnvironmentMode,
+  resolveWorkspaceState,
   resolveCodeWorkspaceStatus,
   resolveCodeWorkspaceMetadata,
   resolveCodeWorkspaceProtocol,
@@ -28,6 +29,7 @@ import type {
 import type { CodeEnvironmentReconciliation } from '~/store/codeEnvironmentReconciliation';
 import {
   useGetStartupConfig,
+  useAgentCatalogPending,
   useCodeEnvironmentStatusQueries,
   useConversationCodeEnvironmentRecovery,
   useIsReplacingConversationCodeEnvironment,
@@ -47,6 +49,7 @@ export type {
 export interface CodeWorkspaceResult extends CodeWorkspaceStatus {
   recovery?: CodeEnvironmentReconciliation;
   required: boolean;
+  undecided?: boolean;
   supportsEnvironmentDecisions: boolean;
   locked: boolean;
   mode?: CodeEnvironmentMode;
@@ -88,6 +91,7 @@ export default function useCodeWorkspace(
     permission: Permissions.USE,
   });
   const agentsMap = useAgentsMapContext();
+  const catalogPending = useAgentCatalogPending();
   const { agent: primaryAgent } = useAgentToolPermissions(conversation?.agent_id);
   const { agent: addedAgent } = useAgentToolPermissions(addedConversation?.agent_id);
   const statefulCodeSessions = agentsConfig?.statefulCodeSessions as
@@ -152,6 +156,7 @@ export default function useCodeWorkspace(
     canRunCode,
     capabilities: agentsConfig?.capabilities,
     configurationLoaded: endpointsConfig !== undefined || agentsConfig != null,
+    catalogPending,
     reachableComplete: reachable.complete,
     metadata: workspaceMetadata,
   });
@@ -225,9 +230,11 @@ export default function useCodeWorkspace(
   );
 
   const selections = resolveSelections(storedSelections);
+  const loading = resolveWorkspaceState(requirement, environmentResults, selections) === 'loading';
   const inferredMode = inferCodeEnvironmentMode({
     conversation,
     isNewChat,
+    loading,
     required,
     selections,
     supportsEnvironmentDecisions,
@@ -242,6 +249,7 @@ export default function useCodeWorkspace(
           recoveryPending: recovery != null,
           required,
           replacingDecision,
+          loading,
           inferredMode,
           supportsEnvironmentDecisions,
           resolveSelections,
@@ -250,8 +258,9 @@ export default function useCodeWorkspace(
         candidateMode,
       ),
     [
-      inferredMode,
+      loading,
       recovery,
+      inferredMode,
       replacingDecision,
       required,
       resolveSelections,
@@ -282,6 +291,7 @@ export default function useCodeWorkspace(
   );
   return {
     ...status,
+    undecided,
     recovery,
     required,
     supportsEnvironmentDecisions,
@@ -308,7 +318,9 @@ export default function useCodeWorkspace(
       canRunCode,
       capabilities: agentsConfig?.capabilities,
       configurationLoaded: endpointsConfig !== undefined || agentsConfig != null,
+      catalogPending,
       recoveryPending: recovery != null,
+      recoveryFailed: recovery?.status === 'error',
       replacingDecision,
       statuses: Object.fromEntries(
         attachedEnvironments.map(({ id }, index) => [id, statuses[index]]),

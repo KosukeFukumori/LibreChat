@@ -1,9 +1,13 @@
+import { useState, useRef } from 'react';
 import { Search } from 'lucide-react';
-import { EmptyState, Skeleton } from '@librechat/client';
+import { Button, EmptyState, Skeleton } from '@librechat/client';
 import type { AgentItem, ItemFilter, ItemStatus } from './items/types';
 import type { TranslationKeys } from '~/hooks/useLocalize';
+import { unavailableToolItems } from './items/unavailable';
+import { ScrollSentinel } from '~/components/ui';
 import { itemKey } from './items/selectors';
 import { useLocalize } from '~/hooks';
+import { CompactEmpty } from './List';
 import ToolCard from './ToolCard';
 
 type View = NonNullable<ItemFilter['view']>;
@@ -14,8 +18,16 @@ interface MarketplaceCatalogProps {
   onToggle: (item: AgentItem) => void;
   onConfigure?: (item: AgentItem) => void;
   view?: View;
-  isLoadingSkills?: boolean;
-  skillsInView?: boolean;
+  loading?: boolean;
+
+  onClear?: () => void;
+  unavailable?: string[];
+  attached?: string[];
+  onRemoveMissing?: (id: string, next?: HTMLButtonElement | null) => void;
+  hasMore?: boolean;
+  loadMore?: () => void;
+  failed?: boolean;
+  readOnly?: boolean;
   /** Compound `kind:id` keys of the user's favorited items. */
   favoriteKeys?: Set<string>;
   onToggleFavorite?: (item: AgentItem) => void;
@@ -28,6 +40,7 @@ interface MarketplaceCatalogProps {
 }
 
 const SKELETON_COUNT = 3;
+const BATCH = 24;
 
 const EMPTY_COPY_KEYS: Record<View, TranslationKeys> = {
   marketplace: 'com_ui_tools_search_no_results',
@@ -57,8 +70,15 @@ export default function MarketplaceCatalog({
   onToggle,
   onConfigure,
   view = 'marketplace',
-  isLoadingSkills = false,
-  skillsInView = false,
+  loading = false,
+  onClear,
+  unavailable = [],
+  attached,
+  onRemoveMissing,
+  hasMore = false,
+  loadMore,
+  failed,
+  readOnly,
   favoriteKeys,
   onToggleFavorite,
   emptyKey,
@@ -66,41 +86,101 @@ export default function MarketplaceCatalog({
   statusFor,
 }: MarketplaceCatalogProps) {
   const localize = useLocalize();
-  const showSkeletons = isLoadingSkills && skillsInView;
+  const missing = useRef<Array<HTMLButtonElement | null>>([]);
+  const [limit, setLimit] = useState(BATCH);
+  // The composer also uses the grid, with its own loading and empty states.
+  const library = onConfigure != null;
+  const more = library && items.length > limit;
+  const showSkeletons = !more && loading;
+  if (!items.length && failed) return null;
 
-  if (items.length === 0 && !showSkeletons) {
+  if (items.length === 0 && !unavailable.length && !showSkeletons && !hasMore) {
+    if (!library)
+      return (
+        <div role="status">
+          <EmptyState icon={Search} title={localize(emptyKey ?? EMPTY_COPY_KEYS[view])} />
+        </div>
+      );
     return (
-      <div role="status">
-        <EmptyState icon={Search} title={localize(emptyKey ?? EMPTY_COPY_KEYS[view])} />
+      <div className="flex flex-col items-center pt-10">
+        <div role="status">
+          <CompactEmpty icon={Search} title={localize(emptyKey ?? EMPTY_COPY_KEYS[view])} />
+        </div>
+        {onClear && (
+          <Button variant="outline-toggle" type="button" size="sm" onClick={onClear}>
+            {localize('com_ui_clear_filters')}
+          </Button>
+        )}
       </div>
     );
   }
 
   return (
-    <ul
-      className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3"
-      aria-label={ariaLabel ?? localize('com_ui_tools_marketplace')}
-      aria-busy={showSkeletons}
-    >
-      {items.map((item) => (
-        <li key={itemKey(item)}>
-          <ToolCard
-            item={item}
-            selected={selectedIds.has(itemKey(item))}
-            onToggle={onToggle}
-            onConfigure={onConfigure}
-            isFavorited={favoriteKeys?.has(itemKey(item)) ?? false}
-            onToggleFavorite={onToggleFavorite}
-            status={statusFor?.(item)}
-          />
-        </li>
-      ))}
-      {showSkeletons &&
-        Array.from({ length: SKELETON_COUNT }, (_, index) => (
-          <li key={`skeleton:${index}`} aria-hidden="true">
-            <ToolCardSkeleton />
+    <div className="relative min-h-10">
+      <ul
+        className={
+          library
+            ? 'grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3'
+            : 'grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3'
+        }
+        aria-label={ariaLabel ?? localize('com_ui_tools_marketplace')}
+        aria-busy={showSkeletons}
+      >
+        {(more ? items.slice(0, limit) : items).map((item) => (
+          <li key={itemKey(item)}>
+            <ToolCard
+              item={item}
+              readOnly={readOnly}
+              selected={selectedIds.has(itemKey(item))}
+              onToggle={onToggle}
+              onConfigure={onConfigure}
+              isFavorited={favoriteKeys?.has(itemKey(item)) ?? false}
+              onToggleFavorite={onToggleFavorite}
+              status={statusFor?.(item)}
+            />
           </li>
         ))}
-    </ul>
+        {!more &&
+          unavailableToolItems(unavailable, localize).map((item, index) => (
+            <li key={`missing:${item.id}`}>
+              <ToolCard
+                item={item}
+                selected={attached?.includes(item.id) === true}
+                buttonRef={(node) => {
+                  missing.current[index] = node;
+                }}
+                onToggle={() =>
+                  onRemoveMissing?.(
+                    item.id,
+                    missing.current.find((button, i) => i > index && button && !button.disabled),
+                  )
+                }
+              />
+            </li>
+          ))}
+        {showSkeletons &&
+          Array.from({ length: SKELETON_COUNT }, (_, index) => (
+            <li key={`skeleton:${index}`} aria-hidden="true">
+              <ToolCardSkeleton />
+            </li>
+          ))}
+      </ul>
+      {/* The dialog clips the viewport observer's margin. Bring the sentinel
+        two rows inside the grid so loading starts before the last card. */}
+      {(more || hasMore) && (
+        <div
+          className="pointer-events-none absolute inset-x-0 bottom-0 flex h-full max-h-64 [&>div]:w-full"
+          aria-hidden="true"
+        >
+          <ScrollSentinel
+            key={limit}
+            hasMore
+            loading={false}
+            disabled={!more && (loading || failed)}
+            onReach={() => (more ? setLimit(limit + BATCH) : loadMore?.())}
+          />
+        </div>
+      )}
+    </div>
   );
 }

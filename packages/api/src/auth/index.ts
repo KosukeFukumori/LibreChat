@@ -7,13 +7,25 @@ export * from './saml';
 export * from './ldap';
 export * from './starttls';
 export * from './social';
+export * from './providers';
+export {
+  getGitHubEmail,
+  getGitHubProfileId,
+  parseGitHubId,
+  profileName,
+  wrapGitHubUserProfile,
+} from './profile';
+export type { GitHubUserProfileStrategy } from './profile';
 export * from './provision';
 export * from './proxy';
+export * from './disable';
 export * from './exchange';
+export * from './external';
 export * from './refresh';
 export * from './googleRefresh';
 export * from './agent';
 export * from './password';
+export * from './mail';
 export * from './hashing';
 export * from './recovery';
 export * from './passkey';
@@ -29,6 +41,7 @@ export * from './emailChangeStore';
 export * from './passwordReset';
 export * from './reuse';
 export * from './openid/index';
+export { sealSessionStore } from './openid/seal';
 export * from './totp';
 export * from './twoFactor';
 export * from './user';
@@ -44,6 +57,7 @@ export * from './share';
 export * from './limiter';
 export * from './tempuser';
 export * from './resetRequest';
+export * from './resend';
 export * from './rateLimits';
 export * from './sharepoint';
 export * from './bootstrap';

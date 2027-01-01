@@ -33,7 +33,7 @@ import type {
 } from '@librechat/data-schemas';
 import type { StoredUploadRef } from '~/files/orphan';
 import {
-  countPdfPages,
+  readPdfPages,
   validatePdf,
   validateImage,
   validateBedrockDocument,
@@ -46,6 +46,7 @@ import { resolveAgentAttachmentLimits } from '~/agents/attachments';
 import { getConfiguredFileSizeLimit } from '~/files/encode/utils';
 import { getProviderConfig } from '~/endpoints/config/providers';
 import { supportsDocumentInput } from '~/files/encode/document';
+import { DocumentServiceError } from '~/files/upload/errors';
 import { usesVertexAI } from '~/endpoints/anthropic/vertex';
 import { getStorageMetadata } from '~/storage/metadata';
 import { getRetentionExpiry } from '~/files/retention';
@@ -54,6 +55,7 @@ import { resolveVision } from '~/endpoints/vision';
 import { decodeTextBuffer } from '~/files/decode';
 import { sniffImageMimeType } from '~/files/mime';
 import { isBinaryBuffer } from '~/skills/binary';
+import { sliceStart } from '~/utils/text';
 
 const PDF_MAGIC = '%PDF-';
 const INBOUND_IMAGE_EXTENSIONS = new Map([
@@ -67,8 +69,6 @@ const ALLOWED_TEXT_APPLICATION_MIMES = new Set([
   'application/json',
   'application/xml',
   'application/yaml',
-  'application/x-yaml',
-  'application/javascript',
   'application/typescript',
   'application/sql',
   'application/x-sh',
@@ -213,6 +213,18 @@ function fileExtension(name: string): string {
   return name.slice(dot + 1).toLowerCase();
 }
 
+/** Whether a PDF has pages. One that nobody could look at in time goes to the provider, as in a chat. */
+async function isReadable(buffer: Buffer, appConfig: AppConfig): Promise<boolean> {
+  try {
+    return !!(await readPdfPages(buffer, appConfig.fileConfig?.pdfPageCount));
+  } catch (error) {
+    if (error instanceof DocumentServiceError) {
+      return true;
+    }
+    throw error;
+  }
+}
+
 function skipResult(
   ref: ChannelInboundFileRef,
   filename: string,
@@ -277,7 +289,7 @@ export function formatInlineSlackFile(filename: string, mediaType: string, text:
   const neutralized = text.replace(/<(\/?slack_file\b)/gi, '&lt;$1');
   const truncated = neutralized.length > CHANNEL_INBOUND_MAX_TEXT_FALLBACK_CHARS;
   const body = truncated
-    ? `${neutralized.slice(0, CHANNEL_INBOUND_MAX_TEXT_FALLBACK_CHARS)}\n[Truncated after ${CHANNEL_INBOUND_MAX_TEXT_FALLBACK_CHARS} characters]`
+    ? `${sliceStart(neutralized, CHANNEL_INBOUND_MAX_TEXT_FALLBACK_CHARS)}\n[Truncated after ${CHANNEL_INBOUND_MAX_TEXT_FALLBACK_CHARS} characters]`
     : neutralized;
   const safeName = sanitizeXmlAttr(filename) || 'attachment';
   const safeType = sanitizeXmlAttr(mediaType) || 'text/plain';
@@ -646,9 +658,7 @@ export function createChannelInboundFileService(
             isSizeValidationError(validation.error) ? 'too_large' : 'invalid_content',
           );
         }
-        const pages =
-          validation.pageCount ?? (await countPdfPages(buffer, appConfig.fileConfig?.pdfPageCount));
-        if (!pages) {
+        if (!validation.pageCount && !(await isReadable(buffer, appConfig))) {
           return skipResult(ref, filename, 'invalid_content');
         }
         const stored = await storeOwnedFile({

@@ -5,13 +5,19 @@ import { ChevronDown, ShieldQuestion, TriangleAlert } from 'lucide-react';
 import { ChevronDown as ChevronDownNode, ChevronUp as ChevronUpNode } from 'lucide';
 import type { RefObject, ReactNode, ReactElement, MemoExoticComponent } from 'react';
 import type { Agents } from 'librechat-data-provider';
+import type { ApprovalPreview } from '../../core/parts/approval';
+import type { MessagePartsHost } from '../../react/host';
 import type { ApprovalReviewCopy } from './Card';
-import { approvalPanelOpenFamily, pendingApprovalActionFamily } from '../../react/approval';
+import {
+  asksForTools,
+  approvalPanelOpenFamily,
+  pendingApprovalActionFamily,
+} from '../../react/approval';
 import { buildApprovalPreviews } from '../../core/parts/approval';
 import { useApprovalContext, useResumeSubmit } from './context';
 import { useComposerOverlay } from '../../react/overlay';
-import { getSubmitFailure } from '../../react/parts/ask';
 import { isCancelKey } from '../../core/shortcuts';
+import { useSubmitFailure } from './failure';
 import { classes } from '../parts/classes';
 import ApprovalCard from './Card';
 
@@ -22,6 +28,11 @@ export type ApprovalRequestRenderProps = {
   approval: NonNullable<Agents.ToolCall['approval']>;
   toolCallId: string;
   args: Agents.ToolApprovalRequest['arguments'];
+  /** What a call asks for that starts later turns, and the agent that asks. */
+  subscribe?: ApprovalPreview['subscribe'];
+  schedule?: ApprovalPreview['schedule'];
+  agent?: string;
+  renderFollowChoice?: MessagePartsHost['renderFollowChoice'];
 };
 
 function usePendingToolApproval(conversationId: string) {
@@ -43,6 +54,8 @@ export type PendingToolApprovalPanelProps = {
   /** The host's decision controls for one paused call. The panel draws the call's title,
    *  description and preview above them. */
   renderRequest: (props: ApprovalRequestRenderProps) => ReactNode;
+  /** Passed on to the controls. The card then leaves out what the question already says. */
+  renderFollowChoice?: MessagePartsHost['renderFollowChoice'];
   /** Host-drawn collapse control. Omitted, the package draws a quiet icon button. */
   renderCollapse?: (props: { onClick: () => void; label: string }) => ReactElement;
 };
@@ -54,6 +67,7 @@ export const PendingToolApprovalPanel: MemoExoticComponent<
   triggerRef,
   localize,
   renderRequest,
+  renderFollowChoice,
   renderCollapse,
 }: PendingToolApprovalPanelProps) {
   const pendingAction = usePendingToolApproval(conversationId);
@@ -110,6 +124,14 @@ export const PendingToolApprovalPanel: MemoExoticComponent<
     return () => region.removeEventListener('keydown', onKeyDown);
   }, [open, pendingAction]);
 
+  const status = getStatus(actionId ?? '');
+  const failure = useSubmitFailure(
+    actionId ?? '',
+    status,
+    'com_ui_approval_error',
+    'com_ui_approval_refused',
+  );
+
   if (!open || pendingAction == null) {
     return null;
   }
@@ -117,9 +139,8 @@ export const PendingToolApprovalPanel: MemoExoticComponent<
   const collapse = () => collapseRef.current();
 
   const decisions = getDecisions(pendingAction.actionId);
-  const status = getStatus(pendingAction.actionId);
   const locked = status === 'submitting' || status === 'submitted' || status === 'expired';
-  const failure = getSubmitFailure(status);
+
   const batch = reviews.length > 1;
   /** One dot per call while they fit beside the count; a longer batch is said by the count alone,
    *  so the footer never pushes Continue out of the panel. */
@@ -184,6 +205,7 @@ export const PendingToolApprovalPanel: MemoExoticComponent<
               toolCallId={request.tool_call_id}
               toolName={request.name}
               preview={preview}
+              asksTools={renderFollowChoice != null && asksForTools(preview)}
               localize={localize}
               index={batch ? index : undefined}
             >
@@ -199,6 +221,10 @@ export const PendingToolApprovalPanel: MemoExoticComponent<
                   },
                   toolCallId: request.tool_call_id,
                   args: request.arguments,
+                  subscribe: preview.subscribe,
+                  schedule: preview.schedule,
+                  agent: preview.agent,
+                  renderFollowChoice,
                 })
               ) : (
                 <p className="text-text-warning flex items-center gap-1.5 text-xs" role="alert">
@@ -215,7 +241,7 @@ export const PendingToolApprovalPanel: MemoExoticComponent<
             role="alert"
           >
             <TriangleAlert className="size-4 shrink-0" aria-hidden="true" />
-            {localize(failure)}
+            {failure}
           </p>
         )}
         <div className="flex shrink-0 items-center justify-between gap-3 ps-3.25">

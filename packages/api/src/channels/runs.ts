@@ -49,6 +49,7 @@ import type { ChannelServiceGuard } from './types';
 import type { ChannelText } from './privateText';
 import { allowsEvent, allowsThreadText, retryEventId } from './threadText';
 import { BackgroundSignInRequiredError } from '~/auth/background/errors';
+import { isContentFilterError } from '~/middleware/contentFilter';
 import { ChannelExecutionError } from './execution';
 import { ChannelArtifactError } from './artifacts';
 import { lacksText } from './privateText';
@@ -62,6 +63,12 @@ export interface ChannelRunDependencies {
       responseId: string,
     ) => Promise<ResponseReviewView | null>;
     submitInteractiveReview: ResponseDecisionSubmission;
+    /** The name of an agent, if the viewer may see it. */
+    getAgentName?: (
+      agentId: string,
+      tenantId: string | undefined,
+      viewer: { userId: string },
+    ) => Promise<string | undefined>;
   };
   responseCredential?: (run: ChannelRunRecord) => Promise<string>;
   /** Deletes the run's key once the run is cancelled and no Response was stored for it. */
@@ -800,15 +807,14 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
           : `c/${encodeURIComponent(run.execution.conversationId)}`,
         `${deps.publicBaseUrl.replace(/\/+$/, '')}/`,
       );
+      const { userId } = run.principal;
+      const tenantId = run.tenantId === '_' ? undefined : run.tenantId;
       const view =
         run.execution.protocol === 'responses' &&
         deps.interactive &&
         req.body.externalChannelId === run.admission.externalChannelId
           ? await deps.interactive.readInteractiveReview(
-              {
-                userId: run.principal.userId,
-                tenantId: run.tenantId === '_' ? undefined : run.tenantId,
-              },
+              { userId, tenantId },
               run.execution.responseId!,
             )
           : null;
@@ -821,10 +827,15 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
         view.pendingAction?.actionId === run.snapshot.pendingAction.actionId
           ? view.pendingAction
           : undefined;
+      const asking =
+        pending?.payload.type === 'tool_input' ? pending.payload.subagent?.agent_id : undefined;
+      const askingAgent =
+        asking && (await deps.interactive?.getAgentName?.(asking, tenantId, { userId }));
       res.json({
         url: url.toString(),
         actionId: run.snapshot.pendingAction.actionId,
         ...(pending ? { pendingAction: pending } : {}),
+        ...(askingAgent ? { askingAgent } : {}),
         ...(pending && view?.pendingDecision ? { pendingDecision: view.pendingDecision } : {}),
       });
     }),
@@ -842,11 +853,22 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
         return;
       }
       // The caller cannot select a principal or Response. Current run authority derives both.
-      const result = await deps.interactive.submitInteractiveReview(
-        { userId: run.principal.userId, tenantId: run.tenantId === '_' ? undefined : run.tenantId },
-        run.execution.responseId,
-        req.body.decision,
-      );
+      let result: Awaited<ReturnType<ResponseDecisionSubmission>>;
+      try {
+        result = await deps.interactive.submitInteractiveReview(
+          {
+            userId: run.principal.userId,
+            tenantId: run.tenantId === '_' ? undefined : run.tenantId,
+          },
+          run.execution.responseId,
+          req.body.decision,
+        );
+      } catch (error) {
+        if (!isContentFilterError(error)) throw error;
+        // Nothing is saved yet, so the person can change what the content rules refused.
+        res.status(error.statusCode).json({ error: error.code });
+        return;
+      }
       if (!result.ok) {
         res.status(result.status).json({ error: result.code });
         return;
@@ -1302,12 +1324,15 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
       const threadContext =
         threadText && deps.text ? await deps.text.replace(binding.run, threadText) : threadText;
       const timezone = (await profile)?.timezone;
+      /** In the query, which an older server does not read; it refuses a field it does not know. */
+      const visuals = req.query.draws === 'visuals';
       const executionContext =
-        threadContext || timezone || viewedChannelId !== undefined
+        threadContext || timezone || visuals || viewedChannelId !== undefined
           ? {
               ...(timezone ? { timezone } : {}),
               ...(threadContext ? { threadContext } : {}),
               ...(viewedChannelId !== undefined ? { viewedChannelId } : {}),
+              ...(visuals ? { visuals } : {}),
             }
           : undefined;
       let run = await deps.storage.prepareExecution(
@@ -1429,6 +1454,7 @@ export function createChannelRunHandlers(deps: ChannelRunDependencies): ChannelR
             : { previous_response_id: run.execution!.parentMessageId }),
           ...(run.execution!.timezone ? { timezone: run.execution!.timezone } : {}),
           ...(memory && { memory }),
+          ...(run.execution!.visuals && { visuals: true }),
         },
       } satisfies ChannelResponsePreparation);
     }),

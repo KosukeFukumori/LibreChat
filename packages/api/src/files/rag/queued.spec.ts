@@ -37,9 +37,11 @@ const makeAgent = (overrides: Partial<FileSearchAgent> = {}): FileSearchAgent =>
 });
 
 describe('formatFileSearchContext', () => {
-  it('returns the empty note when no valid files are present', () => {
-    expect(formatFileSearchContext([], new Set())).toBe(EMPTY_FILE_SEARCH_CONTEXT);
-    expect(formatFileSearchContext([null, undefined], new Set())).toBe(EMPTY_FILE_SEARCH_CONTEXT);
+  it('discourages empty searches without denying attachments delivered outside file_search', () => {
+    const note = formatFileSearchContext([], new Set());
+    expect(note).toContain('Do not call file_search');
+    expect(note).not.toMatch(/no files are currently loaded|upload/i);
+    expect(formatFileSearchContext([null, undefined], new Set())).toBe(note);
   });
 
   it('formats agent-scoped files without the user-attachment suffix and skips leading nulls', () => {
@@ -50,7 +52,7 @@ describe('formatFileSearchContext', () => {
     expect(
       formatFileSearchContext([null, agentFile, userFile, unnamedFile], new Set(['agent-doc'])),
     ).toBe(
-      `${FILE_SEARCH_CONTEXT_HEADER}\n\t- handbook.pdf\n\t- deck.pptx (just attached by user)\n\t- unnamed-doc (just attached by user)`,
+      `${FILE_SEARCH_CONTEXT_HEADER}\n\t- handbook.pdf\n\t- deck.pptx (attached by user)\n\t- unnamed-doc (attached by user)`,
     );
   });
 });
@@ -60,7 +62,7 @@ describe('prepareQueuedFileSearchContext', () => {
     const agent = makeAgent();
     const updated = prepareQueuedFileSearchContext(agent);
 
-    expect(updated).toBe(`${FILE_SEARCH_CONTEXT_HEADER}\n\t- deck.pptx (just attached by user)`);
+    expect(updated).toBe(`${FILE_SEARCH_CONTEXT_HEADER}\n\t- deck.pptx (attached by user)`);
     expect(agent.dynamicToolContextMap?.[Tools.file_search]).toBe(updated);
     expect(updated).toBe(formatFileSearchContext([makeFile()], new Set()));
   });
@@ -93,7 +95,7 @@ describe('prepareQueuedFileSearchContext', () => {
     const updated = prepareQueuedFileSearchContext(agent);
 
     expect(updated).toBe(
-      `${FILE_SEARCH_CONTEXT_HEADER}\n\t- handbook.pdf\n\t- spec.pdf (just attached by user)\n\t- deck.pptx (just attached by user)`,
+      `${FILE_SEARCH_CONTEXT_HEADER}\n\t- handbook.pdf\n\t- spec.pdf (attached by user)\n\t- deck.pptx (attached by user)`,
     );
   });
 

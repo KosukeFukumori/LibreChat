@@ -3,6 +3,7 @@ const {
   createArtifactStore,
   createArtifactAccess,
   createArtifactFilter,
+  createArtifactImporter,
   createArtifactService,
   createArtifactBuilder,
   createArtifactSweeper,
@@ -44,6 +45,7 @@ const { createOboTrustChecker } = require('~/server/services/OboPolicyService');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { grantPermission } = require('~/server/services/PermissionService');
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
+const { clearPlugins } = require('~/server/services/AgentPlugins');
 const { getFileStrategy } = require('~/server/utils/getFileStrategy');
 const { getAppConfig } = require('~/server/services/Config');
 const isBanned = require('~/cache/accountBan');
@@ -59,6 +61,7 @@ const startArtifactSweep = createArtifactSweeper({
   getRegion: getLocalStorageRegion,
   loadConfig: () => getAppConfig({ baseOnly: true }),
   isShuttingDown: isShutdownInProgress,
+  clearPlugins,
 });
 
 const check = createArtifactAccess({ db, hasCapability });
@@ -75,9 +78,20 @@ const publicLinks = createPublicLinks({
   env: process.env,
 });
 
+const chatArtifacts = createChatArtifacts({
+  db,
+  check,
+  filter,
+  isBanned,
+  getAppConfig,
+  env: process.env,
+  rules: createSharedLinkRules({ mongoose }),
+});
+
 const artifactService = createArtifactService({
   hasCapability,
   links: publicLinks,
+  chats: chatArtifacts,
   db,
   store,
   logger,
@@ -119,6 +133,13 @@ const artifactTools = {
   live: { ...mcpSession, review: liveService.review },
   appUrl: process.env.DOMAIN_CLIENT,
   service: artifactService,
+  importer: createArtifactImporter({
+    db,
+    logger,
+    getStrategyFunctions,
+    request: createAxiosInstance(),
+    getAuthHeaders: (user) => getCodeApiAuthHeaders({ user }),
+  }),
   checker: createDraftChecker(draftWorkerPath(), {
     logger,
     isShuttingDown: isShutdownInProgress,
@@ -151,16 +172,6 @@ const liveHandlers = createLiveHandlers({
   usageKey: process.env.CREDS_KEY,
   recordItemUsage: db.recordItemUsage,
   recordAuditEntry: db.recordAuditEntry,
-});
-
-const chatArtifacts = createChatArtifacts({
-  db,
-  check,
-  filter,
-  isBanned,
-  getAppConfig,
-  env: process.env,
-  rules: createSharedLinkRules({ mongoose }),
 });
 
 const chatArtifactHandlers = createChatArtifactHandlers({ views, logger, chats: chatArtifacts });

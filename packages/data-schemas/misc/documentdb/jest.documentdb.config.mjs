@@ -8,16 +8,18 @@
  *   DOCUMENTDB_TLS_CA_FILE="global-bundle.pem" \
  *     npx jest --config misc/documentdb/jest.documentdb.config.mjs
  */
+import base from '../../jest.config.mjs';
+
 export default {
   rootDir: '../..',
+  setupFiles: ['<rootDir>/misc/mongo.cjs'],
   testMatch: ['<rootDir>/misc/documentdb/**/*.documentdb.spec.ts'],
   moduleNameMapper: {
     '^@src/(.*)$': '<rootDir>/src/$1',
     '^~/(.*)$': '<rootDir>/src/$1',
   },
-  transformIgnorePatterns: [
-    '/node_modules/(?!mdast-util-|micromark|decode-named-character-reference|devlop|longest-streak|unist-util-|zwitch|character-(?:entities|reference)|parse-entities|stringify-entities|is-(?:alphanumerical|alphabetical|decimal|hexadecimal)|ccount|markdown-table|escape-string-regexp)',
-  ],
+  transformIgnorePatterns: base.transformIgnorePatterns,
+  transform: base.transform,
   restoreMocks: true,
   testTimeout: 120000,
 };

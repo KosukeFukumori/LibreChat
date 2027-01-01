@@ -14,11 +14,14 @@ import {
   EToolResources,
   mergeFileConfig,
   isEphemeralAgentId,
+  isAgentToolResourceKey,
+  resolveTurnLLMDeliveryPath,
+  resolveFileTokenLimit,
   getEndpointFileConfig,
 } from 'librechat-data-provider';
 import type { TError, EModelEndpoint, EndpointFileConfig } from 'librechat-data-provider';
-import type { TConversation } from 'librechat-data-provider';
-import type { FileErrorReporter, SkippedUpload, UploadPartition } from '~/utils';
+import type { TConversation, TurnDeliveryFile } from 'librechat-data-provider';
+import type { AgentUpload, FileErrorReporter, SkippedUpload, UploadPartition } from '~/utils';
 import type { ExtendedFile, FileSetter } from '~/common';
 import type { FileSearchUploadContext } from './search';
 import {
@@ -32,6 +35,7 @@ import {
   retainFileDeletion,
   loadPendingDiscardIds,
   storePendingDiscardIds,
+  storeCanceledAgentUpload,
   validateFileDuplicates,
 } from '~/utils';
 import {
@@ -43,12 +47,12 @@ import {
 } from './search';
 import { useGetFileConfig, useUploadFileMutation } from '~/data-provider';
 import useAgentUploadTarget from '~/hooks/Agents/useAgentUploadTarget';
+import { captureComposerDraft, removeDraftFile } from '~/utils/drafts';
 import useLocalize, { TranslationKeys } from '~/hooks/useLocalize';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import { useDelayedUploadToast } from './useDelayedUploadToast';
 import { useChatContext } from '~/Providers/ChatContext';
 import { importWithRecovery } from '~/lib/assets/lazy';
-import { captureComposerDraft } from '~/utils/drafts';
 import { ephemeralAgentByConvoId } from '~/store';
 import useClientResize from './useClientResize';
 import useUpdateFiles from './useUpdateFiles';
@@ -114,16 +118,29 @@ const UPLOAD_WARNING_KEYS: Readonly<Record<string, TranslationKeys>> = {
   com_ui_files_extraction_parser_limit: 'com_ui_files_extraction_parser_limit',
   com_ui_files_extraction_policy: 'com_ui_files_extraction_policy',
   com_ui_files_extraction_storage_limit: 'com_ui_files_extraction_storage_limit',
+  com_ui_files_extraction_unavailable: 'com_ui_files_extraction_unavailable',
 };
 
 const noop = () => {};
+
+const formatFileError = (filename: string | undefined, reason: string): string =>
+  filename && !reason.includes(filename) ? `${filename}: ${reason}` : reason;
+
+const safeDecodeFilename = (name: string): string => {
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+};
+
 type UploadRecovery = UploadLifecycleCallbacks & {
   status: 'staged' | 'uploading' | 'settled' | 'canceled';
+  filename?: string;
   dispose?: () => void;
   dismissWarning?: () => void;
   body?: FormData;
   controller?: AbortController;
-  composerIndex?: number;
   preserveOnError?: boolean;
   onFileSearchSuccess?: () => void;
   /** A chip from `holdFiles` whose file has not arrived yet. */
@@ -132,6 +149,15 @@ type UploadRecovery = UploadLifecycleCallbacks & {
 const uploadErrorCallbacks = new Map<string, UploadRecovery>();
 const canceledUploadBodies = new WeakSet<FormData>();
 const uploadSignals = new WeakMap<FormData, AbortSignal>();
+
+/** The agent an upload is linked to, which an attachment of a chat with an agent is not. */
+const agentUploadOf = (body: FormData): AgentUpload | undefined => {
+  const agent_id = body.get('agent_id');
+  const tool_resource = body.get('tool_resource');
+  if (typeof agent_id !== 'string' || body.has('message_file')) return undefined;
+  if (!isAgentToolResourceKey(tool_resource)) return undefined;
+  return { agent_id, tool_resource };
+};
 
 const dismissUploadWarning = (recovery: UploadRecovery): void => {
   recovery.dismissWarning?.();
@@ -172,7 +198,12 @@ const failUploadRecovery = (fileId: string, body?: FormData): UploadRecovery | u
   return takeUploadRecovery(fileId, body);
 };
 
-export const clearUploadRecovery = (fileId: string, retainFileSearch = false) => {
+/** `canceled` says that the person gave the file up, so what the server still makes of it is
+ * deleted. Without it only a generated paste is, which nothing but its composer refers to. */
+export const clearUploadRecovery = (
+  fileId: string,
+  { retainFileSearch = false, canceled = false } = {},
+) => {
   const recovery = uploadErrorCallbacks.get(fileId);
   const onAbort = recovery?.onAbort;
   if (retainFileSearch && recovery?.fileSearch && recovery.status !== 'canceled') {
@@ -184,10 +215,13 @@ export const clearUploadRecovery = (fileId: string, retainFileSearch = false) =>
     uploadErrorCallbacks.delete(fileId);
     if (recovery) {
       recovery.status = 'canceled';
-      if (recovery.body && recovery.pastedText != null) {
+      if (recovery.body && (canceled || recovery.pastedText != null)) {
         canceledUploadBodies.add(recovery.body);
-        const index = recovery.composerIndex ?? 0;
-        storePendingDiscardIds(index, [...new Set([...loadPendingDiscardIds(index), fileId])]);
+        const agent = agentUploadOf(recovery.body);
+        if (agent) storeCanceledAgentUpload(fileId, agent);
+        if (canceled) removeDraftFile(fileId);
+        /* Every mounted cleanup reads the list of the first pane, also for the side chat. */
+        storePendingDiscardIds(0, [...new Set([...loadPendingDiscardIds(0), fileId])]);
       }
       recovery.controller?.abort();
       recovery.dispose?.();
@@ -389,13 +423,31 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
    *  validates against. An explicit override names its own endpoint and keeps it. */
   const agentProvider = endpointOverride != null ? undefined : uploadTarget.agentProvider;
   const agentEndpointType = endpointOverride != null ? undefined : uploadTarget.endpointType;
-  const usesResponsesApi = uploadTarget.useResponsesApi;
+  const { useResponsesApi, pdfAsText } = uploadTarget;
 
   const { data: fileConfig = null } = useGetFileConfig({
-    select: (data) => mergeFileConfig(data),
+    select: mergeFileConfig,
   });
   const fileConfigRef = useRef(fileConfig);
   fileConfigRef.current = fileConfig;
+
+  const target = isEphemeralAgentId(conversation?.agent_id)
+    ? conversation?.endpoint
+    : agentProvider;
+  const limit = resolveFileTokenLimit(conversation?.fileTokenLimit, fileConfig?.fileTokenLimit);
+  const pdfRoute = useCallback(
+    (file: TurnDeliveryFile) => {
+      if (limit === 0) return;
+      if (agent_id || file.metadata?.destinationChosen)
+        return resolveTurnLLMDeliveryPath(undefined, file);
+      if (!target || !fileConfig) return;
+      // Only the server knows which tools will load. Leave tool-dependent fallback to the sent message.
+      const endpointConfig = getEndpointFileConfig({ endpoint: target, fileConfig });
+      const routing = { endpoint: target, fileConfig, endpointConfig, useResponsesApi, pdfAsText };
+      return resolveTurnLLMDeliveryPath(routing, file);
+    },
+    [agent_id, target, fileConfig, limit, useResponsesApi, pdfAsText],
+  );
 
   /** The reason a file was refused only helps if it can be read, so these stay until dismissed. */
   const displayToast = useCallback(() => {
@@ -478,12 +530,24 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
               filepath: data.filepath,
               embedded: data.embedded ?? false,
               source: data.source ?? FileSources.local,
+              agent: agentUploadOf(body),
             });
           }
           return;
         }
         recovery.onFileSearchSuccess?.();
         recovery?.onSuccess?.(fileId);
+        const gaps = data.pdfGaps;
+        if (
+          gaps &&
+          gaps.missing > gaps.total / 2 &&
+          recovery.isCurrent?.() !== false &&
+          pdfRoute(data) === 'text'
+        ) {
+          pushWarning(
+            localize('com_ui_pdf_most_pages', { 0: data.filename, 1: gaps.missing, 2: gaps.total }),
+          );
+        }
         if (agent_id) {
           queryClient.refetchQueries([QueryKeys.agent, agent_id]);
           return;
@@ -511,6 +575,8 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
             source: data.source,
             embedded: data.embedded,
             llmDeliveryPath: data.llmDeliveryPath,
+            pdfGaps: data.pdfGaps,
+            metadata: data.metadata,
             text: data.text,
           },
           false,
@@ -545,13 +611,22 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
           }));
         }
         const serverMessage = error?.response?.data?.message;
+        const messageParams = error?.response?.data?.messageParams;
+        const uploadedFile = body.get('file');
+        const filename =
+          uploadLifecycle.filename ??
+          (uploadedFile instanceof File ? safeDecodeFilename(uploadedFile.name) : undefined);
         if (error?.code === 'ERR_CANCELED') {
           setError('com_error_files_upload_canceled');
         } else if (serverMessage) {
           /** The server sends either a translation key or its own plain-text message */
-          pushError(localize(serverMessage as TranslationKeys) || serverMessage);
+          const reason =
+            (messageParams
+              ? localize(serverMessage as TranslationKeys, messageParams)
+              : localize(serverMessage as TranslationKeys)) || serverMessage;
+          pushError(formatFileError(filename, reason));
         } else {
-          setError('com_error_files_upload');
+          pushError(formatFileError(filename, localize('com_error_files_upload')));
         }
         uploadLifecycle?.onError?.(file_id);
       },
@@ -670,7 +745,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
      * know which one this conversation uses. A saved agent holds the setting on its own
      * record when the conversation does not carry one, which is the same fallback the
      * attach menu and the drop handler resolve. */
-    if (usesResponsesApi === true) {
+    if (useResponsesApi === true) {
       formData.append('useResponsesApi', 'true');
     }
     formData.append('file', extendedFile.file as File, encodeURIComponent(filename));
@@ -760,7 +835,8 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
       const recovery = takeUploadRecovery(extendedFile.file_id);
       recovery?.dispose?.();
       recovery?.onError?.(extendedFile.file_id);
-      setError('com_error_files_process');
+      const filename = extendedFile.filename ?? extendedFile.file?.name;
+      pushError(formatFileError(filename, localize('com_error_files_invalid_image')));
     };
     img.src = preview;
   };
@@ -881,7 +957,8 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
       const recovery: UploadRecovery =
         usesAssignedId && assignedRecovery
           ? assignedRecovery
-          : { ...uploadLifecycle, status: 'staged', composerIndex: index };
+          : { ...uploadLifecycle, status: 'staged' };
+      recovery.filename = originalFile.name;
       uploadErrorCallbacks.set(file_id, recovery);
       let currentPreview: string | undefined;
       let ownedFile = originalFile;
@@ -1037,11 +1114,11 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
         if (recovery.status === 'canceled') continue;
         failUploadRecovery(file_id)?.dispose?.();
         console.log('file handling error', error);
-        if (error instanceof Error && error.message.includes('HEIC')) {
-          setError('com_error_heic_conversion');
-        } else {
-          setError('com_error_files_process');
-        }
+        const reason =
+          error instanceof Error && error.message.includes('HEIC')
+            ? localize('com_error_heic_conversion')
+            : localize('com_error_files_process');
+        pushError(formatFileError(originalFile.name, reason));
       }
     }
 
@@ -1192,9 +1269,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
     const fileList = Array.from(_files);
     const assignedFileId = lifecycle?.fileId;
     const assignedRecovery: UploadRecovery | undefined =
-      assignedFileId && lifecycle
-        ? { ...lifecycle, status: 'staged', composerIndex: index }
-        : undefined;
+      assignedFileId && lifecycle ? { ...lifecycle, status: 'staged' } : undefined;
     if (assignedFileId && assignedRecovery) {
       const previous = uploadErrorCallbacks.get(assignedFileId);
       if (previous?.held === true) {
@@ -1275,7 +1350,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
   const holdFiles = (pending: Pick<ExtendedFile, 'filename' | 'type' | 'size'>[]) =>
     pending.map((entry) => {
       const file_id = v4();
-      const recovery: UploadRecovery = { status: 'staged', composerIndex: index, held: true };
+      const recovery: UploadRecovery = { status: 'staged', held: true };
       const release = () =>
         deleteFileById(file_id, (current) => {
           const held = current.get(file_id);
@@ -1332,11 +1407,11 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
 
   const abortUpload = (fileId?: string) => {
     if (fileId) {
-      clearUploadRecovery(fileId);
+      clearUploadRecovery(fileId, { canceled: true });
       return;
     }
     for (const uploadId of Array.from(uploadErrorCallbacks.keys())) {
-      clearUploadRecovery(uploadId);
+      clearUploadRecovery(uploadId, { canceled: true });
     }
   };
 
@@ -1346,6 +1421,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
     holdFiles,
     captureUploadLifecycle,
     abortUpload,
+    pdfRoute,
     setFiles,
     files,
   };

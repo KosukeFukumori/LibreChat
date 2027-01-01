@@ -16,6 +16,7 @@ const automationCall: z.ZodType<AutomationCall> = z.object({
   agentId: text,
   conversationId: text.optional(),
   key: text.optional(),
+  toolCallId: text.optional(),
   limits: z.object({
     maxPerChat: limit,
     minIntervalMinutes: limit,
@@ -26,6 +27,7 @@ const automationCall: z.ZodType<AutomationCall> = z.object({
   timezone: z.string().optional(),
   scheduleId: z.string().optional(),
   isKept: z.boolean().optional(),
+  savesChat: z.boolean().optional(),
   isShared: z.boolean(),
   inChannel: z.boolean(),
 });

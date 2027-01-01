@@ -3,7 +3,14 @@ import { useAtom, useStore, useSetAtom } from 'jotai';
 import { useQueryClient } from '@tanstack/react-query';
 import { useRecoilValue, useRecoilCallback } from 'recoil';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { filesFamily, isSubmittingFamily, submissionByIndex } from '@librechat/chat/react';
+import {
+  filesFamily,
+  heldSendFamily,
+  submissionByIndex,
+  isSubmittingFamily,
+  returnedDraftFamily,
+  getReasoningStateKey,
+} from '@librechat/chat/react';
 import {
   Constants,
   QueryKeys,
@@ -441,6 +448,9 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
       });
 
       if (conversation.conversationId === Constants.NEW_CONVO && !modelsData && !keepsComposer) {
+        const heldKey = getReasoningStateKey(Constants.NEW_CONVO, index);
+        jotaiStore.set(heldSendFamily(heldKey), null);
+        jotaiStore.set(returnedDraftFamily(heldKey), null);
         const sourceDraftId =
           !prevConversation?.conversationId ||
           prevConversation.conversationId === Constants.NEW_CONVO
@@ -463,9 +473,9 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
           const retainFileSearch = [fileId, file.file_id, file.temp_file_id].some(
             (id) => id != null && retainedUploadIds.has(id),
           );
-          clearUploadRecovery(fileId, retainFileSearch);
+          clearUploadRecovery(fileId, { retainFileSearch });
           if (file.temp_file_id && file.temp_file_id !== fileId) {
-            clearUploadRecovery(file.temp_file_id, retainFileSearch);
+            clearUploadRecovery(file.temp_file_id, { retainFileSearch });
           }
 
           /** A generated paste is this composer's own upload and goes with it, even when that

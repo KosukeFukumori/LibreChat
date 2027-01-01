@@ -5,6 +5,8 @@ import { mbToBytes, pdfPageCountSchema } from 'librechat-data-provider';
 import type { ServerRequest } from '~/types';
 import {
   validatePdf,
+  readPdfPages,
+  countPdfPages,
   validateVideo,
   validateAudio,
   validateBedrockDocument,
@@ -128,6 +130,61 @@ describe('PDF Validation with fileConfig.endpoints.*.fileSizeLimit', () => {
       const result = await validatePdf(pdfBuffer, pdfBuffer.length, provider, configuredLimit);
 
       expect(result.isValid).toBe(true);
+    });
+
+    it('flags >150-page PDFs on direct OpenAI without rejecting them, and stays silent at 150, on count failure, and on other providers', async () => {
+      const pdf151 = createValidPdf(151, 0, 'openai-151');
+      const pdf150 = createValidPdf(150, 0, 'openai-150');
+      const damaged = Buffer.from('%PDF-1.7\nopenai damaged pdf structure\n', 'latin1');
+
+      const over = await validatePdf(pdf151, pdf151.length, provider);
+      expect(over).toEqual({ isValid: true, imagePageLimitExceeded: true });
+
+      const atLimit = await validatePdf(pdf150, pdf150.length, provider);
+      expect(atLimit).toEqual({ isValid: true });
+
+      const failed = await validatePdf(damaged, damaged.length, provider);
+      expect(failed).toEqual({ isValid: true });
+
+      const customGateway = await validatePdf(
+        pdf151,
+        pdf151.length,
+        provider,
+        undefined,
+        undefined,
+        undefined,
+        { endpoint: 'CustomOpenAI' },
+      );
+      expect(customGateway).toEqual({ isValid: true });
+
+      const azure = await validatePdf(pdf151, pdf151.length, Providers.AZURE);
+      expect(azure).toEqual({ isValid: true });
+
+      const xai = await validatePdf(pdf151, pdf151.length, Providers.XAI);
+      expect(xai).toEqual({ isValid: true });
+
+      // Web chat request keeps its size-based token budget unchanged (no pdfPages symbol stamped).
+      const file = {
+        filename: 'long.pdf',
+        filepath: 'long.pdf',
+        file_id: 'long-151',
+        source: 'local',
+        type: 'application/pdf',
+        bytes: pdf151.length,
+      };
+      const { documents } = await encodeAndFormatDocuments(
+        {},
+        [file],
+        {
+          provider,
+          useResponsesApi: true,
+          inlineContent: new Map([[file, pdf151.toString('base64')]]),
+        },
+        jest.fn(),
+      );
+      expect(countFormattedMessageTokens({ content: documents }, 'o200k_base')).toBeLessThan(
+        10_000,
+      );
     });
   });
 
@@ -436,8 +493,46 @@ describe('PDF Validation with fileConfig.endpoints.*.fileSizeLimit', () => {
       const limits = pdfPageCountSchema.parse({});
       await expect(
         parser.parsePdfInProcess(input, { ...limits, timeoutMs: 1 }),
-      ).resolves.toBeNull();
+      ).rejects.toMatchObject({ name: 'DocumentServiceError', code: 'BUSY' });
       await expect(parser.parsePdfInProcess(input, limits)).resolves.toBe(2);
+    });
+
+    it('counts again after a count ran out of time', async () => {
+      const pdf = createValidPdf(2, 0, 'counted-again');
+      const parse = parser.parsePdfInProcess;
+      const spy = jest
+        .spyOn(parser, 'parsePdfInProcess')
+        .mockImplementationOnce((input, limits) => parse(input, { ...limits, timeoutMs: 1 }));
+
+      await expect(countPdfPages(pdf)).resolves.toBeNull();
+      /** A turn checks the same file for each of its agents, and the next turn loads it anew. */
+      await expect(validatePdf(pdf, pdf.length, Providers.ANTHROPIC)).resolves.toEqual({
+        isValid: true,
+      });
+      await expect(validatePdf(pdf, pdf.length, Providers.OPENAI)).resolves.toEqual({
+        isValid: true,
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      await expect(countPdfPages(Buffer.from(pdf))).resolves.toBe(2);
+      await expect(countPdfPages(pdf)).resolves.toBe(2);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it('counts again after the process for it did not start', async () => {
+      const pdf = createValidPdf(3, 0, 'not-started');
+      const path = jest.replaceProperty(process, 'execPath', '/no/such/program');
+      await expect(readPdfPages(pdf)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+      path.restore();
+      await expect(readPdfPages(Buffer.from(pdf))).resolves.toBe(3);
+    });
+
+    it('reads a PDF that cannot be parsed only once', async () => {
+      const malformed = Buffer.from('%PDF-1.7\nread only once\n', 'latin1');
+      const spy = jest.spyOn(parser, 'parsePdfInProcess');
+
+      await expect(countPdfPages(malformed)).resolves.toBeNull();
+      await expect(countPdfPages(malformed)).resolves.toBeNull();
+      expect(spy).toHaveBeenCalledTimes(1);
     });
 
     it('should leave the page limit to the provider when the PDF cannot be parsed', async () => {

@@ -206,6 +206,10 @@ async function open(setup: Setup = {}) {
     usable: async () => true,
     changed: async () => undefined,
     getConvo: async () => ({}),
+    grants: () => {
+      throw new Error('No access was chosen');
+    },
+    jobs: { getJobStore: () => null },
     clientUrl: 'https://chat.example.com/',
     ...setup.deps,
   };
@@ -379,6 +383,7 @@ describe('subscribe in a run that was handed over', () => {
       agentId: AGENT,
       conversationId: CHAT,
       key: expect.any(String),
+      toolCallId: 'call-1',
       limits: {},
       isShared: false,
       inChannel: false,
@@ -446,7 +451,7 @@ describe('subscribe', () => {
     expect(outcome.link).toBe(
       `https://chat.example.com/workspace/automations/activity?subscription=${trigger.id}`,
     );
-    expect(outcome.in_those_turns).toMatch(/no tools/);
+    expect(outcome.in_those_turns).toMatch(/only the tools the person allowed/);
     expect(watch).toMatchObject({
       user: userId,
       conversationId: CHAT,
@@ -647,6 +652,24 @@ describe('subscribe', () => {
     const { subscribe, see } = await open(setup);
     expect((await subscribe()).error?.code).toBe('no_chat');
     expect(see).not.toHaveBeenCalled();
+  });
+
+  it('follows in the first turn of a chat, before the chat is saved', async () => {
+    await connect();
+    const { subscribe } = await open({
+      request: asTurn({ streamId: CHAT }),
+      deps: { getConvo: async () => null },
+    });
+    expect((await subscribe()).subscribed).toBeDefined();
+  });
+
+  it('follows nothing in a turn of a chat stored as temporary', async () => {
+    await connect();
+    const { subscribe } = await open({
+      request: asTurn({ streamId: CHAT }),
+      deps: { getConvo: async () => ({ isTemporary: true }) },
+    });
+    expect((await subscribe()).error?.code).toBe('no_chat');
   });
 
   it('follows for an API request that asks for its chat to be stored', async () => {

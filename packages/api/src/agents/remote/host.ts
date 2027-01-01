@@ -124,7 +124,7 @@ async function hostAgentRun<Result>(
   let execution: AgentExecutionEnrollment | undefined;
   let executionError: unknown;
   let settlementFailure: unknown;
-  let recorded = false;
+  let recorded: Promise<void> | undefined;
   let responseClosed = connection?.isClosed() ?? false;
   const removeCloseListener =
     connection?.onClose(() => {
@@ -159,10 +159,8 @@ async function hostAgentRun<Result>(
       await onEnrolled?.(execution);
       await execution.beginProviderExecution();
       // A start-rejected duplicate never gets here, so only the run that executes is recorded.
-      if (record) {
-        recorded = true;
-        await record.start();
-      }
+      // The run does not wait for it: a record that cannot be written stops nothing.
+      recorded = record?.start();
       return await execute(execution);
     } catch (error) {
       executionError = error;
@@ -182,6 +180,7 @@ async function hostAgentRun<Result>(
     // Settlement aborts the run's controller as it cleans up, so whether the run itself was
     // stopped is read first.
     const aborted = execution.signal.aborted;
+    const published = execution.beginTerminalPublication();
     let status: ResponseStatus | void = undefined;
     try {
       if (execution.ownsSettlement) await beforeSettle?.(execution, executionError);
@@ -195,7 +194,10 @@ async function hostAgentRun<Result>(
       executionError ??= settled.persistenceError;
       if (execution.ownsSettlement) {
         if (execution.isPaused) await afterPause?.(execution);
-        else status = await afterSettle?.(execution, executionError);
+        else {
+          status = await afterSettle?.(execution, executionError);
+          execution.endAnswer();
+        }
       }
       if (settlementFailure != null) throw settlementFailure;
     } catch (error) {
@@ -204,14 +206,19 @@ async function hostAgentRun<Result>(
       onSettlementError?.(error);
       throw error;
     } finally {
-      // Settlement waited for the run's usage writes, so its spend is all counted.
-      if (recorded && record) {
-        await record.end({
-          paused: execution.isPaused,
-          aborted,
-          error: executionError,
-          ...(status && { status }),
-        });
+      try {
+        // Settlement waited for the run's usage writes, so its spend is all counted.
+        if (recorded && record) {
+          await recorded;
+          await record.end({
+            paused: execution.isPaused,
+            aborted,
+            error: executionError,
+            ...(status && { status }),
+          });
+        }
+      } finally {
+        published?.();
       }
     }
   }

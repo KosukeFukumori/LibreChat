@@ -34,7 +34,7 @@ export function readPdfPages(
     let rest = '';
     const maxOutput = request.maxImageChars * 2 + request.maxChars * 12 + 1_000_000;
     let received = 0;
-    const ended = await runPdfProcess({
+    const { ended } = await runPdfProcess({
       script: 'pdf-reader',
       args: [JSON.stringify(request)],
       input,

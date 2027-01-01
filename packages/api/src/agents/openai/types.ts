@@ -7,6 +7,7 @@
  */
 
 import type { ScheduleMCPOutcome } from 'librechat-data-provider';
+import type { RefusedCall } from '../hitl/refusals';
 
 /**
  * Content part types for OpenAI format
@@ -86,6 +87,8 @@ export interface ChatCompletionRequest {
   timezone?: string;
   /** Keeps the person's memories out of this run, for reading and writing (LibreChat extension). */
   memory?: 'none';
+  /** The caller draws `visual` blocks, so the agent may write them (LibreChat extension). */
+  visuals?: boolean;
   /** Agent ID to invoke (maps to model in OpenAI spec) */
   model: string;
   /** Conversation messages */
@@ -182,6 +185,8 @@ export interface ChatCompletionResponse {
   usage?: CompletionUsage;
   /** MCP servers the agent selected that did not load, which the run went without. */
   mcp?: ScheduleMCPOutcome[];
+  /** Tool calls that did not run, because nobody could approve them or a rule forbids them. */
+  refused_calls?: RefusedCall[];
 }
 
 /**
@@ -226,6 +231,8 @@ export interface ChatCompletionChunk {
    * in full, when a subagent that loaded during the run added to them.
    */
   mcp?: ScheduleMCPOutcome[];
+  /** On the last chunk: see `ChatCompletionResponse`. */
+  refused_calls?: RefusedCall[];
 }
 
 /**
@@ -240,6 +247,8 @@ export interface OpenAIResponseContext {
   created: number;
   /** MCP servers the run went without, reported on its first (or last) chunk or its response. */
   mcp?: ScheduleMCPOutcome[];
+  /** The calls the run refused, known once it has ended. */
+  refusedCalls?: RefusedCall[];
 }
 
 /**

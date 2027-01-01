@@ -9,6 +9,8 @@ const {
 const {
   createMCPReinitializeHandler,
   createMCPOAuthInitiateHandler,
+  createPluginServerGuard,
+  requireStoredMCPServer,
   createMCPOAuthCallbackHandler,
   createMCPOAuthBindHandler,
   getSafeErrorMetadata,
@@ -106,11 +108,16 @@ const checkMCPUsePermissions = generateCheckAccess({
   getRoleByName: db.getRoleByName,
 });
 
+const statusAuth = [requireJwtAuth, configMiddleware, checkMCPUsePermissions];
+
 const checkMCPCreate = generateCheckAccess({
   permissionType: PermissionTypes.MCP_SERVERS,
   permissions: [Permissions.USE, Permissions.CREATE],
   getRoleByName: db.getRoleByName,
 });
+
+const refusePluginServer = createPluginServerGuard(getMCPServersRegistry);
+const requireStoredServer = requireStoredMCPServer(db.findMCPServerByServerName);
 
 /**
  * Get all MCP tools available to the user
@@ -121,7 +128,12 @@ router.get('/tools', requireJwtAuth, configMiddleware, checkMCPUsePermissions, a
 });
 
 /** The terms gate lets reads through, but this starts an OAuth flow, so it checks for itself. */
-const initiateOAuthMiddleware = [requireJwtAuth, requireTermsAcceptanceOnRead, setOAuthSession];
+const initiateOAuthMiddleware = [
+  requireJwtAuth,
+  checkMCPUsePermissions,
+  requireTermsAcceptanceOnRead,
+  setOAuthSession,
+];
 
 /**
  * Initiate OAuth flow
@@ -443,7 +455,7 @@ router.get(
  * Get OAuth tokens for a completed flow
  * This is primarily for user-level OAuth flows
  */
-router.get('/oauth/tokens/:flowId', requireJwtAuth, async (req, res) => {
+router.get('/oauth/tokens/:flowId', requireJwtAuth, checkMCPUsePermissions, async (req, res) => {
   try {
     const { flowId } = req.params;
     const user = req.user;
@@ -483,6 +495,7 @@ router.get('/oauth/tokens/:flowId', requireJwtAuth, async (req, res) => {
 router.post(
   '/:serverName/oauth/bind',
   requireJwtAuth,
+  checkMCPUsePermissions,
   setOAuthSession,
   createMCPOAuthBindHandler({ getOAuthFlowId, getFlowManager }),
 );
@@ -491,7 +504,7 @@ router.post(
  * Check OAuth flow status
  * This endpoint can be used to poll the status of an OAuth flow
  */
-router.get('/oauth/status/:flowId', requireJwtAuth, async (req, res) => {
+router.get('/oauth/status/:flowId', requireJwtAuth, checkMCPUsePermissions, async (req, res) => {
   try {
     const { flowId } = req.params;
     const user = req.user;
@@ -623,7 +636,7 @@ router.post(
  * Get connection status for all MCP servers
  * This endpoint returns all app level and user-scoped connection statuses from MCPManager without disconnecting idle connections
  */
-router.get('/connection/status', requireJwtAuth, configMiddleware, async (req, res) => {
+router.get('/connection/status', statusAuth, async (req, res) => {
   try {
     const user = req.user;
 
@@ -688,7 +701,7 @@ router.get('/connection/status', requireJwtAuth, configMiddleware, async (req, r
  * Get connection status for a single MCP server
  * This endpoint returns the connection status for a specific server for a given user
  */
-router.get('/connection/status/:serverName', requireJwtAuth, configMiddleware, async (req, res) => {
+router.get('/connection/status/:serverName', statusAuth, async (req, res) => {
   try {
     const user = req.user;
     const { serverName } = req.params;
@@ -855,6 +868,8 @@ router.patch(
     requiredPermission: PermissionBits.EDIT,
     resourceIdParam: 'serverName',
   }),
+  refusePluginServer,
+  requireStoredServer,
   updateMCPServerController,
 );
 
@@ -872,6 +887,8 @@ router.delete(
     requiredPermission: PermissionBits.DELETE,
     resourceIdParam: 'serverName',
   }),
+  refusePluginServer,
+  requireStoredServer,
   (req, res) => deleteMCPServerController(req, res, maybeUninstallOAuthMCP),
 );
 

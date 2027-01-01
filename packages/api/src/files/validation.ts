@@ -9,8 +9,9 @@ import {
 } from 'librechat-data-provider';
 import type { PdfPageCountConfig, PdfPageCountLimits } from 'librechat-data-provider';
 import type { ProviderRoute } from './route';
+import { DocumentServiceError } from './upload/errors';
+import { readPdfPageCount } from './documents/reader';
 import { getModelMaxTokens } from '~/utils/tokens';
-import { parsePdfInProcess } from './pdf-process';
 import { isProviderEndpoint } from './route';
 
 /**
@@ -46,9 +47,20 @@ export interface ValidationResult {
 
 // Copied with a document block when it is renamed, omitted from provider JSON.
 export const pdfPages: unique symbol = Symbol('pdfPages');
+// Copied with a document block when it is renamed, omitted from provider JSON.
+export const pdfImageLimit: unique symbol = Symbol('pdfImageLimit');
+
+/** Direct OpenAI drops rendered PDF page images past page 150 while still reading text. */
+export const OPENAI_PDF_IMAGE_PAGE_LIMIT = 150;
+
+export interface PdfImageLimitFile {
+  file_id?: string;
+  filename: string;
+}
 
 export interface PDFValidationResult {
   pageCount?: number;
+  imagePageLimitExceeded?: boolean;
   isValid: boolean;
   error?: string;
 }
@@ -93,7 +105,14 @@ export async function validatePdf(
   }
 
   if (isOpenAILikeProvider(provider)) {
-    return validateOpenAIPdf(fileSize, configuredFileSizeLimit, route.endpoint ?? provider);
+    return validateOpenAIPdf(
+      pdfBuffer,
+      fileSize,
+      configuredFileSizeLimit,
+      provider,
+      parser,
+      route.endpoint ?? provider,
+    );
   }
 
   if (provider === Providers.GOOGLE || provider === Providers.VERTEXAI) {
@@ -131,14 +150,21 @@ function cachePdfPageCount(key: string, count: number | null): void {
 }
 
 /**
+ * Loaded PDFs that nobody could count. A turn checks the same buffer for each of its agents, and
+ * that must not take the time of a failed count again. The next turn loads the file anew.
+ */
+const uncountedPdfs = new WeakMap<Buffer, DocumentServiceError>();
+
+/**
  * Counts a PDF's pages by parsing it, so pages superseded by incremental
  * updates are not counted twice. History attachments are re-validated on every
  * turn, so counts are cached (LRU, keyed by content digest), concurrent
  * requests for the same content share one parse, and parsing runs under the
  * shared encode limiter.
  * @returns The page count, or `null` if the PDF cannot be parsed.
+ * @throws {DocumentServiceError} when nobody could look at it, so nothing is known about the PDF.
  */
-export async function countPdfPages(
+export async function readPdfPages(
   pdfBuffer: Buffer,
   parser?: PdfPageCountConfig,
 ): Promise<number | null> {
@@ -152,30 +178,56 @@ export async function countPdfPages(
     return cached;
   }
 
-  const existing = inFlightPdfPageCounts.get(key);
-  if (existing) {
-    return existing;
+  const failure = uncountedPdfs.get(pdfBuffer);
+  if (failure) {
+    throw failure;
   }
 
-  const pending = (async () => {
-    try {
-      const count = await parsePdfPageCount(pdfBuffer, limits);
-      cachePdfPageCount(key, count);
-      return count;
-    } finally {
-      inFlightPdfPageCounts.delete(key);
-    }
-  })();
+  let pending = inFlightPdfPageCounts.get(key);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const count = await parsePdfPageCount(pdfBuffer, limits);
+        cachePdfPageCount(key, count);
+        return count;
+      } finally {
+        inFlightPdfPageCounts.delete(key);
+      }
+    })();
+    inFlightPdfPageCounts.set(key, pending);
+  }
 
-  inFlightPdfPageCounts.set(key, pending);
-  return pending;
+  try {
+    return await pending;
+  } catch (error) {
+    if (error instanceof DocumentServiceError) {
+      uncountedPdfs.set(pdfBuffer, error);
+    }
+    throw error;
+  }
+}
+
+/** Like `readPdfPages`, for a caller that goes on without the count: `null` whenever it is unknown. */
+export async function countPdfPages(
+  pdfBuffer: Buffer,
+  parser?: PdfPageCountConfig,
+): Promise<number | null> {
+  try {
+    return await readPdfPages(pdfBuffer, parser);
+  } catch (error) {
+    if (error instanceof DocumentServiceError) {
+      logger.warn('Nobody could count the PDF pages, leaving the page limit to the provider');
+      return null;
+    }
+    throw error;
+  }
 }
 
 async function parsePdfPageCount(
   pdfBuffer: Buffer,
   limits: PdfPageCountLimits,
 ): Promise<number | null> {
-  const count = await parsePdfInProcess(pdfBuffer, limits);
+  const count = await readPdfPageCount(pdfBuffer, limits);
   if (count === null) {
     logger.warn('Could not count PDF pages, leaving the page limit to the provider');
   }
@@ -382,15 +434,16 @@ export async function validateBedrockDocument(
   }
 }
 
-/**
- * Validates if a PDF meets OpenAI's requirements
- * @param fileSize - The file size in bytes
- * @param configuredFileSizeLimit - Optional configured file size limit from fileConfig (in bytes)
- * @returns Promise that resolves to validation result
- */
+/** Direct OpenAI API only: excludes Azure OpenAI, other OpenAI-like providers, and custom gateways. */
+const isDirectOpenAI = (provider: Providers, endpoint?: string): boolean =>
+  provider === Providers.OPENAI && (endpoint ?? provider) === EModelEndpoint.openAI;
+
 async function validateOpenAIPdf(
+  pdfBuffer: Buffer,
   fileSize: number,
   configuredFileSizeLimit: number | undefined,
+  provider: Providers,
+  parser: PdfPageCountConfig | undefined,
   endpoint: string,
 ): Promise<PDFValidationResult> {
   const providerLimit = isProviderEndpoint(endpoint)
@@ -406,7 +459,25 @@ async function validateOpenAIPdf(
     };
   }
 
-  return { isValid: true };
+  if (
+    !isDirectOpenAI(provider, endpoint) ||
+    !pdfBuffer ||
+    pdfBuffer.length < 5 ||
+    !pdfBuffer.subarray(0, 5).toString().startsWith('%PDF-')
+  ) {
+    return { isValid: true };
+  }
+
+  let pageCount: number | null;
+  try {
+    pageCount = await countPdfPages(pdfBuffer, parser);
+  } catch {
+    return { isValid: true };
+  }
+
+  return pageCount != null && pageCount > OPENAI_PDF_IMAGE_PAGE_LIMIT
+    ? { isValid: true, imagePageLimitExceeded: true }
+    : { isValid: true };
 }
 
 /**

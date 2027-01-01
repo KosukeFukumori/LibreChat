@@ -1,6 +1,14 @@
 import { useState, useId } from 'react';
 import { isAxiosError } from 'axios';
-import { Button, Input, Label, Spinner, OGDialog, OGDialogTemplate } from '@librechat/client';
+import {
+  Button,
+  ErrorCard,
+  Input,
+  Label,
+  Spinner,
+  OGDialog,
+  OGDialogTemplate,
+} from '@librechat/client';
 import {
   Tools,
   isGrantGroup,
@@ -11,6 +19,7 @@ import type { UseMutationResult, UseQueryResult } from '@tanstack/react-query';
 import type { RunGrantView, ConfirmRunGrant } from 'librechat-data-provider';
 import type { MutableRefObject, ReactNode } from 'react';
 import type { TranslationKeys } from '~/hooks';
+import { retryAction, useQueryFailure } from '~/hooks/useLoadFailure';
 import GrantTools, { grantEnd, useGrantChoice } from './GrantTools';
 import RenewalNote from './RenewalNote';
 import { useLocalize } from '~/hooks';
@@ -69,6 +78,7 @@ export default function GrantDialog({
   blocked = false,
   longest = false,
   listed = false,
+  unticked = false,
   source,
   copy,
   name,
@@ -87,6 +97,7 @@ export default function GrantDialog({
   longest?: boolean;
   /** The grant names its tools, so the whole agent is not offered. */
   listed?: boolean;
+  unticked?: boolean;
   source: GrantSource;
   copy: GrantCopy;
   name: string;
@@ -108,10 +119,12 @@ export default function GrantDialog({
             {children}
             <Grant
               key={subjectKey}
+              subjectKey={subjectKey}
               canConfirm={canConfirm}
               blocked={blocked}
               longest={longest}
               listed={listed}
+              unticked={unticked}
               source={source}
               copy={copy}
             />
@@ -124,25 +137,30 @@ export default function GrantDialog({
 
 /** One subject's grant and the owner's choices for it. */
 function Grant({
+  subjectKey,
   canConfirm,
   blocked,
   longest,
   listed,
+  unticked,
   source,
   copy,
 }: {
+  subjectKey?: string;
   canConfirm: boolean;
   blocked: boolean;
   longest: boolean;
   listed: boolean;
+  unticked: boolean;
   source: GrantSource;
   copy: GrantCopy;
 }) {
   const localize = useLocalize();
   const inputId = useId();
   const { query, confirm, revoke } = source;
+  const loadFailure = useQueryFailure(query, subjectKey);
   /** Nothing has been asked for yet: the subject is still being chosen. */
-  const idle = query.fetchStatus === 'idle' && query.data == null && !query.isError;
+  const idle = query.fetchStatus === 'idle' && query.data == null && loadFailure == null;
   /** Null until the owner types one. `longest` starts at the most the operator allows. */
   const [typed, setHours] = useState<number | null>(null);
   const hours = typed ?? (longest ? query.data?.offer?.maxLifetimeHours : undefined) ?? 1;
@@ -158,7 +176,7 @@ function Grant({
   const bare =
     data?.offer != null && !offered && !data.tools.unread?.length && !data.tools.unclear?.length;
   const shown = data?.state === 'missing' && bare ? 'unsupported' : data?.state;
-  const state = useGrantChoice(data, listed);
+  const state = useGrantChoice(data, listed, unticked);
   /** There is a grant to take back. */
   const held = Boolean(data?.revision) && data?.state !== 'revoked';
   /**
@@ -201,16 +219,16 @@ function Grant({
   };
   return (
     <>
-      {!idle && query.isLoading && <Spinner />}
-      {!query.isLoading && query.isError && (
-        <div role="alert" className="space-y-2">
-          <p className="text-sm">{localize('com_ui_schedule_consent_error')}</p>
-          <Button size="compact" variant="outline" onClick={() => query.refetch()}>
-            {localize('com_ui_retry')}
-          </Button>
-        </div>
+      {!idle && query.isLoading && loadFailure == null && <Spinner />}
+      {loadFailure != null && (
+        <ErrorCard
+          inline
+          message={localize('com_ui_schedule_consent_load_error')}
+          manualRetryFailed={loadFailure.manualRetryFailed}
+          action={retryAction(loadFailure, localize('com_ui_retry'))}
+        />
       )}
-      {!query.isLoading && !query.isError && data && shown && (
+      {data && shown && (
         <>
           <p role="status" className="text-sm">
             {localize(copy.status?.[shown] ?? statusKeys[shown])}

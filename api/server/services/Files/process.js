@@ -2,8 +2,6 @@ const fs = require('fs');
 const mime = require('mime');
 const { v4 } = require('uuid');
 const {
-  isUUID,
-  megabyte,
   FileContext,
   FileSources,
   EToolResources,
@@ -14,9 +12,7 @@ const {
   removeNullishValues,
   getEndpointFileConfig,
   resolveUploadLLMDeliveryPath,
-  isNativelyReadableText,
   resolveSandboxFilename,
-  canToolResourceConsume,
   isMessageFileUpload,
   isResponsesApiUpload,
   isSpeechProviderConfigured,
@@ -32,14 +28,15 @@ const {
   finalizeFileDeletion,
   parseText,
   processAudioFile,
+  extractContextText,
   extractDocumentText,
   extractInspectableFileText,
+  persistExtractedTextFile,
   assertExtractedTextInspectable,
   getFileExtractionLogDetails,
   getUploadExtractedTextPlan,
   resolveUploadFallback,
   UPLOAD_EXTRACTED_TEXT_PLANS,
-  MAX_STORED_EXTRACTED_TEXT_BYTES,
   abortOnClose,
   inspectLargeContent,
   extractFileContent,
@@ -56,6 +53,12 @@ const {
   resolveAgentUploadBasePath,
   shouldConvertAgentUploadImage,
   startFileSweeps,
+  createStoredFileChecker,
+  hasLocalFile,
+  hasS3File,
+  hasCloudFrontFile,
+  getAzureContainerClient,
+  getFirebaseStorage,
   deleteAgentWithFiles: deleteAgentWithFilesAndDeps,
   resolveToolRoleGrants,
   resolveAgentUploadRouting,
@@ -68,6 +71,11 @@ const {
   isShutdownInProgress,
   uploadImageBuffer: uploadImageBufferWithDeps,
   saveBase64Image: saveBase64ImageWithDeps,
+  validateUploadedFile,
+  assertLegacyAgentToolResource,
+  assertAgentUploadDestination,
+  assertAgentUploadCapability,
+  assertTextUploadSupported,
 } = require('@librechat/api');
 const { resizeAndConvert, resizeImageBuffer } = require('~/server/services/Files/images');
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
@@ -79,6 +87,7 @@ const { LB_QueueAsyncCall } = require('~/server/utils/queue');
 const { getRetentionExpiry, getAgentFileRetentionExpiry } = require('./retention');
 const { getStrategyFunctions, readRemoteFileBuffer } = require('./strategies');
 const { uploadRegistry } = require('./Code/uploads');
+const agentPictures = require('./pictures');
 const { STTService } = require('./Audio/STTService');
 const db = require('~/models');
 const { getFileStorage } = require('~/server/services/Files/operations');
@@ -276,11 +285,14 @@ const deleteAgentWithFiles = (search, req) =>
     { search, req },
     {
       deleteAgent: db.deleteAgent,
+      pictures: agentPictures,
       getAgentUploadIds: db.getAgentUploadIds,
       getUsedFileIds: db.getUsedFileIds,
       trashFile: db.trashFile,
     },
   );
+
+const getSweepUserById = (userId) => db.getUserById(userId, 'role idOnTheSource');
 
 /**
  * Deletes expired file storage before removing the corresponding File records.
@@ -291,7 +303,7 @@ const deleteAgentWithFiles = (search, req) =>
  * @param {object} params
  * @param {AppConfig} params.appConfig
  * @param {number} [params.limit]
- * @param {() => Promise<AppConfig>} [params.loadAppConfig]
+ * @param {(options?: object) => Promise<AppConfig>} [params.loadAppConfig]
  * @returns {Promise<{ scanned: number, deleted: number, failed: number }>}
  */
 async function sweepExpiredFiles(options = {}) {
@@ -300,17 +312,36 @@ async function sweepExpiredFiles(options = {}) {
     processDeleteRequest,
     incrementFileDeletionAttempts: db.incrementFileDeletionAttempts,
     deferExpiredFile: db.deferExpiredFile,
+    postponeExpiredFileForGrace: db.postponeExpiredFileForGrace,
+    ragEnabled: isRagEnabled(process.env.RAG_API_URL),
     releaseHeldFiles: db.releaseHeldFiles,
+    getUserById: getSweepUserById,
     isShuttingDown: isShutdownInProgress,
     logger,
   });
 }
 
+const hasStoredFile = (req, file, options) =>
+  createStoredFileChecker({
+    hasLocalFile,
+    hasS3File,
+    hasCloudFrontFile,
+    getAzureContainerClient,
+    getFirebaseStorage,
+    ragBaseUrl: process.env.RAG_API_URL,
+    azureContainerName: process.env.AZURE_CONTAINER_NAME,
+  })(req, file, options);
+
 function startExpiredFileSweep(options = {}) {
   return startFileSweeps(options, {
     claimTrashedFile: db.claimTrashedFile,
     retryTrashedFile: db.retryTrashedFile,
+    postponeTrashedFileForGrace: db.postponeTrashedFileForGrace,
+    getCleanupGraceSummary: db.getCleanupGraceSummary,
+    ragEnabled: isRagEnabled(process.env.RAG_API_URL),
     processDeleteRequest,
+    hasStoredFile,
+    getUserById: getSweepUserById,
     sweepExpiredFiles,
     runAsSystem,
     isLeader,
@@ -532,7 +563,13 @@ const processImageFile = async ({ req, res, metadata, returnFile = false, sseStr
   const result = await withStoredUploadCleanup(storedCleanup, () =>
     createOwnedFile(fileInfo, true),
   );
-  sendUploadSuccess(res, sseStream, 'File uploaded and processed successfully', result);
+  sendUploadSuccess(
+    res,
+    sseStream,
+    'File uploaded and processed successfully',
+    result,
+    process.env,
+  );
 };
 
 /**
@@ -559,15 +596,6 @@ const uploadImageBuffer = (params) =>
     createId: v4,
   });
 
-/** Reader-facing names for the destinations an upload can be rejected against. */
-const TOOL_RESOURCE_LABELS = {
-  [EToolResources.execute_code]: 'the code interpreter',
-  [EToolResources.file_search]: 'file search',
-  [EToolResources.context]: 'text context',
-  [EToolResources.image_edit]: 'image editing',
-  [EToolResources.ocr]: 'OCR',
-};
-
 const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
   const { file } = req;
   const appConfig = req.config;
@@ -591,11 +619,12 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
   const legacyUploadUX = endpointConfig?.legacyFileUploadUX === true;
   const uploadChoiceMetadata = { destinationChosen: legacyUploadUX || tool_resource != null };
 
-  if (agent_id && !tool_resource && !messageAttachment) {
-    if (legacyUploadUX) {
-      throw new Error('No tool resource provided for agent file upload');
-    }
-  }
+  assertLegacyAgentToolResource({
+    agentId: agent_id,
+    toolResource: tool_resource,
+    messageAttachment,
+    legacyUploadUX,
+  });
 
   const { llmDeliveryPath, destination, toolRoleGrants } = await resolveAgentUploadRouting({
     req,
@@ -617,32 +646,12 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       }),
   });
 
-  if (destination.rejection === 'no-consumer') {
-    throw new Error(
-      `Files of type ${file.mimetype} are not sent to the model here, and this conversation has no agent whose tools could read them. Attach it to an agent with the code interpreter or file search enabled, or upload a supported file type.`,
-    );
-  }
-  if (destination.rejection === 'context-disabled') {
-    throw new Error(
-      `Files of type ${file.mimetype} are saved to an agent as extracted text, and the context capability is disabled. Enable it for Agents, or attach the file to a message instead.`,
-    );
-  }
-  if (destination.rejection === 'no-agent-resource') {
-    throw new Error(
-      `Files of type ${file.mimetype} cannot be saved to an agent on their own. Attach the file to a message, or enable the code interpreter or file search so the agent has somewhere to keep it.`,
-    );
-  }
-  effectiveToolResource = destination.toolResource;
-
-  if (effectiveToolResource && !canToolResourceConsume(effectiveToolResource, file.mimetype)) {
-    throw new Error(
-      `Files of type ${file.mimetype} cannot be read by ${TOOL_RESOURCE_LABELS[effectiveToolResource] ?? effectiveToolResource}.`,
-    );
-  }
-
-  if (!messageAttachment && !agent_id) {
-    throw new Error('No agent ID provided for agent file upload');
-  }
+  effectiveToolResource = assertAgentUploadDestination({
+    destination,
+    mimeType: file.mimetype,
+    messageAttachment,
+    agentId: agent_id,
+  });
 
   const retentionExpiryPromise = getAgentFileRetentionExpiry({
     req,
@@ -673,9 +682,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     const isCodeEnabled =
       (await checkCapability(req, AgentCapabilities.execute_code)) &&
       toolRoleGrants?.runCode === true;
-    if (!isCodeEnabled) {
-      throw new Error('Code execution is not enabled for Agents');
-    }
+    assertAgentUploadCapability(isCodeEnabled, 'execute_code');
     /* Only an explicit choice uploads here. A promoted destination has no user decision
      * behind it and the agent's code deployment is resolved per turn, so uploading now
      * would name the default route and be uploaded again at execution, or fail outright
@@ -690,9 +697,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     const isFileSearchEnabled =
       (await checkCapability(req, AgentCapabilities.file_search)) &&
       toolRoleGrants?.fileSearch === true;
-    if (!isFileSearchEnabled) {
-      throw new Error('File search is not enabled for Agents');
-    }
+    assertAgentUploadCapability(isFileSearchEnabled, 'file_search');
     // Note: File search processing continues to dual storage logic below
   } else if (effectiveToolResource === EToolResources.context) {
     const { file_id, temp_file_id = null } = metadata;
@@ -705,52 +710,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       });
     const { fileLabel: extractionFileLabel } = getExtractionLogDetails(undefined);
 
-    /**
-     * @param {object} params
-     * @param {string} params.text
-     * @param {boolean} params.isTranscript
-     * @return {Promise<void>}
-     */
-    const createTextFile = async ({ text, isTranscript = false }) => {
-      if (!isTranscript) {
-        assertExtractedTextInspectable({
-          filters: appConfig?.filters,
-          text,
-        });
-      }
-      const textBytes = Buffer.byteLength(text, 'utf8');
-      if (textBytes > MAX_STORED_EXTRACTED_TEXT_BYTES) {
-        throw new Error(
-          `Extracted text from "${file.originalname}" exceeds the ${MAX_STORED_EXTRACTED_TEXT_BYTES / megabyte}MB storage limit (${Math.round(textBytes / megabyte)}MB). Try a shorter document.`,
-        );
-      }
-      if (
-        hasActiveFileFieldPolicy(appConfig?.filters, [
-          isTranscript ? 'transcript' : 'extracted_text',
-        ])
-      ) {
-        const content = isTranscript ? { transcript: text } : { extractedText: text };
-        const finding = await inspectLargeContent(
-          extractFileContent(content),
-          { filters: appConfig.filters },
-          abortOnClose(res),
-        );
-        if (finding != null) {
-          const blockResponse = contentFilterBlockResponse(finding);
-          if (sseStream) {
-            sseStream.sendError({
-              ...blockResponse,
-              code: 400,
-              temp_file_id,
-              tool_resource,
-              display_to_user: true,
-            });
-          } else {
-            res.status(400).json(blockResponse);
-          }
-          return;
-        }
-      }
+    const storeTextFile = async (text, pdfGaps) => {
       const isImageFile = file.mimetype.startsWith('image');
       const source = getFileStrategy(appConfig, { isImage: isImageFile });
       const { handleFileUpload } = getStrategyFunctions(source);
@@ -789,6 +749,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       const fileInfo = {
         ...removeNullishValues({
           text,
+          pdfGaps,
           bytes,
           file_id,
           temp_file_id,
@@ -809,15 +770,48 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
         ...retentionExpiry,
       };
 
-      const result = await recordAgentUpload({
+      return recordAgentUpload({
         cleanup: storedCleanup,
         link: agentFileLink,
         addLink: db.addAgentResourceFile,
         removeLinks: db.removeAgentResourceFiles,
         createRecord: () => createOwnedFile(fileInfo, true),
       });
-      sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', result);
     };
+
+    /**
+     * @param {object} params
+     * @param {string} params.text
+     * @param {import('librechat-data-provider').PdfGaps} [params.pdfGaps]
+     * @param {boolean} [params.isTranscript]
+     * @return {Promise<void>}
+     */
+    const createTextFile = ({ text, pdfGaps, isTranscript = false }) =>
+      persistExtractedTextFile({
+        text,
+        isTranscript,
+        filename: file.originalname,
+        filters: appConfig?.filters,
+        tempFileId: temp_file_id,
+        toolResource: tool_resource,
+        res,
+        sseStream,
+        assertInspectable: assertExtractedTextInspectable,
+        hasActiveFieldPolicy: hasActiveFileFieldPolicy,
+        extractContent: extractFileContent,
+        inspectContent: inspectLargeContent,
+        getSignal: () => abortOnClose(res),
+        formatBlockResponse: contentFilterBlockResponse,
+        sendSuccess: (result) =>
+          sendUploadSuccess(
+            res,
+            sseStream,
+            'Agent file uploaded and processed successfully',
+            result,
+            process.env,
+          ),
+        store: (validated) => storeTextFile(validated, pdfGaps),
+      });
 
     const fileConfig = mergeFileConfig(appConfig.fileConfig);
     const extractedTextPlan = getUploadExtractedTextPlan({
@@ -852,8 +846,8 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
         details: getExtractionLogDetails,
       });
 
-    if (shouldUseConfiguredOCR && !(await checkCapability(req, AgentCapabilities.ocr))) {
-      throw new Error('OCR capability is not enabled for Agents');
+    if (shouldUseConfiguredOCR) {
+      assertAgentUploadCapability(await checkCapability(req, AgentCapabilities.ocr), 'ocr');
     }
 
     if (shouldUseOCR) {
@@ -862,8 +856,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
         extract: resolveDocumentText,
       });
       if (ocrResult) {
-        const { text } = ocrResult;
-        return await createTextFile({ text });
+        return await createTextFile(ocrResult);
       }
       throw new Error(
         `Unable to extract text from "${file.originalname}". The document may be image-based and requires an OCR service to process.`,
@@ -886,62 +879,33 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       fileConfig.text?.supportedMimeTypes || [],
     );
 
-    if (!shouldUseText) {
-      throw new Error(`File type ${file.mimetype} is not supported for text parsing.`);
-    }
+    assertTextUploadSupported(shouldUseText, file.mimetype);
 
-    /**
-     * A document type the admin routed to configured text extraction: prefer RAG `/text`, but fall
-     * back to the built-in document parser (not raw native text) when RAG is unavailable, so a
-     * transient outage doesn't degrade a docx/pdf to unreadable bytes. Only the RAG extraction is
-     * inside the fallback catch: a downstream persistence failure (size guard, DB, agent-resource
-     * mutation) must surface as itself, not trigger a second extraction attempt.
-     */
-    if (shouldUseConfiguredText) {
-      let configuredText;
-      try {
-        configuredText = await parseText({ req, file, file_id, allowNativeFallback: false });
-      } catch (err) {
-        const { errorMetadata } = getExtractionLogDetails(err);
-        logger.warn(
-          `[processAgentFileUpload] Configured RAG text extraction unavailable for ${extractionFileLabel}, using built-in document parser:`,
-          errorMetadata,
-        );
-        const documentText = await extractInspectableFileText({
-          filters: appConfig?.filters,
-          extract: resolveDocumentText,
-        });
-        if (!documentText) {
-          throw new Error(
-            `Unable to extract text from "${file.originalname}". RAG text extraction was unavailable and the built-in parser produced no result.`,
-          );
-        }
-        const { text } = documentText;
-        return await createTextFile({ text });
-      }
-      return await createTextFile({ text: configuredText.text });
-    }
-
-    /* The native reader decodes whatever bytes it is given as UTF-8, which is meaningful
-     * only for types that are already text. For anything else, a raster image on a
-     * deployment without OCR being the case in point, it would store mojibake as the
-     * file's text, so a real extractor is required and its absence surfaces as an error
-     * rather than as nonsense content. */
-    const { text } = await extractInspectableFileText({
+    const result = await extractContextText({
+      mimeType: file.mimetype,
+      filename: file.originalname,
+      fileLabel: extractionFileLabel,
+      shouldUseConfiguredText,
       filters: appConfig?.filters,
-      extract: () =>
+      parseText: (allowNativeFallback) =>
         parseText({
           req,
           file,
           file_id,
-          allowNativeFallback: isNativelyReadableText(file.mimetype),
+          allowNativeFallback,
+          ragApiUrl: process.env.RAG_API_URL,
+          allowWindows1252: fileConfig.text?.allowWindows1252Fallback ?? true,
         }),
+      resolveDocumentText,
+      extractInspectable: extractInspectableFileText,
+      log: logger,
+      details: getExtractionLogDetails,
     });
-    return await createTextFile({ text });
+    return await createTextFile(result);
   }
 
   /* Extracted before storage, which may move the temporary upload the extractors read. */
-  const { text: fallbackText, warning: fallbackWarning } = await resolveUploadFallback({
+  const fallback = await resolveUploadFallback({
     req,
     file,
     fileId: file_id,
@@ -1174,7 +1138,8 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       width,
       tenantId: req.user.tenantId,
       llmDeliveryPath,
-      text: fallbackText,
+      text: fallback.text,
+      pdfGaps: fallback.pdfGaps,
     }),
     ...retentionExpiry,
   };
@@ -1192,7 +1157,8 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     sseStream,
     'Agent file uploaded and processed successfully',
     result,
-    fallbackWarning,
+    process.env,
+    fallback.warning,
   );
 };
 
@@ -1238,79 +1204,14 @@ function saveBase64Image(url, params) {
  *   rejects files the provider allows.
  */
 function filterFile({ req, image, isAvatar, endpoint: endpointOverride }) {
-  const { file } = req;
-  const {
-    endpoint: requestEndpoint,
-    endpointType: requestEndpointType,
-    file_id,
-    width,
-    height,
-  } = req.body;
-  const endpoint = endpointOverride ?? requestEndpoint;
-  /* getEndpointFileConfig consults endpointType ahead of endpoint, so a composer upload
-   * carrying `agents` would keep the Agents policy and shadow the provider the override
-   * names. The override replaces both or neither. */
-  const endpointType = endpointOverride != null ? undefined : requestEndpointType;
-
-  if (!file_id && !isAvatar) {
-    throw new Error('No file_id provided');
-  }
-
-  if (file.size === 0) {
-    throw new Error('Empty file uploaded');
-  }
-
-  /* parse to validate api call, throws error on fail */
-  if (!isAvatar) {
-    isUUID.parse(file_id);
-  }
-
-  if (!endpoint && !isAvatar) {
-    throw new Error('No endpoint provided');
-  }
-
-  const appConfig = req.config;
-  const fileConfig = mergeFileConfig(appConfig.fileConfig);
-
-  const endpointFileConfig = getEndpointFileConfig({
-    endpoint,
-    fileConfig,
-    endpointType,
+  validateUploadedFile({
+    file: req.file,
+    body: req.body,
+    fileConfig: req.config ? mergeFileConfig(req.config.fileConfig) : undefined,
+    image,
+    isAvatar,
+    endpointOverride,
   });
-  if (isAvatar !== true && endpointFileConfig?.disabled === true) {
-    throw new Error(`File uploads are disabled for ${endpoint} endpoint`);
-  }
-  const fileSizeLimit =
-    isAvatar === true ? fileConfig.avatarSizeLimit : endpointFileConfig.fileSizeLimit;
-
-  if (file.size > fileSizeLimit) {
-    throw new Error(
-      `File size limit of ${fileSizeLimit / megabyte} MB exceeded for ${
-        isAvatar ? 'avatar upload' : `${endpoint} endpoint`
-      }`,
-    );
-  }
-
-  const isSupportedMimeType = fileConfig.checkType(
-    file.mimetype,
-    endpointFileConfig.supportedMimeTypes,
-  );
-
-  if (!isSupportedMimeType) {
-    throw new Error('Unsupported file type');
-  }
-
-  if (!image || isAvatar === true) {
-    return;
-  }
-
-  if (!width) {
-    throw new Error('No width provided');
-  }
-
-  if (!height) {
-    throw new Error('No height provided');
-  }
 }
 
 module.exports = {
@@ -1323,6 +1224,7 @@ module.exports = {
   sweepExpiredFiles,
   startExpiredFileSweep,
   processDeleteRequest,
+  hasStoredFile,
   deleteAgentWithFiles,
   processAgentFileUpload,
 };

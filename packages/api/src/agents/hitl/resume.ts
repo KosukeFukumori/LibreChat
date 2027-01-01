@@ -1,4 +1,5 @@
 import { GraphEvents } from '@librechat/agents';
+import { SUBSCRIBE, CREATE_SCHEDULE, followAccessSchema } from 'librechat-data-provider';
 import type {
   ToolApprovalDecision,
   ToolApprovalDecisionMap,
@@ -7,11 +8,12 @@ import type {
   EventHandler,
   RunStep,
 } from '@librechat/agents';
-import type { Agents, TMessageContentParts } from 'librechat-data-provider';
+import type { Agents, FollowAccess, TMessageContentParts } from 'librechat-data-provider';
 import type { ResolvedToolInput, ToolInputResumeValue } from './input';
 import { ASK_USER_QUESTION_TOOL_NAME } from './askUserQuestionTool';
 import { attachToolInputs, resolveToolInputResume } from './input';
 import { isToolApprovalPayloadValid } from './policy';
+import { readTurnKind } from '~/agents/chat/origin';
 
 /**
  * Translate the host-facing approval wire format into the SDK's resume value.
@@ -39,6 +41,8 @@ export function mapToolApprovalResolutions(
 export interface ResolvedToolApproval {
   toolCallId: string;
   approval: NonNullable<Agents.ToolCall['approval']>;
+  /** What the person lets the later turns of an approved automation use. It stays on the job. */
+  access?: FollowAccess;
 }
 
 /** Add an accepted batch to the job's records. A call decided again keeps its latest decision. */
@@ -59,6 +63,7 @@ export function appendResolvedToolApprovals(
       }
       records.set(toolCallId, {
         toolCallId,
+        ...(resolution.access != null && { access: resolution.access }),
         approval: {
           actionId: action.actionId,
           allowed_decisions: configs.get(toolCallId)?.allowed_decisions ?? [],
@@ -94,8 +99,9 @@ export function parseResolvedToolApprovals(
       return undefined;
     }
     /** JSON leaves out an empty description, and the message is saved with the key either way. */
-    return records.map(({ toolCallId, approval }) => ({
+    return records.map(({ toolCallId, approval, access }) => ({
       toolCallId,
+      ...(access != null && { access }),
       approval: { ...approval, description: approval.description },
     }));
   } catch {
@@ -434,12 +440,27 @@ export function hasInvalidToolApprovalResolutions(
   resolutions: readonly Agents.ToolApprovalResolution[],
 ): boolean {
   const requestedIds = new Set(payload.action_requests.map((request) => request.tool_call_id));
+  const automations = new Map(
+    payload.action_requests.flatMap(({ name, tool_call_id: id }) =>
+      name === SUBSCRIBE || name === CREATE_SCHEDULE ? [[id, name]] : [],
+    ),
+  );
   const resolutionIds = new Set<string>();
   for (const resolution of resolutions) {
     if (typeof resolution?.tool_call_id !== 'string') {
       return true;
     }
     if (resolution.reason !== undefined && typeof resolution.reason !== 'string') {
+      return true;
+    }
+    if (
+      resolution.access !== undefined &&
+      (resolution.decision !== 'approve' ||
+        !automations.has(resolution.tool_call_id) ||
+        // A new schedule has no access yet that it could keep.
+        (resolution.access === 'keep' && automations.get(resolution.tool_call_id) !== SUBSCRIBE) ||
+        !followAccessSchema.safeParse(resolution.access).success)
+    ) {
       return true;
     }
     if (resolutionIds.has(resolution.tool_call_id) || !requestedIds.has(resolution.tool_call_id)) {
@@ -575,17 +596,23 @@ export type ResumeResult =
       invalid?: string[];
     };
 
-/** Checks the answer to a pause and translates it to the value the SDK resumes with. */
+/**
+ * Checks the answer to a pause and translates it to the value the SDK resumes with. Tool access
+ * is taken only from `req` of a signed-in person, never from one the server's trigger host sent.
+ */
 export function resolveResumeValue(
   { payload }: { payload?: Agents.HumanInterruptPayload },
   body: ResumeBody,
+  req?: object,
 ): ResumeResult {
   switch (payload?.type) {
-    case 'tool_approval':
-      return resolveToolApprovalResume(
-        payload,
-        Array.isArray(body.decisions) ? body.decisions : [],
-      );
+    case 'tool_approval': {
+      const decisions = Array.isArray(body.decisions) ? body.decisions : [];
+      if (readTurnKind(req) !== 'user' && decisions.some((entry) => entry?.access !== undefined)) {
+        return { status: 403, error: 'Only the signed-in person may choose tool access' };
+      }
+      return resolveToolApprovalResume(payload, decisions);
+    }
     case 'ask_user_question':
       return resolveAskUserQuestionResume(payload, body);
     case 'tool_input':
@@ -970,6 +997,7 @@ export function attachAskUserQuestionAnswers<
     }
     const legacyAnswer =
       exactAnswer == null &&
+      indexedAnswer == null &&
       legacyIndex < legacyAnswers.length &&
       !(typeof toolCall.output === 'string' && toolCall.output.length > 0)
         ? legacyAnswers[legacyIndex++]
@@ -998,6 +1026,38 @@ export function attachAskUserQuestionAnswers<
   return next ?? content;
 }
 
+/** Record the current permission gate or unanswered question before saving the pause. */
+export function stampPausedCalls(
+  client: { contentParts: TMessageContentParts[]; finalizeSubagentContent(): void },
+  payload?: Agents.HumanInterruptPayload,
+): void {
+  if (!payload || !Array.isArray(client.contentParts)) return;
+  // Only a permission gate proves execution never started. A later pause can be
+  // a request for input from the same tool after it has already done work.
+  const gated =
+    payload.type === 'tool_approval'
+      ? new Set(payload.action_requests.map((request) => request.tool_call_id))
+      : undefined;
+  for (const part of client.contentParts) {
+    if (part?.type !== 'tool_call' || !part.tool_call || !('name' in part.tool_call)) continue;
+    const call = part.tool_call;
+    if (call.id && gated?.has(call.id)) call.awaitingApproval = true;
+    else if (call.awaitingApproval) delete call.awaitingApproval;
+  }
+  if (payload.type !== 'ask_user_question') return;
+  client.finalizeSubagentContent();
+  const content = client.contentParts;
+  const stamped = attachAskUserQuestionArgs(
+    content,
+    Array.isArray(payload.questions) ? { questions: payload.questions } : payload.question,
+    payload.tool_call_id,
+  );
+  if (stamped !== content) {
+    content.length = 0;
+    content.push(...stamped);
+  }
+}
+
 /**
  * Stamp the question onto the paused `ask_user_question` tool-call part's args
  * at PAUSE time (no answer yet). Companion to
@@ -1011,7 +1071,13 @@ export function attachAskUserQuestionAnswers<
 export function attachAskUserQuestionArgs<
   TPart extends {
     type?: string;
-    tool_call?: { id?: string; name?: string; args?: unknown; output?: unknown };
+    tool_call?: {
+      id?: string;
+      name?: string;
+      args?: unknown;
+      output?: unknown;
+      subagent_content?: unknown;
+    };
   },
 >(
   content: TPart[],
@@ -1019,7 +1085,20 @@ export function attachAskUserQuestionArgs<
   toolCallId?: string,
 ): TPart[] {
   const index = findAskUserQuestionContentIndex(content, toolCallId, request);
-  if (index < 0) {
+  // Only an exact call id can place a pause inside a child transcript.
+  if (index < 0 && toolCallId) {
+    for (const [i, part] of content.entries()) {
+      const call = part?.tool_call;
+      const children = call?.subagent_content;
+      if (part?.type !== 'tool_call' || !Array.isArray(children)) continue;
+      const nested = attachAskUserQuestionArgs(children, request, toolCallId);
+      if (nested === children) continue;
+      const next = [...content];
+      next[i] = { ...part, tool_call: { ...call, subagent_content: nested } };
+      return next;
+    }
+  }
+  if (index < 0 || content[index].tool_call?.output) {
     return content;
   }
   const part = content[index];

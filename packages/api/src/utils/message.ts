@@ -1,5 +1,7 @@
 import { Constants, MAX_FILE_TEXT_PREVIEW_LENGTH } from 'librechat-data-provider';
-import type { TFile, TMessage } from 'librechat-data-provider';
+import type { PluginNote, TFile, TMessage } from 'librechat-data-provider';
+import type { SentFiles } from '../files/encode/sent';
+import { sentPdfNotices } from '../files/encode/sent';
 import { withoutTraceRefs } from '../langfuse/trace';
 
 /** Shared wire bounds, not deployment settings. */
@@ -66,7 +68,7 @@ type GetMessagesByParentId = (
 const FILE_STRIP_FIELDS = ['text', 'textPreview', '_id', '__v'] as const;
 
 type FilePreviewSource = Partial<
-  Pick<TFile, 'file_id' | 'filename' | 'type' | 'text' | 'textFormat' | 'textPreview'>
+  Pick<TFile, 'file_id' | 'filename' | 'type' | 'text' | 'textFormat' | 'textPreview' | 'pdfGaps'>
 >;
 
 type SanitizedFile<T extends FilePreviewSource> = Omit<T, (typeof FILE_STRIP_FIELDS)[number]> &
@@ -119,7 +121,10 @@ export function sanitizeFileForTransmit<T extends FilePreviewSource>(file: T): S
 export function buildMessageFiles<T extends FilePreviewSource>(
   requestFiles: RequestFile[],
   attachments: T[],
+  branchRows?: readonly SentFiles[],
 ): SanitizedFile<T>[] {
+  // The current attachments go on the last prompt row, even when continuing an answer.
+  const notices = branchRows?.[branchRows.length - 1]?.[sentPdfNotices];
   const requestFileIds = new Set<string>();
   for (const f of requestFiles) {
     if (f.file_id) {
@@ -130,7 +135,9 @@ export function buildMessageFiles<T extends FilePreviewSource>(
   const files: SanitizedFile<T>[] = [];
   for (const attachment of attachments) {
     if (attachment.file_id != null && requestFileIds.has(attachment.file_id)) {
-      files.push(sanitizeFileForTransmit(attachment));
+      const file = sanitizeFileForTransmit(attachment);
+      if (file.pdfGaps && !notices?.has(attachment.file_id)) delete file.pdfGaps;
+      files.push(file);
     }
   }
   return files;
@@ -165,7 +172,6 @@ export function sanitizeMessageForTransmit<T extends Partial<TMessage>>(
     sanitized.metadata = metadata;
   }
 
-  // Remove message-level fields
   for (const field of MESSAGE_STRIP_FIELDS) {
     delete sanitized[field as keyof typeof sanitized];
   }
@@ -481,7 +487,8 @@ type ForkPrivateFields = 'privateText' | 'privacyRevision' | 'privateTextTokens'
  * Removes server-private provenance, trace refs, and provider items from a cloned message
  * before saving a conversation fork. A remote agent's context stays with the original too: two
  * chats that shared it would read each other's later messages. The API key that received an answer
- * stays there as well: it received none in the copy.
+ * stays there as well: it received none in the copy. So does what plugins said as the chat started,
+ * because the copy starts on its own.
  */
 export function withoutForkPrivateFields<T extends object>(
   message: T,
@@ -492,10 +499,12 @@ export function withoutForkPrivateFields<T extends object>(
     privateTextTokens: _privateTextTokens,
     providerItems: _providerItems,
     contextMeta,
+    pluginContext,
     ...rest
   } = message as T &
     Partial<Record<ForkPrivateFields, unknown>> & {
       content?: unknown;
+      pluginContext?: PluginNote[] | null;
       contextMeta?: { a2a?: unknown } | null;
       metadata?: { responseReceipt?: { keyId?: string } } | null;
     };
@@ -507,8 +516,10 @@ export function withoutForkPrivateFields<T extends object>(
     rest.metadata = { ...rest.metadata, responseReceipt };
   }
   const { a2a: _a2a, ...calibration } = contextMeta ?? {};
+  const notes = pluginContext?.filter((note) => note.isStart !== true) ?? [];
   return {
     ...withoutTraceRefs(rest as Parameters<typeof withoutTraceRefs>[0]),
     ...(contextMeta != null && { contextMeta: calibration }),
+    ...(notes.length > 0 && { pluginContext: notes }),
   } as Omit<T, ForkPrivateFields> & { langfuseSampled: false };
 }

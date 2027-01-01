@@ -1,5 +1,5 @@
-import { SCHEDULE_APPROVAL_REASON } from 'librechat-data-provider';
 import { Constants, DEFAULT_HOOK_TIMEOUT_MS } from '@librechat/agents';
+import { mcpToolItem, SCHEDULE_APPROVAL_REASON } from 'librechat-data-provider';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { HookCallback } from '@librechat/agents';
 import type { ExecutionPrincipal } from './principal';
@@ -348,6 +348,19 @@ it('retains legacy schedules with no enrollment but never grandfathers revoked e
   expect(await f.factory.resolve(f.identity, 'invoke')).toBeDefined();
   f.snapshot.enrollment = null;
   expect(await f.factory.resolve(f.identity, 'invoke')).toMatchObject({ enrolled: false });
+});
+
+it('uses nothing of a grant in a run that is to go without, however long it lasts', async () => {
+  const f = await executionFixture('invoke', undefined, undefined, {
+    tools: ['web_search'],
+    allowTools: ['web_search'],
+  });
+  const allowed = await f.factory.resolve(f.identity, 'invoke');
+  expect(allowed?.grantsTool('root', 'web_search')).toBe(true);
+  const without = await f.factory.resolve(f.identity, 'invoke', { bare: true });
+  expect(without).toMatchObject({ enrolled: false });
+  expect(without?.grantsTool('root', 'web_search')).toBe(false);
+  await expect(without?.checkEnrollment()).resolves.toBeUndefined();
 });
 
 it('admits disabled consent only for activation, not invocation', async () => {
@@ -702,6 +715,34 @@ describe('the tools a run loads under a grant', () => {
     // A grant is per agent: one it does not list keeps only the controls.
     expect(fixture.execution.narrow('stranger', keys)).toEqual(['tool_search']);
     expect(fixture.execution.grantsTool('stranger', 'web_search')).toBe(false);
+  });
+
+  it('does not load or authorize an Action from the spelling of an MCP event grant', async () => {
+    const server = 'com';
+    const mcp = mcpToolItem(server, 'read_mcp_v1_action_a')!;
+    const action = 'read_mcp_v1_action_a_mcp_com';
+    const group = 'sys__server__sys_mcp_com';
+    const agentId = 'root';
+    const fixture = await executionFixture();
+    const enrollment = fixture.snapshot.enrollment!;
+    const factory = createRunGrantExecution({
+      storage: fixture.storage,
+      loadAuthorization: jest.fn(),
+      coversTools: true,
+      now: () => 1100,
+      singles: { serverNames: async () => [server] },
+    });
+    enrollment.tools = [{ agentId, tools: [mcp] }];
+    const run = (await factory.resolve(fixture.identity, 'invoke'))!;
+
+    expect(run.narrow(agentId, [action, group])).toEqual([group]);
+    expect(run.grantsTool(agentId, action)).toBe(false);
+
+    const ordinary = 'read_action_example.com';
+    enrollment.tools = [{ agentId, tools: [ordinary] }];
+    const explicit = (await factory.resolve(fixture.identity, 'invoke'))!;
+    expect(explicit.narrow(agentId, [ordinary])).toEqual([ordinary]);
+    expect(explicit.grantsTool(agentId, ordinary)).toBe(true);
   });
 
   it('loads and allows every tool under a grant of the whole agent, while it lasts', async () => {

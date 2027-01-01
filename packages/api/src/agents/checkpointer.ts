@@ -1,4 +1,5 @@
 import { INTERRUPT } from '@langchain/langgraph-checkpoint';
+import { isBaseMessage } from '@librechat/agents/langchain/messages';
 import {
   logger,
   setupCheckpointIndexes,
@@ -9,6 +10,7 @@ import {
   isCheckpointDatabaseAvailable,
 } from '@librechat/data-schemas';
 import type {
+  BaseCheckpointSaver,
   Checkpoint,
   CheckpointListOptions,
   CheckpointMetadata,
@@ -23,6 +25,7 @@ import type {
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { TCheckpointerConfig } from 'librechat-data-provider';
 import type { RunnableConfig } from '@langchain/core/runnables';
+import type { KeepArtifactsConfig } from '@librechat/agents';
 import type { MongoCheckpointSaverOptions, OwnedCheckpointSaverOptions } from './checkpoints/saver';
 import type { ResolvedCheckpointerConfig } from './checkpoints/config';
 import {
@@ -32,6 +35,8 @@ import {
 } from './checkpoints/saver';
 import { LIBRECHAT_CHECKPOINT_STORAGE_OWNER_KEY } from './checkpoints/storage';
 import { resolveCheckpointerConfig } from './checkpoints/config';
+import { dropSeenPictures } from './checkpoints/pictures';
+import { getSafeErrorMetadata } from '~/utils/errors';
 
 export {
   LIBRECHAT_CHECKPOINT_OWNER_KEY,
@@ -87,6 +92,30 @@ function retainsEveryCheckpoint(config: RunnableConfig): boolean {
     (typeof threadId === 'string' && threadId.startsWith('subagent:'))
   );
 }
+
+/** The state a pause needs to continue is not stored, so the pause must not be offered. */
+export class CheckpointUnavailableError extends Error {
+  readonly code = 'CHECKPOINT_UNAVAILABLE';
+  constructor(cause: unknown) {
+    super(
+      'The agent paused, but its durable continuation checkpoint is unavailable. Please retry the run.',
+      { cause },
+    );
+    this.name = 'CheckpointUnavailableError';
+  }
+}
+
+/** One generation of one thread, whichever of its graphs writes. */
+function scopeOf(config: RunnableConfig): string {
+  return JSON.stringify([
+    config.configurable?.thread_id,
+    config.configurable?.[LIBRECHAT_CHECKPOINT_OWNER_KEY],
+    generationCheckpointNamespace(config),
+  ]);
+}
+
+const isRootGraph = (config: RunnableConfig): boolean =>
+  (config.configurable?.checkpoint_ns ?? '') === '';
 
 /** Prefix every root/subgraph storage namespace with the immutable generation. */
 function toStorageCheckpointConfig(config: RunnableConfig): RunnableConfig {
@@ -280,6 +309,8 @@ interface BufferedWriteBatch {
 interface LazyCheckpointLimits {
   /** Only on a dedicated run saver, never the shared Mongo reader. */
   stopContinuation?: boolean;
+  /** Limits for pictures the run keeps showing its model. See `resolveKeptPictures`. */
+  pictures?: KeepArtifactsConfig;
   /** Trusted root conversation for child payload cleanup, never derived from child IDs. */
   conversationId?: string;
   /** Soft warn threshold in bytes. Defaults to {@link CHECKPOINT_WARN_BYTES}. */
@@ -292,6 +323,7 @@ export type LazyMongoSaverOptions = MongoCheckpointSaverOptions & LazyCheckpoint
 
 export class LazyMongoSaver extends OwnedMongoSaver {
   private readonly stopContinuation: boolean;
+  private readonly pictures?: KeepArtifactsConfig;
   private completed?: CheckpointTuple;
   /** checkpoint id → time the resumable `putWrites` anchoring it arrived; consumed by `put`. */
   private readonly writeAnchorIds = new Map<string, number>();
@@ -301,6 +333,15 @@ export class LazyMongoSaver extends OwnedMongoSaver {
   /** checkpoint id → bookkeeping batches parked until the checkpoint persists or is discarded. */
   private readonly bufferedBookkeeping = new Map<string, BufferedWriteBatch>();
 
+  /**
+   * Scope → why a nested graph's state was not stored. An agent runs in a graph within the run's
+   * graph. When it pauses, LangGraph reports the pause to the outer graph and drops a write that
+   * failed beside it, so the outer graph would store its half and the pause would be offered.
+   * On purpose, a later write that succeeds does not clear it: whether that write replaced the lost
+   * one is not known here, and a refused pause can be retried while a lost one cannot continue.
+   */
+  private readonly unstored = new Map<string, { at: number; error: unknown }>();
+
   /** Soft threshold (bytes) past which a persisted checkpoint is warned about. */
   private readonly warnBytes: number;
   /** Hard limit (bytes) past which a checkpoint is refused with {@link CheckpointTooLargeError}. */
@@ -309,9 +350,10 @@ export class LazyMongoSaver extends OwnedMongoSaver {
   constructor(options: OwnedCheckpointSaverOptions & LazyCheckpointLimits);
   constructor(options: LazyMongoSaverOptions);
   constructor(options: OwnedCheckpointSaverOptions & LazyCheckpointLimits) {
-    const { warnBytes, hardLimitBytes, stopContinuation, ...mongoOptions } = options;
+    const { warnBytes, hardLimitBytes, stopContinuation, pictures, ...mongoOptions } = options;
     super(mongoOptions);
     this.stopContinuation = stopContinuation === true;
+    this.pictures = pictures;
     this.warnBytes = warnBytes ?? CHECKPOINT_WARN_BYTES;
     this.hardLimitBytes = hardLimitBytes ?? CHECKPOINT_HARD_LIMIT_BYTES;
   }
@@ -324,6 +366,8 @@ export class LazyMongoSaver extends OwnedMongoSaver {
    * `thread_id` while making replacement generations physically disjoint.
    */
   override async getTuple(config: RunnableConfig): Promise<CheckpointTuple | undefined> {
+    /** Every start of the outer graph reads first. What an earlier start could not store is over. */
+    if (isRootGraph(config)) this.unstored.delete(scopeOf(config));
     const saved = this.completed?.config.configurable;
     const requested = config.configurable;
     if (
@@ -358,6 +402,56 @@ export class LazyMongoSaver extends OwnedMongoSaver {
   }
 
   override async putWrites(
+    config: RunnableConfig,
+    writes: PendingWrite[],
+    taskId: string,
+  ): Promise<void> {
+    if (isRootGraph(config) && writes.some(([channel]) => channel === INTERRUPT)) {
+      this.assertNestedStored(config);
+    }
+    return this.noteUnstored(config, () => this.storeWrites(config, writes, taskId));
+  }
+
+  override async put(
+    config: RunnableConfig,
+    checkpoint: Checkpoint,
+    metadata: CheckpointMetadata,
+  ): Promise<RunnableConfig> {
+    return this.noteUnstored(config, () =>
+      this.store(config, dropSeenPictures(checkpoint, this.pictures), metadata),
+    );
+  }
+
+  private async noteUnstored<T>(config: RunnableConfig, write: () => Promise<T>): Promise<T> {
+    try {
+      return await write();
+    } catch (error) {
+      if (!isRootGraph(config)) {
+        sweepStale(this.unstored, ({ at }) => at);
+        this.unstored.set(scopeOf(config), { at: Date.now(), error });
+      }
+      throw error;
+    }
+  }
+
+  /** Fails the outer graph's pause, which nothing could continue. */
+  private assertNestedStored(config: RunnableConfig): void {
+    const scope = scopeOf(config);
+    const failure = this.unstored.get(scope);
+    if (!failure) {
+      return;
+    }
+    this.unstored.delete(scope);
+    logger.error(
+      '[checkpointer] Refusing a pause whose nested state was not stored',
+      getSafeErrorMetadata(failure.error),
+    );
+    throw failure.error instanceof CheckpointTooLargeError
+      ? failure.error
+      : new CheckpointUnavailableError(failure.error);
+  }
+
+  private async storeWrites(
     config: RunnableConfig,
     writes: PendingWrite[],
     taskId: string,
@@ -416,7 +510,7 @@ export class LazyMongoSaver extends OwnedMongoSaver {
     }
   }
 
-  override async put(
+  private async store(
     config: RunnableConfig,
     checkpoint: Checkpoint,
     metadata: CheckpointMetadata,
@@ -429,7 +523,7 @@ export class LazyMongoSaver extends OwnedMongoSaver {
       );
       return fromStorageCheckpointConfig(persisted, config);
     }
-    const root = this.stopContinuation && (config.configurable?.checkpoint_ns ?? '') === '';
+    const root = this.stopContinuation && isRootGraph(config);
     if (root) this.completed = undefined;
     if (this.writeAnchorIds.delete(checkpoint.id)) {
       // Carries a resumable write (interrupt / real-channel delta anchor) — persist so resume
@@ -595,6 +689,25 @@ export function getApprovalTtlMs(cfg: TCheckpointerConfig | undefined): number {
   return resolveCheckpointerConfig(cfg).ttlSeconds * 1000;
 }
 
+/** The messages of a run as its newest checkpoint has them, with those from before a pause. */
+export async function readCheckpointMessages(
+  saver: Pick<BaseCheckpointSaver, 'getTuple'>,
+  threadId: string,
+  checkpointNamespace = '',
+): Promise<BaseMessage[]> {
+  const tuple = await saver.getTuple({
+    configurable: {
+      thread_id: threadId,
+      checkpoint_ns: '',
+      ...(checkpointNamespace !== '' && {
+        [LIBRECHAT_CHECKPOINT_NAMESPACE_KEY]: checkpointNamespace,
+      }),
+    },
+  });
+  const messages = tuple?.checkpoint.channel_values.messages;
+  return Array.isArray(messages) ? messages.filter(isBaseMessage) : [];
+}
+
 /**
  * Prove that the durable saver contains a complete interrupt checkpoint for one generation.
  *
@@ -677,6 +790,7 @@ export async function getAgentCheckpointer(
   cfg: TCheckpointerConfig | undefined,
   conversationId?: string,
   stopContinuation = false,
+  pictures?: KeepArtifactsConfig,
 ): Promise<LazyMongoSaver | undefined> {
   const resolved = resolveCheckpointerConfig(cfg);
   if (resolved.type === 'memory') {
@@ -702,8 +816,8 @@ export async function getAgentCheckpointer(
       logger.warn('[checkpointer] Failed to retry the checkpoint indexes:', error);
     });
   }
-  return saver && (conversationId || stopContinuation)
-    ? createMongoSaver(resolved, conversationId, stopContinuation)
+  return saver && (conversationId || stopContinuation || pictures)
+    ? createMongoSaver(resolved, conversationId, stopContinuation, pictures)
     : saver;
 }
 
@@ -723,22 +837,17 @@ function applyAgentEventCheckpointMessageOverlay(
   }
   const channelValues = checkpoint.channel_values;
   const messages = Array.isArray(channelValues.messages) ? channelValues.messages : [];
-  const retainedMessages = messages.filter((message) => {
+  const keepMessage = (message: unknown): boolean => {
     if (message == null || typeof message !== 'object') {
       return true;
     }
     const kwargs = (message as { additional_kwargs?: { source?: unknown } }).additional_kwargs;
     return kwargs?.source !== overlay.source;
-  });
+  };
+  const retainedMessages = messages.filter(keepMessage);
   const agentMessages = channelValues.agentMessages;
   const retainedAgentMessages = Array.isArray(agentMessages)
-    ? agentMessages.filter((message) => {
-        if (message == null || typeof message !== 'object') {
-          return true;
-        }
-        const kwargs = (message as { additional_kwargs?: { source?: unknown } }).additional_kwargs;
-        return kwargs?.source !== overlay.source;
-      })
+    ? agentMessages.filter(keepMessage)
     : agentMessages;
   return {
     ...checkpoint,
@@ -869,8 +978,10 @@ function createMongoSaver(
   resolved: ResolvedCheckpointerConfig,
   conversationId?: string,
   stopContinuation = false,
+  pictures?: KeepArtifactsConfig,
 ): LazyMongoSaver {
   return new LazyMongoSaver({
+    pictures,
     conversationId,
     stopContinuation,
     repository: checkpointRepository(resolved),

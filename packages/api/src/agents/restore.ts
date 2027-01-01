@@ -11,7 +11,9 @@ import {
   buildServerNameAliases,
 } from 'librechat-data-provider';
 import type { AgentToolOptions, AgentToolResources } from 'librechat-data-provider';
-import type { AgentMCPGrant, AppConfig } from '@librechat/data-schemas';
+import type { AllMethods, AppConfig, AgentMCPGrant } from '@librechat/data-schemas';
+import type { AgentPictures, StoredAgentAvatar } from '~/storage/replaced';
+import type { AdminToolFilterConfig } from '~/tools/filter';
 import type { ParsedServerConfig } from '~/mcp/types';
 import {
   getActionDomainKeys,
@@ -24,6 +26,7 @@ import { resolveActionDestination } from '~/actions/domains';
 import { normalizeToolResourceFiles } from './orphans';
 import { isActionDomainAllowed } from '~/auth/domain';
 import { getSdkAgentWriteErrorStatus } from './sdk';
+import { hiddenSavedTools } from '~/tools/filter';
 import { retainAgentMCPGrants } from './grants';
 import { isUserSourced } from '~/mcp/utils';
 
@@ -73,6 +76,7 @@ export interface RestoredToolsAuthorization {
   tools: string[];
   /** The agent's current tools; only these may survive a registry outage. */
   existingTools: string[];
+  hiddenSavedTools?: ReadonlySet<string>;
   /** Filled with the raw server name of every approved MCP tool. */
   resolvedServerNames: Set<string>;
   resolvedServerGrants?: Map<string, AgentMCPGrant>;
@@ -100,7 +104,7 @@ export interface AuthorizeAgentRestoreParams {
   /** Live Action documents fetched for this agent matching `versionActions`. */
   storedActions?: readonly RestoredActionRecord[];
   /** Deployment config used to derive default action capability and origin policy when not overridden. */
-  config?: Pick<AppConfig, 'actions' | 'endpoints'>;
+  config?: Pick<AppConfig, 'actions' | 'endpoints'> & AdminToolFilterConfig;
   /** Whether the deployment allows Agent Actions (`true` when capabilities are omitted). */
   actionsEnabled?: boolean;
   /** Encodes an action's domain the same way `POST /agents/actions/:agent_id` does. */
@@ -724,6 +728,7 @@ export async function authorizeAgentRestore({
   const tools = await authorizeTools({
     tools: restoredTools,
     existingTools,
+    hiddenSavedTools: hiddenSavedTools(rawTools, config),
     resolvedServerNames,
     resolvedServerGrants,
     admitMCPTool,
@@ -763,4 +768,30 @@ export function getAgentRestoreErrorStatus(error: unknown): number {
     if (typeof statusCode === 'number' && RESTORE_REFUSALS.has(statusCode)) return statusCode;
   }
   return getSdkAgentWriteErrorStatus(error);
+}
+
+export type VersionRestore = (
+  req: { config?: AppConfig; user: { id: string; tenantId?: string } },
+  input: {
+    agentId: string;
+    current?: StoredAgentAvatar | null;
+    version: { avatar?: StoredAgentAvatar | null };
+    versionIndex: number;
+    options: NonNullable<Parameters<AllMethods['revertAgentVersion']>[2]>;
+  },
+) => ReturnType<AllMethods['revertAgentVersion']>;
+
+/** Restores a version, keeping the current picture when the version's own file is gone. */
+export function createVersionRestore(deps: {
+  db: Pick<AllMethods, 'revertAgentVersion'>;
+  pictures: Pick<AgentPictures, 'keepCurrent'>;
+}): VersionRestore {
+  return async (req, { agentId, current, version, versionIndex, options }) => {
+    const keepAvatar = await deps.pictures.keepCurrent(req, agentId, version.avatar, current);
+    return deps.db.revertAgentVersion({ id: agentId }, versionIndex, {
+      ...options,
+      keepAvatar,
+      updatingUserId: req.user.id,
+    });
+  };
 }

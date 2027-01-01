@@ -3,6 +3,7 @@ const { createSearchTool, createCodeExecutionTool } = require('@librechat/agents
 const {
   BoundedCalculator,
   checkAccess,
+  filterAdminTools,
   createGitHubCompareTool,
   getProxyDispatcher,
   deduplicateToolsByName,
@@ -206,6 +207,8 @@ const loadTools = async ({
   fileStrategy,
   imageOutputType,
 }) => {
+  tools = filterAdminTools(tools, options.req?.config, agent?.id).allowed;
+
   const toolConstructors = {
     flux: FluxAPI,
     calculator: BoundedCalculator,
@@ -316,7 +319,6 @@ const loadTools = async ({
     tavily_search_results_json: timeoutOptions,
     flux: imageGenOptions,
     'stable-diffusion': imageGenOptions,
-    gemini_image_gen: imageGenOptions,
   };
 
   /** @type {Record<string, string>} */
@@ -406,6 +408,8 @@ const loadTools = async ({
         agent,
         toolRegistry,
         channel: options.artifactChannel,
+        codeExecutionContext: options.codeExecutionContext,
+        sharesRunFiles: options.runFileSharingActive,
         res: options.res,
         serverNames: options.accessibleMcpServerNames,
         upstreamTokenProvider: options.upstreamTokenProvider,

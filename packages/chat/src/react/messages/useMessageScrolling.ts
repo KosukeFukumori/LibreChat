@@ -1,10 +1,14 @@
 import { useRef, useCallback, useEffect } from 'react';
+import { useStore } from 'jotai';
 import { Constants } from 'librechat-data-provider';
 import type { Dispatch, MouseEvent, RefObject, SetStateAction } from 'react';
 import type { TMessage } from 'librechat-data-provider';
 import type { ThrottledFunction } from './throttle';
 import { reconcileMessageContentLayout } from './messageLayout';
+import { LANDED, chatHeight, isMoving } from '../travel';
 import useScrollToRef from './useScrollToRef';
+import { heldActionsAtom } from '../seats';
+import { LATE } from './late';
 
 /** What the list's scrolling follows: the rendered thread, its conversation, the pane's
  *  submission state and the viewer's auto-scroll preference. */
@@ -12,6 +16,8 @@ export type MessageScrollingInput = {
   messagesTree?: TMessage[] | null;
   conversationId?: string | null;
   isSubmitting: boolean;
+  /** A reply that this page did not ask for is being written: a reader at the end stays there. */
+  isAnswering?: boolean;
   /** Whether the reader vetoed riding the stream for the current turn. */
   abortScroll: boolean;
   setAbortScroll: Dispatch<SetStateAction<boolean>>;
@@ -101,6 +107,7 @@ export default function useMessageScrolling({
   messagesTree,
   conversationId,
   isSubmitting,
+  isAnswering = false,
   abortScroll,
   setAbortScroll,
   autoScroll,
@@ -128,6 +135,8 @@ export default function useMessageScrolling({
    *  only until something has actually placed the thread. */
   const lastScrollTopRef = useRef(-1);
   const wasSubmittingRef = useRef(false);
+  /** The thread as it was last drawn, to tell when a message arrives that no reply here wrote. */
+  const drawnTreeRef = useRef(messagesTree);
   const followResponseRef = useRef(followResponse);
   followResponseRef.current = followResponse;
   /** Seeded with the send that was already there, which a list mounting late must not replay. */
@@ -136,7 +145,8 @@ export default function useMessageScrolling({
   const suppressNextResizeFollowRef = useRef(false);
   /** Until when the thread's height belongs to a panel the reader has just opened or closed. */
   const foldingUntilRef = useRef(0);
-  /** Until when post-submission terminal growth still belongs to the turn that just settled. */
+  /** Until when post-submission terminal growth still belongs to the turn that just settled, or to
+   *  something in the thread that comes late. */
   const settlingUntilRef = useRef(0);
   /** The finger that last scrolled the thread: where it is, and whether it has moved up through the
    *  thread (down the screen) since it came down. It outlives the touch, whose momentum still
@@ -145,6 +155,8 @@ export default function useMessageScrolling({
   /** The width the thread was last laid out at; it outlives the observer, which is rebuilt
    *  whenever a run starts or ends. */
   const contentWidthRef = useRef<number | null>(null);
+  const containerHeightRef = useRef<number | null>(null);
+  const store = useStore();
   /**
    * Where the reader stood the last time the thread's layout was at rest: how far from the end,
    * and the content height that was measured against. A re-wrap moves the end before anything
@@ -162,7 +174,7 @@ export default function useMessageScrolling({
     if (!scrollEl) {
       return true;
     }
-    const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    const distance = chatHeight(scrollEl) - scrollEl.scrollTop - scrollEl.clientHeight;
     return distance <= resizeFollowThreshold;
   }, []);
 
@@ -184,7 +196,7 @@ export default function useMessageScrolling({
     if (!scrollEl) {
       return 0;
     }
-    return scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    return chatHeight(scrollEl) - scrollEl.scrollTop - scrollEl.clientHeight;
   }, []);
 
   const rememberResting = useCallback(() => {
@@ -193,8 +205,8 @@ export default function useMessageScrolling({
       return;
     }
     restingRef.current = {
-      distance: scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight,
-      scrollHeight: scrollEl.scrollHeight,
+      distance: chatHeight(scrollEl) - scrollEl.scrollTop - scrollEl.clientHeight,
+      scrollHeight: chatHeight(scrollEl),
     };
   }, []);
 
@@ -255,7 +267,7 @@ export default function useMessageScrolling({
     /** A scroll over content of the height last measured is the reader's, or a move made for
      *  them. One over content that has since changed height was sent for a layout change the
      *  resize observer has yet to report, and says nothing of where the reader chose to be. */
-    if (restingRef.current == null || restingRef.current.scrollHeight === scrollEl.scrollHeight) {
+    if (restingRef.current == null || restingRef.current.scrollHeight === chatHeight(scrollEl)) {
       rememberResting();
     }
 
@@ -286,7 +298,7 @@ export default function useMessageScrolling({
     if (movingDown) {
       /** For a finger the end is where it was last drawn: text that has arrived since is not a
        *  distance the reader left. */
-      const drawn = restingRef.current?.scrollHeight ?? scrollEl.scrollHeight;
+      const drawn = restingRef.current?.scrollHeight ?? chatHeight(scrollEl);
       const arrived =
         fingerRef.current == null
           ? distance <= attachThreshold
@@ -350,7 +362,7 @@ export default function useMessageScrolling({
     if (behavior === 'smooth') {
       fingerRef.current = null;
     }
-    const target = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    const target = Math.max(0, chatHeight(scrollEl) - scrollEl.clientHeight);
     if (Math.abs(scrollEl.scrollTop - target) < 1) {
       return;
     }
@@ -395,7 +407,7 @@ export default function useMessageScrolling({
       /** Following stands down for the whole trip, so anything that streamed in
        *  meanwhile moved the bottom past the target this glide aimed at. Close that
        *  gap on arrival, or a short answer settles a few lines short of its end. */
-      const settled = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      const settled = Math.max(0, chatHeight(scrollEl) - scrollEl.clientHeight);
       if (followResponseRef.current && Math.abs(scrollEl.scrollTop - settled) >= 1) {
         scrollEl.scrollTop = settled;
       }
@@ -449,7 +461,7 @@ export default function useMessageScrolling({
       return false;
     }
 
-    const maxScrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    const maxScrollTop = Math.max(0, chatHeight(scrollEl) - scrollEl.clientHeight);
     if (scrollEl.scrollTop <= maxScrollTop) {
       return false;
     }
@@ -513,7 +525,8 @@ export default function useMessageScrolling({
       /** With following off, `holdEnd` still covers late rows, though never a running reply.
        *  A short settle window after submission ends covers terminal notices mounted as a run stops. */
       const settling = followResponse && performance.now() < settlingUntilRef.current;
-      const following = isSubmitting ? followResponse : (holdEnd || settling) && wasOnEnd;
+      const riding = holdEnd || settling || (isAnswering && followResponse);
+      const following = isSubmitting ? followResponse : riding && wasOnEnd;
       if (shouldFollowResize && following && isRiding()) {
         followBottom();
       }
@@ -524,50 +537,88 @@ export default function useMessageScrolling({
       followResponse,
       getIsNearBottom,
       holdEnd,
+      isAnswering,
       isRiding,
       isSubmitting,
     ],
   );
 
+  /** The container changing height moves the end as well, with no change to the content: a request
+   *  that waits takes its room above the message field. Where the reader stood is read against the
+   *  height it had, since the end has already moved. */
+  const reconcileContainerResize = useCallback(() => {
+    const scrollEl = scrollableRef.current;
+    const height = containerHeightRef.current;
+    if (!scrollEl || height === scrollEl.clientHeight) {
+      return;
+    }
+    containerHeightRef.current = scrollEl.clientHeight;
+    if (height == null || (!holdEnd && store.get(heldActionsAtom).length === 0)) {
+      return;
+    }
+    const distance = chatHeight(scrollEl) - scrollEl.scrollTop - height;
+    if (distance <= detachThreshold && isRiding() && !isGlidingRef.current) {
+      followBottom();
+    }
+    rememberResting();
+  }, [followBottom, holdEnd, isRiding, rememberResting, store]);
+
   useEffect(() => {
     const contentEl = contentRef.current;
+    const scrollEl = scrollableRef.current;
     if (!contentEl || typeof ResizeObserver === 'undefined') {
       return;
     }
 
+    /** Both in one, since both can change in the same frame, and then the content comes first. */
     const observer = new ResizeObserver((entries) => {
-      const width = entries[entries.length - 1]?.contentRect.width;
+      const ofContent = entries.filter(({ target }) => target !== scrollEl);
+      const width = ofContent[ofContent.length - 1]?.contentRect.width;
       const previous = contentWidthRef.current;
       if (width != null) {
         contentWidthRef.current = width;
       }
-      reconcileContentResize(true, width != null && previous != null && width !== previous);
-      rememberResting();
+      /** A move places the thread itself. */
+      if (isMoving()) {
+        return;
+      }
+      if (entries.length === 0 || ofContent.length > 0) {
+        reconcileContentResize(true, width != null && previous != null && width !== previous);
+        rememberResting();
+      }
+      if (entries.length === 0 || entries.some(({ target }) => target === scrollEl)) {
+        reconcileContainerResize();
+      }
     });
     observer.observe(contentEl);
-    return () => observer.disconnect();
-  }, [reconcileContentResize, rememberResting]);
-
-  /** The container changing height moves the end as well, with no change to the content. Where
-   *  the reader stood is read against the height it had, since the end has already moved. */
-  useEffect(() => {
-    const scrollEl = scrollableRef.current;
-    if (!holdEnd || !scrollEl || typeof ResizeObserver === 'undefined') {
-      return;
+    if (scrollEl) {
+      containerHeightRef.current ??= scrollEl.clientHeight;
+      observer.observe(scrollEl);
     }
-
-    let height = scrollEl.clientHeight;
-    const observer = new ResizeObserver(() => {
-      const distance = scrollEl.scrollHeight - scrollEl.scrollTop - height;
-      height = scrollEl.clientHeight;
-      if (distance <= detachThreshold && isRiding() && !isGlidingRef.current) {
-        followBottom();
-      }
-      rememberResting();
-    });
-    observer.observe(scrollEl);
     return () => observer.disconnect();
-  }, [followBottom, holdEnd, isRiding, rememberResting]);
+  }, [reconcileContainerResize, reconcileContentResize, rememberResting]);
+
+  /** A frame that shows a page has its height only once that has loaded, which no window after the
+   *  reply is sure to cover. */
+  useEffect(() => {
+    const expect = () => {
+      settlingUntilRef.current = performance.now() + settleWindow;
+    };
+    document.addEventListener(LATE, expect);
+    return () => document.removeEventListener(LATE, expect);
+  }, []);
+
+  /** Where a move left the reader is where they chose to be, as after any press in the thread. */
+  useEffect(() => {
+    const land = () => {
+      containerHeightRef.current = scrollableRef.current?.clientHeight ?? null;
+      isNearBottomRef.current = getIsNearBottom();
+      isStuckRef.current = isRiding() && isNearBottomRef.current;
+      rememberResting();
+    };
+    document.addEventListener(LANDED, land);
+    return () => document.removeEventListener(LANDED, land);
+  }, [getIsNearBottom, isRiding, rememberResting]);
 
   useEffect(() => {
     const contentEl = contentRef.current;
@@ -687,6 +738,8 @@ export default function useMessageScrolling({
   useEffect(() => () => retireGlideRef.current?.(), []);
 
   useEffect(() => {
+    const drawn = drawnTreeRef.current;
+    drawnTreeRef.current = messagesTree;
     if (!messagesTree || messagesTree.length === 0) {
       return;
     }
@@ -719,7 +772,14 @@ export default function useMessageScrolling({
         isRiding() &&
         !isGlidingRef.current &&
         performance.now() >= foldingUntilRef.current;
-      if (endedSubmitting && canSettleFollow) {
+      /** The thread was read again, with what a schedule or a run started elsewhere wrote into it.
+       *  Where the reader stood is read from before that: the end has moved by now. */
+      const arrived =
+        drawn != null &&
+        drawn !== messagesTree &&
+        drawn[0]?.conversationId === messagesTree[0].conversationId &&
+        (restingRef.current?.distance ?? Infinity) <= detachThreshold;
+      if ((endedSubmitting || arrived) && canSettleFollow) {
         settlingUntilRef.current = performance.now() + settleWindow;
       }
       if (performance.now() < settlingUntilRef.current && canSettleFollow) {

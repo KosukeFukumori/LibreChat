@@ -6,6 +6,7 @@ import type {
   BalanceDisplay,
   EModelEndpoint,
   TFile,
+  TMessage,
   TAttachment,
   SearchResultData,
   ToolCallPartParams,
@@ -18,9 +19,10 @@ import type { UseQueryOptions, QueryObserverResult } from '@tanstack/react-query
 import type { TShowToast } from '@librechat/client';
 import type { PluggableList } from 'unified';
 import type { ArtifactWriting, LibraryArtifact, SavedArtifacts } from '../core/parts/exhibit';
+import type { ApprovalResumeHost, FollowChoiceProps } from './approval';
 import type { ErrorEnvironment, ErrorSource } from '../core/errors';
 import type { CurrencyConfig } from '../core/usage/format';
-import type { ApprovalResumeHost } from './approval';
+import type { ToolLabel } from '../core/parts/toolLabels';
 import type { AskCardMode } from './parts/ask';
 import type { PtcTrace } from '../core/ptc';
 import type { ImageArea } from './area';
@@ -143,6 +145,13 @@ export type ToolCallChrome = {
   mcpIconUrl: (serverName: string) => string | undefined;
   /** Display name (title) for an MCP server, when the catalog has one. */
   mcpServerTitle?: (serverName: string) => string | undefined;
+  /** Words for a tool of an MCP server, said in its row instead of the tool's own name. A tool it
+   *  returns nothing for keeps its name. Pass the same function on each render. */
+  toolLabel?: (
+    toolName: string,
+    serverName: string,
+    localize: ToolCallLocalize,
+  ) => ToolLabel | undefined;
   bindMCPOAuth: (serverName: string) => Promise<unknown>;
   bindActionOAuth: (actionId: string) => Promise<unknown>;
   /** Opens a URL in a new tab. Called synchronously inside the sign-in click. */
@@ -188,6 +197,21 @@ export type MarkdownMermaidProps = {
   guarded: boolean;
 };
 
+/** A visual that the model wrote as a page of its own, inside a `visual` fence. */
+export type MessagePartsVisualProps = {
+  /** What the model wrote, with its styles and scripts. It must never become part of the chat's own
+   *  page: only a frame that cannot reach the chat or the network may run it. */
+  html: string;
+  title?: string;
+  /** Characters of the whole fence. */
+  size: number;
+  /** To be called right before the drawing takes its height for the first time: a reader at the end of
+   *  the thread then stays there. */
+  onSize: () => void;
+  /** Its sentence, where it is not drawn, or with `hidden` for screen readers beside the drawing. */
+  describe: (hidden: boolean) => ReactNode;
+};
+
 /** Loads a stored tool call part; the app's query, or a nested transcript's own. */
 export type ToolContentQuery = (
   params: ToolCallPartParams,
@@ -218,6 +242,8 @@ export type MessagePartsImageProps = {
   height?: number;
   /** The stored file the picture is, which lets its window offer to edit an area of it. */
   fileId?: string;
+  /** A small preview of a fixed height instead of the picture in the width of the text. */
+  thumbnail?: boolean;
 };
 
 /** A link to a file the run produced, which a markdown `/mnt/data/...` reference resolved to. */
@@ -278,6 +304,8 @@ export type ErrorActionsProps = {
   text: string;
   /** The failed message, when the caller has it; an error part reads it from its context. */
   messageId?: string;
+  /** The refused user turn when the error sits on the held-send card rather than in `messages`. */
+  failedTurn?: TMessage;
 };
 
 /** The host's panel for artifacts of the library, as the rows that open it drive it. */
@@ -428,6 +456,11 @@ export interface MessagePartsHost {
   /** Draws a `mermaid` fence. Without it the fence is an ordinary code block. */
   renderMermaid?: (props: MarkdownMermaidProps) => ReactNode;
   /**
+   * Draws a visual that the model wrote as a page of its own, once its reply is finished. The title
+   * is already above it. Without this, people read its sentence.
+   */
+  renderVisual?: (props: MessagePartsVisualProps) => ReactNode;
+  /**
    * A hook a markdown link calls once per render with the id of the file it points at, or `''`
    * for any other link. The function it returns resolves to a URL the browser can save, or to
    * nothing when the file could not be fetched. Without it a file link is an ordinary link.
@@ -452,6 +485,11 @@ export interface MessagePartsHost {
    * cannot be answered from here.
    */
   useApprovalResumeHost?: () => ApprovalResumeHost | null;
+  /**
+   * Asks whether the chat follows something, or has a schedule made, and with which tools, in
+   * place of the plain approval buttons. The tools on offer are the host's to read. Without it a yes changes no tool access.
+   */
+  renderFollowChoice?: (props: FollowChoiceProps) => ReactNode;
   /**
    * A hook that shares a paused question with the host's composer, for a host whose composer can
    * take the question over. Called with the conversation of the calling message. Without it the

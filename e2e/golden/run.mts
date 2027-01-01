@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 export interface Shard {
@@ -18,16 +18,17 @@ export const GOLDEN_WEIGHTS: Readonly<Record<string, number>> = {
   'away.test.mts': 145,
   'entries.test.mts': 90,
   'limits.test.mts': 85,
+  'boundary.test.mts': 85,
   'worker.test.mts': 75,
   'api.test.mts': 65,
   'redis.test.mts': 60,
   'chat.test.mts': 55,
+  'commands.test.mts': 90,
   'host.test.mts': 50,
   'lost.test.mts': 50,
   'unstarted.test.mts': 95,
   'standalone-worker.test.mts': 45,
   'stored.test.mts': 45,
-  'boundary.test.mts': 40,
   'unattended.test.mts': 40,
   'audit.test.mts': 35,
   'events.test.mts': 35,
@@ -39,6 +40,7 @@ export const GOLDEN_WEIGHTS: Readonly<Record<string, number>> = {
   'scope.test.mts': 20,
   'rebuilt.test.mts': 20,
   'program.test.mts': 20,
+  'service.test.mts': 25,
   'schedules.test.mts': 18,
   'renewal.test.mts': 18,
   'exhibit.test.mts': 15,
@@ -46,10 +48,16 @@ export const GOLDEN_WEIGHTS: Readonly<Record<string, number>> = {
   'reported.test.mts': 15,
   'redacted.test.mts': 18,
   'submitted.test.mts': 25,
+  'guards.test.mts': 8,
+  'portable.test.mts': 25,
   'rare.test.mts': 15,
+  'placeholder.test.mts': 8,
   'retry.test.mts': 15,
   'sessions.test.mts': 15,
   'a2a.test.mts': 12,
+  'asked.test.mts': 12,
+  'followed.test.mts': 12,
+  'capped.test.mts': 12,
   'expiry.test.mts': 12,
   'hooks.test.mts': 10,
   'teams.test.mts': 10,
@@ -58,7 +66,8 @@ export const GOLDEN_WEIGHTS: Readonly<Record<string, number>> = {
   'delegated.test.mts': 10,
   'standalone-delegated.test.mts': 10,
   'ban.test.mts': 10,
-  'reapproval.test.mts': 8,
+  'personal.test.mts': 25,
+  'reapproval.test.mts': 10,
   'search.test.mts': 6,
   'dates.test.mts': 6,
   'remembered.test.mts': 12,
@@ -75,6 +84,7 @@ export const GOLDEN_WEIGHTS: Readonly<Record<string, number>> = {
   'known.test.mts': 1,
   'metered.test.mts': 8,
   'approved.test.mts': 6,
+  'automations.test.mts': 22,
   'rule.test.mts': 1,
   'seats.test.mts': 1,
   'shard.test.mts': 1,
@@ -207,6 +217,7 @@ function main(): void {
     [
       '--test',
       '--test-isolation=process',
+      `--import=${pathToFileURL(path.join(import.meta.dirname, 'ending.mts'))}`,
       `--test-concurrency=${concurrency}`,
       ...targets,
       ...args,

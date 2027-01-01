@@ -11,6 +11,7 @@ import {
   getShellHandlerIssue,
   getCommandShellIssue,
 } from './executor';
+import { isGone, waitFor, waitForExit } from './exit.helper';
 import { PluginHookFailure } from './guard';
 
 let pluginRoot: string;
@@ -73,6 +74,19 @@ afterEach(async () => {
   await fs.promises.rm(path.dirname(pluginRoot), { recursive: true, force: true });
 });
 
+/** Every tool that runs commands or programs, as `Bash` stands for all of them. */
+const COMMAND_TOOLS = ['execute_code', 'bash_tool', 'run_tools_with_code', 'run_tools_with_bash'];
+const ANY_COMMAND_TOOL = /^\(\?:[a-z_]+(\|[a-z_]+){3}\)$/;
+
+/** Splits a translated matcher into the part that stands for `Bash` and the rest. */
+function readBash(translation: string | { matcher: string } | undefined) {
+  const matcher = typeof translation === 'object' ? translation.matcher : '';
+  const [group = ''] = /\(\?:[^)]*\)/.exec(matcher) ?? [];
+  expect(group).toMatch(ANY_COMMAND_TOOL);
+  expect(group.slice(3, -1).split('|').sort()).toEqual([...COMMAND_TOOLS].sort());
+  return matcher.replace(group, 'BASH');
+}
+
 describe('createCommandExecutor', () => {
   test('advertises the plan-time capabilities', () => {
     const executor = createCommandExecutor({ pluginRoot, pluginData });
@@ -89,16 +103,15 @@ describe('createCommandExecutor', () => {
 
   test('translates Claude tool aliases in matchers and payload names', () => {
     const executor = createCommandExecutor({ pluginRoot, pluginData });
-    expect(
-      executor.capabilities.translateMatcher?.({
-        sourceEvent: 'PreToolUse',
-        targetEvent: 'PreToolUse',
-        matcher: 'Bash|write_file',
-      }),
-    ).toEqual({
-      matcher: 'bash_tool|write_file',
+    const translation = executor.capabilities.translateMatcher?.({
+      sourceEvent: 'PreToolUse',
+      targetEvent: 'PreToolUse',
+      matcher: 'Bash|write_file',
+    });
+    expect(readBash(translation)).toBe('BASH|write_file');
+    expect(translation).toMatchObject({
       requiresToolNameTranslation: true,
-      translatedToolNames: ['bash_tool'],
+      translatedToolNames: expect.arrayContaining(COMMAND_TOOLS),
     });
     expect(
       executor.capabilities.toPluginToolName?.({
@@ -123,11 +136,7 @@ describe('createCommandExecutor', () => {
         targetEvent: 'PreToolUse',
         matcher,
       });
-    expect(translate('^Bash$')).toEqual({
-      matcher: '^bash_tool$',
-      requiresToolNameTranslation: true,
-      translatedToolNames: ['bash_tool'],
-    });
+    expect(readBash(translate('^Bash$'))).toBe('^BASH$');
     expect(translate('^(Write|Edit)$')).toEqual({
       matcher: '^(create_file|edit_file)$',
       requiresToolNameTranslation: true,
@@ -139,11 +148,7 @@ describe('createCommandExecutor', () => {
       'deploy-Bash-v2_action_example_com',
     );
     /** Regex metacharacters delimit aliases — runtime names never contain dots. */
-    expect(translate('^Bash.*$')).toEqual({
-      matcher: '^bash_tool.*$',
-      requiresToolNameTranslation: true,
-      translatedToolNames: ['bash_tool'],
-    });
+    expect(readBash(translate('^Bash.*$'))).toBe('^BASH.*$');
     expect(translate('[Bash]')).toBeUndefined();
     expect(translate('Bash\\d')).toBeUndefined();
     expect(translate('WebSearch')).toEqual({
@@ -198,6 +203,11 @@ describe('createCommandExecutor', () => {
       file_path: '/a.md',
     });
     expect(translate('bash_tool', { command: 'ls' })).toEqual({ command: 'ls' });
+    expect(translate('execute_code', { lang: 'py', code: 'print(1)' })).toEqual({
+      lang: 'py',
+      code: 'print(1)',
+      command: 'print(1)',
+    });
     expect(translate('my_mcp_tool', { path: '/a.md' })).toEqual({ path: '/a.md' });
   });
 
@@ -559,19 +569,20 @@ describe('createCommandExecutor', () => {
     const output = await execute(
       {
         type: 'command',
-        command: `printf '{"reason":"%s|%s|%s|%s|%s"}' "$PWD" "$PLUGIN_ROOT" "$PLUGIN_DATA" "$ALLOWED_TOKEN" "\${SECRET_TOKEN:-absent}"`,
+        command: `printf '{"reason":"%s|%s|%s|%s|%s|%s"}' "$TMPDIR" "$PWD" "$PLUGIN_ROOT" "$PLUGIN_DATA" "$ALLOWED_TOKEN" "\${SECRET_TOKEN:-absent}"`,
         allowedEnvVars: ['ALLOWED_TOKEN', 'PLUGIN_ROOT'],
       },
       {},
       {
         PATH: process.env.PATH,
+        TMPDIR: pluginData,
         ALLOWED_TOKEN: 'granted',
         SECRET_TOKEN: 's3cret',
         PLUGIN_ROOT: '/poisoned/by/host/env',
       },
     );
     expect(output).toEqual({
-      reason: `${pluginRoot}|${pluginRoot}|${pluginData}|granted|absent`,
+      reason: `${pluginData}|${pluginRoot}|${pluginRoot}|${pluginData}|granted|absent`,
     });
   });
 
@@ -606,54 +617,20 @@ describe('createCommandExecutor', () => {
     ).resolves.toEqual({});
   });
 
-  const isGone = (pid: number): boolean => {
-    try {
-      process.kill(pid, 0);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'EPERM') {
-        return false;
-      }
-      return true;
-    }
-    if (process.platform === 'win32') {
-      return false;
-    }
-    if (process.platform !== 'linux') {
-      try {
-        return childProcess
-          .execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' })
-          .trim()
-          .startsWith('Z');
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-          throw err;
-        }
-        return true;
-      }
-    }
-    try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-      return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT' || code === 'ESRCH') {
-        return true;
-      }
-      throw err;
-    }
-  };
-  const waitFor = async (condition: () => boolean, label: string): Promise<void> => {
-    const deadline = Date.now() + 5_000;
-    while (!condition() && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    if (!condition()) {
-      throw new Error(`Timed out waiting for: ${label}`);
-    }
-  };
   const posixDescribe = process.platform === 'win32' ? describe.skip : describe;
 
   if (process.platform === 'win32') {
+    /** On a fresh machine the first PowerShell takes about ten times as long as the next one. */
+    beforeAll(async () => {
+      const root = os.tmpdir();
+      const executor = createCommandExecutor({ pluginRoot: root, pluginData: root });
+      const commandWindows = `'{}' | ConvertFrom-Json | ConvertTo-Json -Compress`;
+      await executor.execute(
+        request({ type: 'command', command: 'exit 1', commandWindows }),
+        new AbortController().signal,
+      );
+    }, 60_000);
+
     test.each([
       ['pipeline input', 'param()', '$input'],
       ['raw stdin', '1,2 | & { [void]$input } # Read stdin directly', '[Console]::In.ReadToEnd()'],
@@ -737,6 +714,12 @@ exit 2`;
   }
 
   posixDescribe('POSIX process-group cleanup', () => {
+    let kill: jest.SpiedFunction<typeof process.kill>;
+
+    beforeEach(() => {
+      kill = jest.spyOn(process, 'kill');
+    });
+
     test('escalates to a group SIGKILL when a descendant survives SIGTERM past the wrapper', async () => {
       const pidFile = path.join(pluginData, 'survivor.pid');
       const controller = new AbortController();
@@ -766,7 +749,7 @@ exit 2`;
       /** The wrapper exits on SIGTERM while the trap-protected descendant survives. */
       await expect(pending).resolves.toEqual({});
       expect(isGone(survivorPid)).toBe(false);
-      await waitFor(() => isGone(survivorPid), `survivor process ${survivorPid} to exit`);
+      await waitForExit(survivorPid, 'survivor', kill);
       expect(isGone(survivorPid)).toBe(true);
     });
 
@@ -793,7 +776,7 @@ exit 2`;
       expect(output).toEqual({ reason: 'scheduled' });
       const holderPid = Number((await fs.promises.readFile(pidFile, 'utf8')).trim());
       expect(holderPid).toBeGreaterThan(0);
-      await waitFor(() => isGone(holderPid), `holder process ${holderPid} to exit`);
+      await waitForExit(holderPid, 'holder', kill);
       expect(isGone(holderPid)).toBe(true);
     });
 
@@ -820,7 +803,7 @@ exit 2`;
       await waitFor(() => fs.existsSync(pidFile), `pid file ${pidFile}`);
       const workerPid = Number((await fs.promises.readFile(pidFile, 'utf8')).trim());
       expect(workerPid).toBeGreaterThan(0);
-      await waitFor(() => isGone(workerPid), `worker process ${workerPid} to exit`);
+      await waitForExit(workerPid, 'worker', kill);
       expect(isGone(workerPid)).toBe(true);
     });
   });

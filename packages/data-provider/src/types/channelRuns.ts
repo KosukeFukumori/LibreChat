@@ -145,7 +145,9 @@ export const CHANNEL_RUN_FAILURES = [
   'content_blocked',
   'step_limit',
   'timed_out',
+  'not_started_in_time',
   'tool_sign_in',
+  'tool_company_sign_in',
   'tool_missing',
   'tool_denied',
   'tool_unavailable',
@@ -406,6 +408,8 @@ export interface ChannelResponseGrant {
     store: true;
     previous_response_id?: string;
     timezone?: string;
+    /** The gateway of this run draws visuals. */
+    visuals?: true;
   };
 }
 export type ChannelResponsePreparation =

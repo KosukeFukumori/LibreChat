@@ -53,7 +53,13 @@ function setup(
     tokens,
     reader,
     origin: origin.value,
-    scripts: { view: 'view();', shim: 'shim();', mark: 'mark();', check: 'check();' },
+    scripts: {
+      view: 'view();',
+      shim: 'shim();',
+      mark: 'mark();',
+      check: 'check();',
+      visual: 'visual();',
+    },
     /** Stands in for the query: one version of one artifact in one tenant exists. */
     loadVersion: jest.fn(async (asked: ServedGrant) =>
       asked.artifactId === grant.artifactId &&
@@ -461,6 +467,25 @@ describe('createOriginHandler', () => {
       }
     });
 
+    it('shows the page around a visual to a frame of our site only', async () => {
+      const { app } = setup();
+      const ask = (headers: Record<string, string>) =>
+        request(app)
+          .get('/exhibit/visual')
+          .set({ Host: HOST, ...headers });
+      const page = await ask({ 'Sec-Fetch-Dest': 'iframe' });
+      expect(page.status).toBe(200);
+      expect(page.text).toMatch(/src="https:\/\/[^"]+\/exhibit\/visual-[a-f0-9]{16}\.js"/);
+      expect(page.text).toContain(`data-hosts="https://${APP_HOST}"`);
+      const policy = page.headers['content-security-policy'];
+      expect(policy).toContain("default-src 'none'");
+      expect(policy).toContain(`frame-ancestors https://${APP_HOST}`);
+      expect(policy).not.toContain('connect-src');
+      expect((await ask({ 'Sec-Fetch-Dest': 'document' })).status).toBe(404);
+      expect((await ask({ 'Sec-Fetch-Dest': 'empty' })).status).toBe(404);
+      expect((await ask({ 'Sec-Fetch-Dest': 'iframe', Host: APP_HOST })).status).toBe(404);
+    });
+
     it('answers no other method', async () => {
       const { app, path } = setup();
       const post = request(app).post(path('files/index.html')).set('Host', HOST);
@@ -480,12 +505,12 @@ describe('createOriginHandler', () => {
   });
 
   describe('documents and diagrams', () => {
-    const served = (kind: ServedVersion['kind']) =>
+    const served = (kind: ServedVersion['kind'], entry = 'a "b".md') =>
       setup({
         loadVersion: async () => ({
           kind,
-          entry: 'a "b".md',
-          files: [{ path: 'a "b".md', sha256: 'hash' }],
+          entry,
+          files: [{ path: entry, sha256: 'hash' }],
         }),
       });
 
@@ -514,6 +539,13 @@ describe('createOriginHandler', () => {
       expect(policy).toContain("default-src 'none'");
       expect(policy).toContain('sandbox allow-scripts allow-forms;');
       expect(policy).toContain(`connect-src ${base}${path('files/')};`);
+    });
+
+    it('shows an SVG diagram directly without a reader', async () => {
+      const { app, path } = served('diagram', 'drawing.SvG');
+      const view = await get(app, path('view'));
+      expect(view.text).toContain(`data-src="https://${HOST}${path('files/drawing.SvG')}"`);
+      expect((await get(app, path('reader'))).status).toBe(404);
     });
 
     it('has no reader for a page, and none in a tab', async () => {

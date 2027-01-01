@@ -424,6 +424,12 @@ describe('new-chat replacement generation handoff', () => {
     await waitFor(() => expect(ctx.connections).toHaveLength(2));
     expect(ctx.connections[1].url).toContain('resume=true');
     expect(ctx.connections[1].url).toContain('generationCreatedAt=2000');
+    /** The first run streamed no text, so its final frame alone holds the answer. */
+    const rows = () => ctx.getMessages().map(({ messageId, text }) => [messageId, text]);
+    expect(rows()).toEqual([
+      ['u-1', 'Write a long essay'],
+      ['r-1', 'Long essay body.'],
+    ]);
 
     ctx.fetchStatus.mockResolvedValueOnce({
       active: false,
@@ -467,7 +473,12 @@ describe('new-chat replacement generation handoff', () => {
 
     await waitFor(() => expect(ctx.hook.result.current.isSubmitting).toBe(false));
     expect(ctx.hook.result.current.showStopButton).toBe(false);
-    expect(ctx.getMessages().filter((m) => m.messageId === 'r-2')).toHaveLength(1);
+    expect(rows()).toEqual([
+      ['u-1', 'Write a long essay'],
+      ['r-1', 'Long essay body.'],
+      ['u-2', 'Summarize that in three sentences.'],
+      ['r-2', 'Three sentence summary.'],
+    ]);
     expect(ctx.finalHandler).toHaveBeenCalledTimes(1);
   });
 
@@ -563,6 +574,49 @@ describe('new-chat replacement generation handoff', () => {
 
     await waitFor(() => expect(ctx.connections).toHaveLength(3));
     expect(ctx.connections[2].url).toContain('generationCreatedAt=3000');
+  });
+
+  it('frees the pane when the run it attached to was replaced by one that is already over', async () => {
+    const ctx = setupNewChatPane();
+    const status = (createdAt: number, active: boolean): StreamStatusResponse => ({
+      active,
+      status: active ? 'running' : 'complete',
+      streamId: SAVED_ID,
+      createdAt,
+      generationProtocolVersion: 2,
+    });
+    ctx.startStream.mockResolvedValue({
+      streamId: SAVED_ID,
+      status: 'started',
+      generationCreatedAt: 1000,
+      generationProtocolVersion: 2,
+    });
+    act(() => {
+      ctx.jotaiStore.set(submissionByIndex(0), {
+        messages: [],
+        endpointOption: { endpoint: 'agents' },
+        conversation: { conversationId: Constants.NEW_CONVO, endpoint: 'agents' },
+        userMessage: { messageId: 'u-1', text: 'First', isCreatedByUser: true },
+        initialResponse: { messageId: 'u-1_', parentMessageId: 'u-1', text: '' },
+      } as unknown as TSubmission);
+    });
+    await waitFor(() => expect(ctx.connections).toHaveLength(1));
+
+    /** The first queued message is running when the pane looks, and over when it attaches. */
+    ctx.fetchStatus.mockResolvedValueOnce(status(2000, true));
+    await act(async () => ctx.connections[0].emit({ type: 'error', status: 409 }));
+    await waitFor(() => expect(ctx.connections).toHaveLength(2));
+    expect(ctx.hook.result.current.isSubmitting).toBe(true);
+
+    ctx.fetchStatus.mockResolvedValue(status(3000, false));
+    await act(async () => ctx.connections[1].emit({ type: 'error', status: 409 }));
+
+    await waitFor(() => expect(ctx.hook.result.current.isSubmitting).toBe(false));
+    expect(ctx.hook.result.current.showStopButton).toBe(false);
+    expect(ctx.hook.result.current.submission).toBeNull();
+    const cached = ctx.queryClient.getQueryData<StreamStatusResponse>(['streamStatus', SAVED_ID]);
+    expect(cached?.active).not.toBe(true);
+    expect(ctx.connections).toHaveLength(2);
   });
 
   it('does not attach a stale conversation when the route is new and the pane is not submitting', async () => {

@@ -1,4 +1,5 @@
 import type {
+  RunGrant,
   RunGrantConsent,
   RunGrantIdentity,
   ScheduleMCPOutcome,
@@ -6,6 +7,7 @@ import type {
   ScheduledMCPIdentity,
   RunGrantResource,
   RunGrantToolSelection,
+  ToolEffect,
 } from 'librechat-data-provider';
 export type {
   RunGrantCredentialMode,
@@ -87,16 +89,33 @@ export type RunGrantStandingResult =
   | { readonly state: 'denied'; readonly failure: RunGrantFailure }
   | { readonly state: 'cancelled' };
 
+/** A probe may replace a saved grant only on the schedule generation the editor read. */
+export type PendingGrant<Identity extends RunGrantIdentity = ScheduledMCPIdentity> =
+  RunGrant<Identity> & {
+    readonly replaces?: { agentId: string; configRevision: number; revision: string | null };
+  };
+
+/** A partial selection narrows readiness but cannot authorize a bearer. */
+export type PreflightGrant<Identity extends RunGrantIdentity = ScheduledMCPIdentity> =
+  | PendingGrant<Identity>
+  | Pick<RunGrant<Identity>, 'consents' | 'everything' | 'tools'>;
+
+interface GrantCheck<Identity extends RunGrantIdentity> {
+  signal?: AbortSignal;
+  /** Only the activation probe before the schedule and grant are written together. */
+  pending?: PendingGrant<Identity>;
+}
+
 export interface RunGrantAuthority<Identity extends RunGrantIdentity = ScheduledMCPIdentity> {
   readonly lookupConsent: (
     identity: Identity,
     resource: RunGrantResource,
-    options: { signal?: AbortSignal },
+    options: GrantCheck<Identity>,
   ) => Promise<RunGrantLookupResult<Identity>>;
   /** Rechecks live consent, RBAC, schedule/graph binding and trusted tool policy at each stage. */
   readonly authorize: (
     request: RunGrantAuthorizationRequest<Identity>,
-    options: { signal?: AbortSignal },
+    options: GrantCheck<Identity>,
   ) => Promise<RunGrantAuthorizationResult>;
   /**
    * The live checks of `authorize` with no server to match, for a tool on a server the grant
@@ -118,6 +137,8 @@ export interface RunGrantGroups {
   unclear: string[];
   /** The name of each skill on offer, by its item. */
   labels: Record<string, string>;
+  /** What the servers say of the tools on offer, by item. */
+  effects?: Record<string, ToolEffect>;
   /**
    * Names more skills by their items: ones a stored grant holds that are not on offer now. The
    * ones on offer come with them, as one of these may share its name with one of those.

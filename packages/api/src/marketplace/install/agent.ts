@@ -34,6 +34,7 @@ import { MAX_SKILL_STATES } from '~/skills/skillStates';
 import { retainAgentMCPGrants } from '~/agents/grants';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { checkAgentContent } from '~/agents/content';
+import { hiddenSavedTools } from '~/tools/filter';
 
 /** The stored copy fields the installer reads. */
 interface StoredCopy {
@@ -204,6 +205,8 @@ const OPTIONAL_FIELDS = [
   'end_after_tools',
   'allow_parameter_overrides',
   'allow_caller_instructions',
+  'visuals',
+  'custom_visuals',
   'memory_access',
 ] as const;
 
@@ -245,6 +248,8 @@ function fieldsOf(payload: AgentPayload, resolved: Resolved): Record<string, unk
     end_after_tools: payload.end_after_tools,
     allow_parameter_overrides: payload.allow_parameter_overrides,
     allow_caller_instructions: payload.allow_caller_instructions,
+    visuals: payload.visuals,
+    custom_visuals: payload.custom_visuals,
     memory_access: payload.memory_access,
   };
   return {
@@ -621,6 +626,7 @@ export function createAgentInstaller(deps: AgentInstallDeps): MarketplaceInstall
       deps.toolFilterDeps(req),
       names,
       grants,
+      hiddenSavedTools(copy.tools, req.config),
     );
     /** Every spec is validated and every tool key named before the first write. */
     const suffixes: string[] = [];

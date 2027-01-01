@@ -51,6 +51,7 @@ type MessageTriggerItem = { repo?: string; number?: number; kind?: 'issue'; item
 /** What an outside event was about. See `tTriggerDetailSchema` for each field. */
 export type MessageTriggerDetail = MessageTriggerFields &
   MessageTriggerItem & {
+    key?: string;
     more?: Array<MessageTriggerEvent & MessageTriggerFields & MessageTriggerItem>;
   };
 
@@ -89,6 +90,7 @@ export interface FilePlace {
 
 // @ts-ignore
 export interface IMessage extends Document {
+  trashAware?: boolean;
   generationWriteEpoch?: number;
   /** Public content capture version and expected terminal watermark; never a transcript. */
   subagentContent?: { version: 1; throughSequence?: number; deleted?: boolean };

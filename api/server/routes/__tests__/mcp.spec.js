@@ -193,6 +193,7 @@ jest.mock('@librechat/data-schemas', () => ({
 }));
 
 jest.mock('~/models', () => ({
+  findMCPServerByServerName: jest.fn().mockResolvedValue({ serverName: 'test-server' }),
   findToken: jest.fn(),
   updateToken: jest.fn(),
   createToken: jest.fn(),
@@ -4453,6 +4454,34 @@ describe('MCP Routes', () => {
       expect(mockResolveAllMcpConfigs).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['get', '/api/mcp/connection/status'],
+      ['get', '/api/mcp/connection/status/test-server'],
+      [
+        'get',
+        '/api/mcp/test-server/oauth/initiate?userId=test-user-id&flowId=test-user-id:test-server',
+      ],
+      ['get', '/api/mcp/oauth/tokens/test-user-id:test-server'],
+      ['post', '/api/mcp/test-server/oauth/bind'],
+      ['get', '/api/mcp/oauth/status/test-user-id:test-server'],
+    ])('refuses %s %s with 403 when user lacks MCP_SERVERS.USE', async (method, path) => {
+      mockMCPUseAllowed = false;
+      const response = await request(app)[method](path);
+      expect(response.status).toBe(403);
+      expect(response.body).toEqual({ message: 'Forbidden: Insufficient permissions' });
+    });
+
+    it('keeps cancel and external OAuth callback working without MCP_SERVERS.USE', async () => {
+      mockMCPUseAllowed = false;
+      require('~/config').getFlowStateManager.mockReturnValue({
+        getFlowState: jest.fn().mockResolvedValue(null),
+      });
+      expect((await request(app).post('/api/mcp/oauth/cancel/test-server')).status).toBe(200);
+      expect(
+        (await request(app).get('/api/mcp/test-server/oauth/callback?error=access_denied')).status,
+      ).toBe(302);
+    });
+
     it('delegates catalog loading and renders the returned tools', async () => {
       const { Constants } = require('librechat-data-provider');
       const pluginKey = `search${Constants.mcp_delimiter}user-server`;
@@ -5365,8 +5394,24 @@ describe('MCP Routes', () => {
     });
   });
 
+  it.each(['patch', 'delete'])('returns 404 for %s on a config-only server', async (method) => {
+    const name = 'docs + notes';
+    require('~/models').findMCPServerByServerName.mockImplementationOnce(async (key) =>
+      key === name ? null : { serverName: key },
+    );
+    mockRegistryInstance.getServerConfig.mockResolvedValue({ source: 'yaml' });
+
+    const response = await request(app)
+      [method](`/api/mcp/servers/${encodeURIComponent(name)}`)
+      .send({ config: { type: 'sse', url: 'https://example.com/sse' } });
+
+    expect(response.status).toBe(404);
+    expect(response.body).toEqual({ error: 'Not Found', message: 'mcpServer not found' });
+  });
+
   describe('PATCH /servers/:serverName', () => {
-    it('should update server with valid config', async () => {
+    it('updates a stored server even when the file defines the same name', async () => {
+      mockRegistryInstance.getServerConfig.mockResolvedValue({ source: 'yaml' });
       const updatedConfig = {
         type: 'sse',
         url: 'https://updated-mcp-server.example.com/sse',
@@ -5661,7 +5706,8 @@ describe('MCP Routes', () => {
   });
 
   describe('DELETE /servers/:serverName', () => {
-    it('should delete server successfully', async () => {
+    it('deletes a stored server even when the file defines the same name', async () => {
+      mockRegistryInstance.getServerConfig.mockResolvedValue({ source: 'yaml' });
       mockRegistryInstance.removeServer.mockResolvedValue(undefined);
 
       const response = await request(app).delete('/api/mcp/servers/test-server');

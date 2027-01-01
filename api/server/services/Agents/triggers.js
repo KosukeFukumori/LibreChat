@@ -2,8 +2,10 @@ const {
   createAgentTriggerService,
   createSessionStartAuthorization,
   createSessionRunBudgetReader,
+  createSendLockReader,
   isEnabled,
   onPlaceFreed,
+  mayStartEventRun,
   bindEventRunSettings,
   bindHostWait,
   createManualActivity,
@@ -105,10 +107,14 @@ const ephemeralRunAccess = createEphemeralRunAccess({
 const queuedTurnLifecycle = createAgentQueuedTurnLifecycle({
   methods,
   getGenerationJob: (conversationId) => GenerationJobManager.getJob(conversationId),
+  getGenerationEpoch: (conversationId) => GenerationJobManager.getGenerationEpoch(conversationId),
   completeSteerHandoff: (handoff) =>
     completePromotedSteerHandoff(GenerationJobManager.steering, handoff),
   authorizeEphemeralRun: ephemeralRunAccess.authorize,
   getSessionRunBudget: createSessionRunBudgetReader((options) =>
+    require('~/server/services/Config/app').getAppConfig(options),
+  ),
+  getSendLockMs: createSendLockReader((options) =>
     require('~/server/services/Config/app').getAppConfig(options),
   ),
   getGenerationAdmissionEvidence,
@@ -148,6 +154,7 @@ service = createAgentTriggerService({
   settleGivenUp: (...args) => require('../Events/subject').giveUp(...args),
   authorizeKey: (...args) => require('../Responses').authorizeKey(...args),
   subscribePlaceFreed: (listener) => onPlaceFreed(listener),
+  mayStart: (userId) => mayStartEventRun(userId),
   getEventRuns: bindEventRunSettings((options) =>
     require('~/server/services/Config/app').getAppConfig(options),
   ),
@@ -214,6 +221,7 @@ module.exports = {
   renewAgentTriggerProducerLease: service.renewProducerLease,
   persistAgentBackgroundToolResult: service.persistBackgroundToolResult,
   expediteCompletionWakeups: service.expediteCompletionWakeups,
+  fillEventPlace: service.fillPlace,
   getAgentBackgroundToolResultClaim: service.getBackgroundToolResultClaim,
   getBackgroundCompletionReceiptBatching: service.getBackgroundCompletionReceiptBatching,
   releaseAgentBackgroundToolResultClaims: service.releaseBackgroundToolResultClaims,

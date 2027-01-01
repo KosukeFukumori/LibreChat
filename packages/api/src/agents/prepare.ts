@@ -4,8 +4,8 @@ import {
   AgentCapabilities,
   resolveAllowedStatefulCodeEnvironments,
 } from 'librechat-data-provider';
+import type { Agent, TCustomVisuals } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
-import type { Agent } from 'librechat-data-provider';
 import type {
   GraphSubagentHostConfig,
   OnAgentInitializedCallback,
@@ -18,6 +18,7 @@ import type { ToolRoleGrants } from '~/tools/rolePermissions';
 import { canAuthorSkillFiles, resolveAgentScopedSkillIds } from './skills';
 import { isContentFilterError } from '~/middleware/contentFilter';
 import { isFatalAgentInitializationError } from './errors';
+import { letFirstAgentCollect } from './background';
 import { loadSkillAccess } from '~/skills/access';
 
 export type LoadTools = NonNullable<InitializeAgentParams['loadTools']>;
@@ -55,6 +56,10 @@ export interface RunAccess extends SkillAccess<SkillIds[number]> {
   codeEnvAvailable: boolean;
   fileSearchAvailable: boolean;
   toolIntentsAvailable: boolean;
+  /** The deployment's switch, for an entry point whose answers are shown with their visuals. */
+  visualsAvailable: boolean;
+  /** Set when the caller's deployment, role and tenant let agents draw visuals of their own. */
+  customVisuals?: TCustomVisuals;
   backgroundToolsAvailable: boolean;
   statefulSessionsAvailable: boolean;
   skillsCapabilityEnabled: boolean;
@@ -79,8 +84,12 @@ export interface AgentRun {
   skillsToggle?: boolean;
   /** The turn is already in flight, so linked prompts are not counted again. */
   isResume?: boolean;
-  /** Off for an entry point without a later turn that could report what a tool does after the run. */
-  backgroundTools: boolean;
+  /** Set for an entry point without a later turn that could report what a tool does after the run. */
+  backgroundEndsWithRun: boolean;
+  /** Whether whoever shows the answer draws the visuals in it. */
+  drawsVisuals: boolean;
+  /** The same for the ones that an agent draws itself. Only a browser chat can show them. */
+  customVisuals?: TCustomVisuals;
   /** Whether the deprecated chain of an agent is followed besides its handoffs. */
   agentChain: boolean;
 }
@@ -198,6 +207,19 @@ function scopeSkills(
   });
 }
 
+/** All servers of the person's plugins, or none: a list of chosen skills names no server. */
+function scopeServers(
+  agent: Agent,
+  { pluginServers, skillsCapabilityEnabled, ephemeralSkillsToggle }: RunAccess,
+): string[] {
+  return resolveAgentScopedSkillIds({
+    agent,
+    accessibleSkillIds: pluginServers,
+    skillsCapabilityEnabled,
+    ephemeralSkillsToggle,
+  });
+}
+
 function canAuthor(agent: Agent, access: RunAccess): boolean {
   const { skillCreateAllowed, skillsCapabilityEnabled, ephemeralSkillsToggle } = access;
   return canAuthorSkillFiles({
@@ -257,8 +279,9 @@ export async function prepareAgentRun<TAdmitted, TTurn extends RunTurn, TContext
      *  that the loader is about to drop. */
     fileSearchAvailable: fileSearchEnabled && toolRoleGrants?.fileSearch === true,
     toolIntentsAvailable: capabilities.has(AgentCapabilities.tool_intents),
-    backgroundToolsAvailable:
-      run.backgroundTools && capabilities.has(AgentCapabilities.run_in_background),
+    visualsAvailable: run.drawsVisuals && capabilities.has(AgentCapabilities.visuals),
+    customVisuals: run.customVisuals,
+    backgroundToolsAvailable: capabilities.has(AgentCapabilities.run_in_background),
     statefulSessionsAvailable: capabilities.has(AgentCapabilities.stateful_code_sessions),
     skillsCapabilityEnabled,
     ephemeralSkillsToggle: run.skillsToggle === true,
@@ -284,7 +307,10 @@ export async function prepareAgentRun<TAdmitted, TTurn extends RunTurn, TContext
     codeEnvAvailable: access.codeEnvAvailable,
     fileSearchAvailable: access.fileSearchAvailable,
     toolIntentsAvailable: access.toolIntentsAvailable,
+    visualsAvailable: access.visualsAvailable,
+    customVisuals: access.customVisuals,
     backgroundToolsAvailable: access.backgroundToolsAvailable,
+    backgroundEndsWithRun: run.backgroundEndsWithRun,
     statefulSessionsAvailable: access.statefulSessionsAvailable,
     allowedStatefulCodeEnvironments: resolveAllowedStatefulCodeEnvironments(
       agentsConfig?.statefulCodeSessions?.allowedEnvironments,
@@ -300,6 +326,7 @@ export async function prepareAgentRun<TAdmitted, TTurn extends RunTurn, TContext
     manualSkills,
     isInitialAgent: true,
     accessibleSkillIds: scopeSkills(agent, access.accessibleSkillIds, access),
+    pluginServers: scopeServers(agent, access),
     skillAuthoringAvailable: canAuthor(agent, access),
   });
   const onAgent: OnAgentInitializedCallback = (agentId, agent, config) => {
@@ -312,12 +339,16 @@ export async function prepareAgentRun<TAdmitted, TTurn extends RunTurn, TContext
     primaryConfig,
     agent_ids: run.agentChain ? primaryConfig.agent_ids : undefined,
     computeAccessibleSkillIds: (agent) => scopeSkills(agent, access.accessibleSkillIds, access),
+    computePluginServers: (agent) => scopeServers(agent, access),
     computeSkillAuthoringAvailable: (agent) => canAuthor(agent, access),
   };
   const hasHandoffs = !!primaryConfig.edges?.length;
   const { edges, agentConfigs, skippedAgentIds, userMCPAuthMap } =
     await host.discoverConnectedAgents(connected, onAgent);
   primaryConfig.edges = edges;
+  if (run.backgroundEndsWithRun && letFirstAgentCollect(primaryConfig, agentConfigs.values())) {
+    onAgent(primaryConfig.id, agent, primaryConfig);
+  }
   return {
     turn,
     access,

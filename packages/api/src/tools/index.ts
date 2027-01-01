@@ -1,4 +1,7 @@
 export * from './format';
+export * from './filter';
+export * from './execution';
+export * from './log';
 export * from './discovery';
 export * from './protection';
 export * from './registry';

@@ -251,6 +251,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
     resourceType: ResourceType,
     resourceId: string | Types.ObjectId,
     permissionBit: number,
+    readPrimary?: boolean,
   ) => Promise<boolean>;
   getEffectivePermissions: (
     principalsList: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>,
@@ -261,6 +262,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
     principalsList: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>,
     resourceType: ResourceType,
     resourceIds: Array<string | Types.ObjectId>,
+    readPrimary?: boolean,
   ) => Promise<Map<string, number>>;
   grantPermission: (
     principalType: PrincipalType,
@@ -337,6 +339,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
     ownerId: string,
     /** Count only grants that carry all of these bits, such as `PermissionBits.EDIT`. */
     requiredBits?: number,
+    readPrimary?: boolean,
   ) => Promise<string[]>;
   aggregateAclEntries: (pipeline: PipelineStage[]) => Promise<unknown[]>;
   findResourcePermissionEntries: (
@@ -422,21 +425,23 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
     resourceType: ResourceType,
     resourceId: string | Types.ObjectId,
     permissionBit: number,
+    readPrimary?: boolean,
   ): Promise<boolean> {
     const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
     const principalsQuery = principalClauses(principalsList);
 
-    const entry = await AclEntry.findOne({
+    const query = AclEntry.findOne({
       $or: principalsQuery,
       resourceType,
       resourceId,
       permBits: { $in: permissionBitSupersets(permissionBit) },
       ...activeGrantFilter(),
-    })
-      .select('_id')
-      .lean();
+    }).select('_id');
+    if (readPrimary) {
+      query.read('primary');
+    }
 
-    return !!entry;
+    return !!(await query.lean());
   }
 
   /**
@@ -487,6 +492,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
     principalsList: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>,
     resourceType: ResourceType,
     resourceIds: Array<string | Types.ObjectId>,
+    readPrimary?: boolean,
   ): Promise<Map<string, number>> {
     if (!Array.isArray(resourceIds) || resourceIds.length === 0) {
       return new Map();
@@ -496,12 +502,16 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
     const principalsQuery = principalClauses(principalsList);
 
     // Batch query for all resources at once
-    const aclEntries = await AclEntry.find({
+    const query = AclEntry.find({
       $or: principalsQuery,
       resourceType,
       resourceId: { $in: resourceIds },
       ...activeGrantFilter(),
-    }).lean();
+    });
+    if (readPrimary) {
+      query.read('primary');
+    }
+    const aclEntries = await query.lean();
 
     // Compute effective permissions per resource
     const permissionsMap = new Map<string, number>();
@@ -1107,6 +1117,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
     resourceIds: readonly string[],
     ownerId: string,
     requiredBits?: number,
+    readPrimary?: boolean,
   ): Promise<string[]> {
     const ids = resourceIds
       .filter((id) => OBJECT_ID_HEX.test(id))
@@ -1115,7 +1126,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
       return [];
     }
     const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
-    const shared = await AclEntry.distinct('resourceId', {
+    const query = AclEntry.distinct('resourceId', {
       resourceType,
       resourceId: { $in: ids },
       $or: [
@@ -1125,6 +1136,10 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
       ...(requiredBits != null && { permBits: { $in: permissionBitSupersets(requiredBits) } }),
       ...activeGrantFilter(),
     });
+    if (readPrimary) {
+      query.read('primary');
+    }
+    const shared = await query;
     return shared.map((id) => String(id));
   }
 

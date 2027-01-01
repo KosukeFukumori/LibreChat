@@ -1,6 +1,10 @@
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createModels, createMethods } from '@librechat/data-schemas';
+import {
+  createModels,
+  createMethods,
+  createScheduleMCPConsentStorage,
+} from '@librechat/data-schemas';
 import {
   Permissions,
   ONCE_MAX_DAYS,
@@ -24,10 +28,12 @@ import { DISCORD_ASK_EVENT, DISCORD_EVENT_SOURCE } from '~/agents/chat/origin';
 import { getBackgroundResponseWorkerRecord } from '~/agents/responses/worker';
 import { SUBSCRIPTION_SOURCE } from '~/agents/authority/context';
 import { applyTurnMemoryPolicy } from '~/agents/chat/policy';
+import { RunGrantError } from '~/agents/authority/service';
 import { withRunTicket } from '~/agents/host/context';
 import { asTurn } from '~/agents/chat/turn.helper';
 import { DEFAULT_SCHEDULE_LIMITS } from './types';
 import { createScheduleWriter } from './write';
+import { toWireSchedule } from './handlers';
 
 jest.mock('~/agents/responses/worker', () => ({
   ...jest.requireActual('~/agents/responses/worker'),
@@ -80,6 +86,8 @@ interface Setup {
   delegatedIntegrations?: boolean;
   locals?: Record<string, string>;
   deps?: Partial<ScheduleWriteDeps>;
+  /** What the chat's job keeps of the person's decisions. */
+  job?: object;
   conversationId?: string;
   /** What the web process has, for a run that was handed over. */
   web?: {
@@ -148,12 +156,13 @@ async function open(setup: Setup = {}) {
     await methods.eraseScheduleIfDrained(id);
     return 'deleted' as const;
   });
-  const deps = {
+  const deps: ScheduleToolDeps = {
     writer,
     methods,
     deleteSchedule,
+    jobs: { getJobStore: () => ({ getJob: async () => (setup.job ?? null) as never }) },
     clientUrl: 'https://chat.example.com/',
-  } as ScheduleToolDeps;
+  };
   const toolRegistry: LCToolRegistry = new Map();
   const { toolNames, toolDefinitions } = await registerScheduleTools({
     req,
@@ -412,6 +421,30 @@ describe('create_schedule', () => {
     expect((await stored())[0].endsAt?.toISOString()).toBe(`${summer}T07:00:00.000Z`);
   });
 
+  it('starts a repeating one at a local time and stops it after a number of runs', async () => {
+    const { create, stored } = await open();
+    const { created } = await create({ cron: '0 9 * * *', from: `${summer}T09:00`, max_runs: 3 });
+    expect(created).toMatchObject({
+      from: `${summer} 09:00 Europe/Berlin`,
+      runs: '0 of 3',
+      next_run: expect.stringContaining(`${summer} 09:0`),
+    });
+    const [schedule] = await stored();
+    expect(schedule).toMatchObject({ maxRuns: 3 });
+    expect(schedule.startsAt?.toISOString()).toBe(`${summer}T07:00:00.000Z`);
+  });
+
+  it.each([
+    ['repeat_only', { in_minutes: 5, max_runs: 3 }],
+    ['repeat_only', { in_minutes: 5, from: `${summer}T09:00` }],
+    ['invalid_time', { cron: '0 9 * * *', from: 'next week' }],
+    ['start_after_end', { cron: '0 9 * * *', from: `${summer}T09:00`, until: `${summer}T08:00` }],
+  ])('refuses bounds that do not fit: %s', async (code, args) => {
+    const { create, stored } = await open();
+    expect((await create(args)).error?.code).toBe(code);
+    expect(await stored()).toHaveLength(0);
+  });
+
   describe('in a channel, where results cannot go', () => {
     const recordOf = jest.mocked(getBackgroundResponseWorkerRecord);
     const slack = () =>
@@ -470,6 +503,128 @@ describe('create_schedule', () => {
     const { needs_permission } = await create({ in_minutes: 5 });
     expect(needs_permission).toContain('link');
     expect((await stored())[0].mcpConsentRequired).toBe(true);
+  });
+
+  describe('with the tools the person chose on the card', () => {
+    const limits = { mcpConsent: { enabled: true, maxLifetimeHours: 168 } };
+    const needs = { tools: ['web_search', 'execute_code'], why: 'To look it up' };
+    const choice = {
+      offerDigest: 'd'.repeat(64),
+      expectedRevision: null,
+      lifetimeHours: 25,
+      allow: {},
+      tools: ['web_search'],
+    };
+    const decided = (userId: string, access?: unknown, decision = 'approve') => ({
+      userId,
+      resolvedToolApprovals: [{ toolCallId: 'asked', approval: { decision }, access }],
+    });
+    const enrollment = {
+      version: 1,
+      revision: 'r1',
+      scheduleRevision: 0,
+      consents: [],
+      tools: [{ agentId: AGENT, tools: ['web_search'] }],
+      grantedAtMs: 1,
+      absoluteExpiresAtMs: 2,
+      revokedAtMs: null,
+    };
+    const make = async (
+      access: unknown,
+      { on = true, owner = newUser(), decision = 'approve' } = {},
+    ) => {
+      const grant = jest.fn(async () => enrollment as never);
+      const userId = newUser();
+      const opened = await open({
+        userId,
+        job: decided(owner === 'self' ? userId : owner, access, decision),
+        ...(on && { limits }),
+        deps: { grant },
+      });
+      const reply = await opened.create({ in_minutes: 5, needs }, { toolCallId: 'asked' });
+      return { reply, grant, stored: await opened.stored() };
+    };
+
+    it('stores the access in the same write as the schedule', async () => {
+      const { reply, grant, stored } = await make(choice, { owner: 'self' });
+      const { expectedRevision: _none, ...authorization } = choice;
+      expect(grant).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: AGENT }),
+        authorization,
+        expect.anything(),
+      );
+      expect(stored).toMatchObject([{ mcpConsent: enrollment, configRevision: 0 }]);
+      expect(toWireSchedule(stored[0]).needs).toEqual({ ...needs, tools: ['web_search'] });
+      expect(reply).not.toHaveProperty('needs_permission');
+    });
+
+    it('stores what is allowed on a server under its own name', async () => {
+      const userId = newUser();
+      const { create, stored } = await open({
+        userId,
+        limits,
+        job: decided(userId, { ...choice, allow: { 'My Server': ['lookup'] }, tools: [] }),
+        deps: { grant: async () => enrollment as never },
+      });
+      const asked = { tools: ['lookup_mcp_My_Server', 'send_mcp_My_Server'] };
+      await create({ in_minutes: 5, needs: asked }, { toolCallId: 'asked' });
+      expect((await stored())[0].needs).toEqual({ tools: ['lookup_mcp_My Server'] });
+    });
+
+    it('remembers that the person wants none, and asks for none later', async () => {
+      const { reply, grant, stored } = await make('none', { owner: 'self' });
+      expect(grant).not.toHaveBeenCalled();
+      expect(stored).toMatchObject([{ toolless: true, mcpConsentRequired: true }]);
+      expect(stored[0].needs).toBeUndefined();
+      const identity = {
+        scheduleId: stored[0].id,
+        ownerId: String(stored[0].user),
+        tenantId: null,
+        agentId: AGENT,
+        invocationMode: 'delegated' as const,
+      };
+      expect(await createScheduleMCPConsentStorage(mongoose).readRunGrant(identity)).toMatchObject({
+        enrollment: null,
+        required: true,
+        bare: true,
+      });
+      expect(reply).not.toHaveProperty('needs_permission');
+    });
+
+    it.each(['none', choice])(
+      'makes no schedule where its runs would not be held to the choice: %j',
+      async (access) => {
+        const { reply, stored } = await make(access, { owner: 'self', on: false });
+        expect(reply.error?.code).toBe('consent_unavailable');
+        expect(stored).toEqual([]);
+      },
+    );
+
+    it("counts no one else's decision, and keeps what was asked for to offer later", async () => {
+      const { reply, grant, stored } = await make(choice);
+      expect(grant).not.toHaveBeenCalled();
+      expect(stored).toMatchObject([{ mcpConsentRequired: true, needs }]);
+      expect(stored[0].toolless).toBeUndefined();
+      expect(reply).toHaveProperty('needs_permission');
+    });
+
+    it('makes no schedule once the offer has changed', async () => {
+      const userId = newUser();
+      const { create, stored } = await open({
+        userId,
+        limits,
+        job: decided(userId, choice),
+        deps: {
+          grant: async () => {
+            throw new RunGrantError('consent_changed');
+          },
+        },
+      });
+      const reply = await create({ in_minutes: 5 }, { toolCallId: 'asked' });
+      expect(reply.error).toMatchObject({ code: 'consent_changed' });
+      expect(reply.error?.message).toContain('Nothing was scheduled');
+      expect(await stored()).toEqual([]);
+    });
   });
 
   it.each([
@@ -554,10 +709,23 @@ describe('limits', () => {
     const month = new Date(Date.now() + 40 * 1440 * MINUTE).getUTCMonth() + 1;
     const yearly = await create({ cron: `0 9 28 ${month} *` });
     expect(yearly.error?.code).toBe('too_far_ahead');
-    const { created } = await create({ cron: '0 9 * * *' });
-    expect(created?.until).toBeDefined();
-    const [{ endsAt }] = await stored();
-    expect(Math.abs(Number(endsAt) - Date.now() - 7 * 1440 * MINUTE)).toBeLessThan(MINUTE);
+    const start = (days: number) => ({
+      cron: '0 9 * * *',
+      from: new Date(Date.now() + days * 1440 * MINUTE).toISOString(),
+    });
+    const after = await create(start(9));
+    expect(after.error).toMatchObject({ code: 'start_after_end' });
+    expect(after.error?.message).toContain('7 days');
+    /** A later start leaves the end where it is: counted from now. */
+    for (const args of [{ cron: '0 9 * * *' }, start(3)]) {
+      const { created } = await create(args);
+      expect(created?.until).toBeDefined();
+    }
+    const ends = (await stored()).map(({ endsAt }) => Number(endsAt));
+    expect(ends).toHaveLength(2);
+    for (const end of ends) {
+      expect(Math.abs(end - Date.now() - 7 * 1440 * MINUTE)).toBeLessThan(MINUTE);
+    }
   });
 
   it("applies the person's own limits as the form does", async () => {

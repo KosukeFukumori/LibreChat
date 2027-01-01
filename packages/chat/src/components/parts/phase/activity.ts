@@ -8,21 +8,22 @@ import {
 } from 'librechat-data-provider';
 import type { Agents, TAttachment, PartMetadata, StoredContentPart } from 'librechat-data-provider';
 import type { TOptions } from 'i18next';
+import type { FindToolLabel, ToolFriendlyNameKey } from '../../../core/parts/toolLabels';
 import type { SpanOutcome, SpanSummary } from '../../../core/parts/outcome';
-import type { ToolFriendlyNameKey } from '../../../core/parts/toolLabels';
 import type { ArtifactLineKey } from '../../../core/parts/exhibit';
 import {
   getBatchActivityLabelPart,
   getActivityLabelText,
 } from '../../../core/parts/activityLabels';
+import { firstErrorLine, imageVerdict, lostCallVerdict } from '../../../core/parts/output';
 import { getToolIconName, getToolMeta, summarizeSpan } from '../../../core/parts/outcome';
 import { withoutArrivingMarkers, withoutMarkers } from '../../../core/markdown/markers';
 import { hasPendingApprovalInPart, hasPendingAuthInPart } from '../../../core/pending';
 import { getToolDisplayLabel, parseToolName } from '../../../core/parts/toolLabels';
 import { boundIntentLabel, getToolCallIntent } from '../../../react/parts/intent';
 import { artifactLine, isArtifactWriter } from '../../../core/parts/exhibit';
-import { firstErrorLine, imageVerdict } from '../../../core/parts/output';
 import { getSubmittedAskAnswer } from '../../../core/parts/questions';
+import { awaitingRefusal } from '../../../react/parts/pause';
 import { ASK_USER_QUESTION } from '../../../core/ask';
 
 /** How often a live fold's header may repaint. A streamed intent moves the
@@ -70,13 +71,18 @@ type LiveActivityKey =
   | 'com_ui_background_running'
   | 'com_ui_background_tasks_checked'
   | 'com_ui_background_tasks_checking'
+  | 'com_ui_call_lost'
+  | 'com_ui_call_lost_unanswered'
+  | 'com_ui_call_lost_undelivered'
   | 'com_ui_cancelled'
   | 'com_ui_image_not_saved'
   | 'com_ui_image_partial_save'
   | 'com_ui_failed'
   | 'com_ui_failed_subject'
+  | 'com_ui_not_run_subject'
   | 'com_ui_running'
   | 'com_ui_thinking'
+  | 'com_ui_tool_call'
   | 'com_ui_tool_preparing';
 
 type Localize = (phraseKey: LiveActivityKey, options?: TOptions) => string;
@@ -119,7 +125,7 @@ export function needsReader(part: StoredContentPart | undefined): boolean {
     return false;
   }
   if (toolCall.name === ASK_USER_QUESTION) {
-    return (toolCall.output?.length ?? 0) === 0 && getSubmittedAskAnswer(toolCall.id) === undefined;
+    return (toolCall.output?.length ?? 0) === 0 && getSubmittedAskAnswer(part) === undefined;
   }
   /** A subagent's own calls can wait on the reader too, and the collapsed row
    *  unmounts the card that leads to them. */
@@ -141,13 +147,16 @@ function toolCallLine(
   localize: Localize,
   serverNames: readonly string[],
   span: SpanSummary,
+  findLabel?: FindToolLabel,
 ): ToolLine {
   const intent = getToolCallIntent(toolCall.args);
   /** The verdict comes from the resolver the group header uses, so a collapsed
    *  row can never read as a success while the card it hides shows a failure
    *  or a stop — whichever channel reported it. */
   const meta = span.metaOf(part);
-  const label = meta?.label ?? getToolDisplayLabel(toolCall.name ?? '', localize, serverNames);
+  const words = meta?.label == null ? findLabel?.(toolCall.name ?? '') : undefined;
+  const label =
+    meta?.label ?? words?.name ?? getToolDisplayLabel(toolCall.name ?? '', localize, serverNames);
   if (meta?.cancelled === true) {
     return { text: localize('com_ui_cancelled'), generic: false };
   }
@@ -156,6 +165,14 @@ function toolCallLine(
     const subject = intent ?? label;
     return {
       text: subject ? localize('com_ui_failed_subject', { 0: subject }) : localize('com_ui_failed'),
+      generic: false,
+    };
+  }
+  if (meta?.notRun === true) {
+    return {
+      text: localize('com_ui_not_run_subject', {
+        0: (intent ?? label) || localize('com_ui_tool_call'),
+      }),
       generic: false,
     };
   }
@@ -201,6 +218,9 @@ function toolCallLine(
   }
   if (meta?.unreported === true) {
     return { text: label, generic: true };
+  }
+  if (words) {
+    return { text: meta?.hasOutput === true ? words.completed : words.running, generic: true };
   }
   return {
     text: localize(meta?.hasOutput === true ? 'com_ui_completed_function' : 'com_ui_running_var', {
@@ -301,13 +321,15 @@ function lastReasoningSentence(reasoning: string): string | undefined {
 }
 
 /**
- * A foreground subagent still running. Its card is a live surface of its own:
+ * The live header would animate a rejected call until the stream catches up.
+ * A foreground subagent also needs its own live surface:
  * the ticker and the terminal error/stop state come from the subagent progress
  * atom, not from the outer tool-call part, so a folded header could not follow
  * it. The span stays unfolded until the subagent settles.
  */
-function isLiveSubagent(part: StoredContentPart): boolean {
+function needsOwnRow(part: StoredContentPart): boolean {
   const toolCall = getStandardToolCall(part);
+  if (awaitingRefusal(toolCall)) return true;
   return (
     toolCall?.name === Constants.SUBAGENT &&
     (toolCall.output?.length ?? 0) === 0 &&
@@ -321,7 +343,7 @@ export function blocksLiveFold(part: StoredContentPart | undefined): boolean {
   if (part == null) {
     return false;
   }
-  return needsReader(part) || isLiveSubagent(part);
+  return needsReader(part) || needsOwnRow(part);
 }
 
 /** Icons the header stack can show. */
@@ -384,6 +406,7 @@ function newestLine(
   serverNames: readonly string[],
   span: SpanSummary,
   preferLabels: boolean,
+  findLabel?: FindToolLabel,
 ): Pick<
   LiveActivity,
   'text' | 'source' | 'toolCallId' | 'pendingToolCallId' | 'comboCount' | 'isBackgroundTaskCheck'
@@ -450,7 +473,7 @@ function newestLine(
       continue;
     }
     if (toolCall != null) {
-      const line = toolCallLine(part, toolCall, localize, serverNames, span);
+      const line = toolCallLine(part, toolCall, localize, serverNames, span, findLabel);
       return {
         text: line.text,
         /** Provider ids repeat across batches, so the position is part of the
@@ -497,10 +520,13 @@ export function getLiveActivity(
    *  of those is the text of a row. For a header whose rows are on screen,
    *  where quoting any of them back is repetition. */
   preferLabels = false,
+  /** The host's words for a tool, said instead of its server's name. */
+  findLabel?: FindToolLabel,
+  recovered?: ReadonlySet<string>,
 ): LiveActivity {
-  const span = summarizeSpan(parts, attachmentsById);
+  const span = summarizeSpan(parts, attachmentsById, recovered);
   return {
-    ...newestLine(parts, localize, serverNames, span, preferLabels),
+    ...newestLine(parts, localize, serverNames, span, preferLabels, findLabel),
     outcome: { failed: span.failed, cancelled: span.cancelled },
     total: span.total,
     iconNames: getSpanIconNames(parts),
@@ -557,7 +583,9 @@ export function getFailedLines(
       detail:
         toolCall.name === A2A_STEP_TOOL
           ? ''
-          : (imageVerdict(toolCall.output, localize) ?? firstErrorLine(toolCall.output)),
+          : (imageVerdict(toolCall.output, localize) ??
+            lostCallVerdict(toolCall.output, localize) ??
+            firstErrorLine(toolCall.output)),
       iconName: meta.iconName,
       ...(failedAt != null && { failedAt }),
     });

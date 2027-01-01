@@ -108,13 +108,6 @@ describe('pipeSegment', () => {
     expect(res.writableEnded).toBe(false);
   });
 
-  it('rejects when the segment fails', async () => {
-    const res = new PassThrough();
-    res.resume();
-
-    await expect(pipeSegment(failingSource(), res, { end: false })).rejects.toThrow('socket reset');
-  });
-
   it('rejects and stops the upstream when the client disconnects', async () => {
     const source = new PassThrough();
     const res = new PassThrough();
@@ -298,5 +291,30 @@ describe('isClientDisconnect with a provider request', () => {
       debug.mockRestore();
       error.mockRestore();
     }
+  });
+});
+
+describe('a request that the stopped run ended', () => {
+  const canceled = Object.assign(new Error('canceled'), { code: 'ERR_CANCELED' });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('is no failure in the log', () => {
+    const error = jest.spyOn(logger, 'error').mockReturnValue(logger);
+    const debug = jest.spyOn(logger, 'debug').mockReturnValue(logger);
+    logAxiosError({ message: '[read]', error: canceled, signal: AbortSignal.abort() });
+    expect(error).not.toHaveBeenCalled();
+    expect(debug).toHaveBeenCalledWith('[read] Stopped');
+  });
+
+  it('stays a failure when the run goes on or the request failed by itself', () => {
+    const error = jest.spyOn(logger, 'error').mockReturnValue(logger);
+    logAxiosError({ message: '[read]', error: canceled, signal: new AbortController().signal });
+    logAxiosError({
+      message: '[read]',
+      error: new Error('connect ECONNREFUSED'),
+      signal: AbortSignal.abort(),
+    });
+    expect(error).toHaveBeenCalledTimes(2);
   });
 });

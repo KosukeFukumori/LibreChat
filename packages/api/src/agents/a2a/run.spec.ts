@@ -15,6 +15,7 @@ import type { A2AServer, Script } from './server.helper';
 import type { A2AFileHost } from './files';
 import { hasRevisedA2AAnswer, getA2ARunContext } from './run';
 import { startA2AServer, text } from './server.helper';
+import { setPluginHookSource } from '../hooks/source';
 import { createA2AFileHost } from './files';
 import { resolveA2ATools } from './context';
 import { createRun } from '../run';
@@ -281,6 +282,30 @@ describe('A2A run', () => {
     expect(sent).toHaveLength(2);
     expect(sent[1].taskId).toEqual(expect.any(String));
     expect(sent[1].contextId).toBe(getA2ARunContext(first.run)?.contextId);
+  });
+
+  it('delivers the pending remote answer but refuses another question after hiding', async () => {
+    const replies: string[] = [];
+    const server = await serve((script) => {
+      replies.push(script.said);
+      return script.status(TaskState.TASK_STATE_INPUT_REQUIRED, 'Which colour?');
+    });
+    const harness = { server, conversationId: 'conversation-hidden-question' };
+    const first = await build(harness);
+    await first.start();
+    const payload = first.run.getInterrupt()?.payload;
+    if (payload?.type !== 'ask_user_question') throw new Error('Expected a question');
+    const second = await build(harness, {
+      appConfig: { ...configure(harness), includedTools: ['calculator'] },
+      a2aTurn: undefined,
+      sessionStartSource: 'resume',
+      resumeAction: { payload },
+    });
+    await expect(second.resume('Blue')).rejects.toMatchObject({
+      code: ErrorTypes.A2A_QUESTION_UNSUPPORTED,
+    });
+    expect(replies).toContain('Blue');
+    expect(second.run.getInterrupt()).toBeFalsy();
   });
 
   it('shows a corrected draft before it asks about it', async () => {
@@ -994,6 +1019,18 @@ describe('A2A run', () => {
       } finally {
         debug.mockRestore();
       }
+    });
+
+    it('asks no plugin whether the remote agent should go on', async () => {
+      const register = jest.fn(() => 0);
+      setPluginHookSource({ register, hasHooks: () => true });
+      try {
+        await build({ server: await serve(answering()) });
+      } finally {
+        setPluginHookSource(undefined);
+      }
+      expect(register).toHaveBeenCalledTimes(1);
+      expect(register).toHaveBeenCalledWith(expect.objectContaining({ canContinue: false }));
     });
 
     it('refuses a compaction, a caller with tools, and a run without a prepared turn', async () => {

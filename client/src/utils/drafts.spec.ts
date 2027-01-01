@@ -21,7 +21,9 @@ import {
   isNewConversationDraftId,
   isTabLive,
   publishTabAttachmentIds,
+  collectDraftedAttachmentIds,
   collectLiveAttachmentIds,
+  removeDraftFile,
   removeTabAttachmentPresence,
   migrateFilesDraft,
   migrateTextDraft,
@@ -285,6 +287,18 @@ describe('clearComposerDrafts', () => {
   });
 });
 
+describe('removeDraftFile', () => {
+  it('takes a canceled upload out of every draft and leaves the rest', () => {
+    setFilesDraft('one', { fileIds: ['canceled', 'kept'], pendingPastes: {} });
+    setFilesDraft('two', { fileIds: [], pastedTextIds: ['canceled'], pendingPastes: {} });
+    setFilesDraft('three', { fileIds: ['other'], pendingPastes: {} });
+    removeDraftFile('canceled');
+    expect(getFilesDraft('one').fileIds).toEqual(['kept']);
+    expect(getFilesDraft('three').fileIds).toEqual(['other']);
+    expect(collectDraftedAttachmentIds()).toEqual(new Set(['kept', 'other']));
+  });
+});
+
 describe('pending paste encoding', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -322,6 +336,28 @@ describe('browser tab ownership of unsaved-chat drafts', () => {
   it('returns a stable id per tab session', () => {
     const first = getBrowserTabId();
     expect(first).toBe(getBrowserTabId());
+  });
+
+  it('recognizes its own attachments when session storage refuses writes', () => {
+    const write = Storage.prototype.setItem;
+    const blocked = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (this === sessionStorage) {
+        throw new DOMException('Full', 'QuotaExceededError');
+      }
+      write.call(this, key, value);
+    });
+
+    setFilesDraft(Constants.NEW_CONVO, { fileIds: ['file-1'], pendingPastes: {} });
+    const draft = getFilesDraft(Constants.NEW_CONVO);
+    expect(isFilesDraftOwnedByThisTab(draft)).toBe(true);
+    expect(getBrowserTabId()).toBe(draft.tabId);
+    blocked.mockRestore();
+    expect(getBrowserTabId()).toBe(draft.tabId);
+    expect(sessionStorage.getItem('librechat-tab-session')).toBe(draft.tabId);
   });
 
   it('still attributes a tab when session storage is unusable', () => {
@@ -374,6 +410,64 @@ describe('browser tab ownership of unsaved-chat drafts', () => {
     withNavigationType('back_forward', () => {
       expect(getBrowserTabId()).toBe('kept-through-history');
     });
+  });
+
+  it('leaves a live tab its attachments when Duplicate Tab reports back_forward', () => {
+    const original = 'active-original';
+    sessionStorage.setItem('librechat-tab-session', original);
+    markTabLive(original);
+    withNavigationType('back_forward', () => {
+      expect(
+        isFilesDraftOwnedByThisTab({ fileIds: ['note'], pendingPastes: {}, tabId: original }),
+      ).toBe(false);
+    });
+  });
+
+  it.each([
+    ['navigate', false],
+    ['back_forward', true],
+  ] as const)('checks a parked tab’s attachment claim on %s', (type, owns) => {
+    const original = getBrowserTabId();
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    const origin = jest
+      .spyOn(performance, 'timeOrigin', 'get')
+      .mockReturnValue(performance.timeOrigin + performance.now() + 1);
+    try {
+      jest.isolateModules(() => {
+        const drafts = jest.requireActual<typeof import('./drafts')>('./drafts');
+        withNavigationType(type, () => {
+          expect(
+            drafts.isFilesDraftOwnedByThisTab({
+              fileIds: ['note'],
+              pendingPastes: {},
+              tabId: original,
+            }),
+          ).toBe(owns);
+        });
+      });
+    } finally {
+      origin.mockRestore();
+    }
+  });
+
+  it('keeps the cached document’s draft when a full store refuses the handoff', () => {
+    const original = getBrowserTabId();
+    const write = Storage.prototype.setItem;
+    const blocked = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (this === localStorage) throw new DOMException('Full', 'QuotaExceededError');
+      write.call(this, key, value);
+    });
+    try {
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+      expect(getBrowserTabId()).toBe(original);
+    } finally {
+      blocked.mockRestore();
+    }
   });
 
   it('still mints an id when the browser has no randomUUID', () => {

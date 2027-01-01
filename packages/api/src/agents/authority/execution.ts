@@ -12,6 +12,7 @@ import {
   normalizeMCPToolKey,
   stripServerNamePrefix,
   buildServerNameAliases,
+  isActionTool,
   isUnclearGrantItem,
   createGrantItemReader,
 } from 'librechat-data-provider';
@@ -79,6 +80,8 @@ export interface RunGrantExecution<Identity extends RunGrantIdentity = Scheduled
   /** Trusted admission provenance retained through credential/session preparation. */
   readonly manual?: boolean;
   readonly enrolled: boolean;
+  /** No tool is loaded: the owner chose none, so a call that would be refused is never made. */
+  readonly bare?: boolean;
   /** Why the grant, as read when this run was admitted, no longer covers a server. */
   readonly lapsed?: (serverName: string) => 'consent_revoked' | 'consent_expired' | undefined;
   /** The grant snapshot fenced at admission, when the caller requires a live revision. */
@@ -350,6 +353,8 @@ export interface RunGrantExecutionDeps<Identity extends RunGrantIdentity = Sched
 }
 
 export interface RunGrantExecutionOptions {
+  /** The run uses nothing of the grant, as its owner chose for what it is about. */
+  bare?: boolean;
   /**
    * The user the run acts for, as the host that places the run holds it: the user the request
    * authenticated, or the owner a readiness check loaded. Each tool call is held to it. A run
@@ -441,7 +446,11 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
     stage: RunGrantExecution['stage'],
     options: RunGrantExecutionOptions = {},
   ): Promise<RunGrantExecution<Identity> | undefined> {
-    const snapshot = await deps.storage.readRunGrant(identity);
+    const read = async () => {
+      const stored = await deps.storage.readRunGrant(identity);
+      return stored && options.bare === true ? { ...stored, enrollment: null } : stored;
+    };
+    const snapshot = await read();
     const revision = options.requiredConfigRevision;
     if (revision != null) requireCurrentGrant(identity, revision, snapshot);
     if (snapshot?.compatible === false) throw new RunGrantPolicyError('binding_mismatch', '');
@@ -451,6 +460,9 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
       throw new RunGrantPolicyError('binding_mismatch', '');
     }
     const enrolled = snapshot.enrollment != null;
+    const bare =
+      options.bare === true ||
+      (!enrolled && snapshot.bare === true && (await deps.requiresGrant?.(identity)) === true);
     if (enrolled && options.legacy === true) throw new RunGrantPolicyError('binding_mismatch', '');
     const capturedIdentity = Object.freeze({ ...identity });
     const principal = options.principal && Object.freeze({ ...options.principal });
@@ -533,7 +545,7 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
     /** The key to load an item by, or none where that key is another tool's now, or nobody's. */
     const keyOf = (item: string): string[] => {
       const key = grantItemKey(item);
-      return key === item || means(key, item) ? [key] : [];
+      return key === item || (!isActionTool(key) && means(key, item)) ? [key] : [];
     };
     /**
      * The other keys an agent may have an allowed tool by: one held apart from its server, and
@@ -542,9 +554,13 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
     const spelled = (item: string): string[] => {
       const held = readItem(item);
       if (!deps.singles || (held.kind !== 'mcp' && held.kind !== 'server')) return [];
-      if (grantItemKey(item) === item) return [normalizeMCPToolKey(item, [held.server])];
+      const key = grantItemKey(item);
+      if (key === item) {
+        const normalized = normalizeMCPToolKey(item, [held.server]);
+        return isActionTool(normalized) ? [] : [normalized];
+      }
       const raw = held.kind === 'mcp' ? `${held.tool}${Constants.mcp_delimiter}${held.server}` : '';
-      return [raw, grantItemKey(item)].filter((key) => means(key, item));
+      return [raw, key].filter((spelling) => !isActionTool(spelling) && means(spelling, item));
     };
     const otherKeys = new Map(
       [...others].map(([agentId, items]) => [agentId, new Set([...items].flatMap(spelled))]),
@@ -617,6 +633,8 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
      * alone loads where anything on that server is listed.
      */
     const loads = (agentId: string, toolKey: string): boolean => {
+      // The tool loader treats an Action key as an Action even if it contains the MCP delimiter.
+      if (isActionTool(toolKey)) return deps.coversTools !== true || allows(agentId, toolKey);
       if (!toolKey.includes(Constants.mcp_delimiter))
         return (
           deps.coversTools !== true || !isRunGrantToolItem(toolKey) || allows(agentId, toolKey)
@@ -663,10 +681,7 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
       if (enrolled) return;
       if (fenced) throw new RunGrantPolicyError('binding_mismatch', '');
       // No allow decision cached.
-      const observed = await waitUntilDeadline(
-        deps.storage.readRunGrant(capturedIdentity),
-        deadline,
-      );
+      const observed = await waitUntilDeadline(read(), deadline);
       if (!observed.settled) throw new RunGrantPolicyError('dependency_unavailable', '');
       if (
         !observed.value ||
@@ -723,6 +738,7 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
       stage,
       ...(manual && { manual: true }),
       enrolled,
+      ...(bare && { bare }),
       lapsed: (serverName: string) => {
         const grant = snapshot.enrollment;
         if (!grant) return undefined;
@@ -768,7 +784,7 @@ export function createRunGrantExecution<Identity extends RunGrantIdentity = Sche
           )
         )
           withhold();
-        return enrolled || deps.scoped === true
+        return enrolled || deps.scoped === true || bare
           ? [
               ...new Set(
                 toolKeys.flatMap((key) => (loads(agentId, key) ? [key] : singles(agentId, key))),

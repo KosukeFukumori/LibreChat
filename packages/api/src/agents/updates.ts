@@ -63,10 +63,12 @@ import { agentUpdateSchema, omitUnchangedSubagents } from './validation';
 import { getRequestAgentAuthorization } from './access';
 import { normalizeToolResourceFiles } from './orphans';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { isAdminToolAllowed } from '~/tools/filter';
 import { validateHandoffReferences } from './specs';
 import { applyAgentInferenceInput } from './input';
 import { applySdkAgentBindingWrite } from './sdk';
 import { retainAgentMCPGrants } from './grants';
+import { findPluginProblem } from './plugins';
 import { checkAgentContent } from './content';
 import { replaceEdgeSourceId } from './edges';
 
@@ -105,6 +107,7 @@ export interface UpdateAgentDeps
   extends Pick<
     CreateAgentDeps,
     | 'getFiles'
+    | 'checkPlugins'
     | 'getCachedTools'
     | 'resolveConfigServers'
     | 'filterAuthorizedTools'
@@ -118,6 +121,7 @@ export interface UpdateAgentDeps
     updateData: Record<string, unknown>,
     options: {
       updatingUserId: string;
+      snapshotIfMissing?: boolean;
       expectedMCPAccess: { names: string[]; updatedAt?: Date };
       /** Set when the write changes tools: the stored list must still equal the one read. */
       expectedTools?: string[];
@@ -134,6 +138,8 @@ export interface UpdateAgentDeps
 }
 
 export interface UpdateAgentContext {
+  /** Save also records changes made outside the editor, such as attached files. */
+  editorSave?: boolean;
   user: InstructionsPromptAccessUser;
   config?: AppConfig;
   /** Forwarded to the linked-prompt check so its role lookup reuses the request cache. */
@@ -429,6 +435,17 @@ async function runUpdateAgent(
     return { ok: false, error: subagentError };
   }
 
+  const pluginProblem = await findPluginProblem(updateData.plugins, {
+    user,
+    config,
+    check: deps.checkPlugins,
+    previous: existingAgent.plugins,
+    author: existingAgent.author ?? user.id,
+  });
+  if (pluginProblem) {
+    return { ok: false, error: { code: pluginProblem } };
+  }
+
   convertOcrToContextInPlace(updateData);
   applyAgentInferenceInput(updateData, existingAgent, config);
 
@@ -490,9 +507,9 @@ async function runUpdateAgent(
     const attachedDomains = getAttachedActionDomainKeys(existingAgent.actions);
     updateData.tools = updateData.tools.filter(
       (tool) =>
-        !isActionTool(tool) ||
         existingToolSet.has(tool) ||
-        isActionToolForAttachedDomain(tool, attachedDomains),
+        (isAdminToolAllowed(tool, config) &&
+          (!isActionTool(tool) || isActionToolForAttachedDomain(tool, attachedDomains))),
     );
   }
 
@@ -502,6 +519,9 @@ async function runUpdateAgent(
     delete updateData.code_environment_id;
     updateData.$unset = { code_environment_id: 1 };
   }
+  if (validatedData.recursion_limit === null) {
+    updateData.$unset = { ...updateData.$unset, recursion_limit: 1 };
+  }
   if (updateData.git_identity === null) {
     delete updateData.git_identity;
     updateData.$unset = { ...updateData.$unset, git_identity: 1 };
@@ -509,9 +529,10 @@ async function runUpdateAgent(
   const write = applyInstructionsPromptUnset(updateData);
 
   const saved =
-    Object.keys(write).length > 0
+    ctx.editorSave || Object.keys(write).length > 0
       ? await deps.updateAgent({ id }, write, {
           updatingUserId: user.id,
+          ...(ctx.editorSave && { snapshotIfMissing: true }),
           expectedMCPAccess: {
             names: existingAgent.mcpServerNames ?? [],
             updatedAt: existingAgent.updatedAt,

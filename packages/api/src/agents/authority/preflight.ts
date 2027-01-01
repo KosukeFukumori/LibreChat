@@ -11,7 +11,6 @@ import {
   stripServerNamePrefix,
 } from 'librechat-data-provider';
 import type {
-  RunGrant,
   RunGrantIdentity,
   ScheduleMCPStatus,
   ScheduleMCPOutcome,
@@ -26,6 +25,7 @@ import type {
 import type { UpstreamTokenProvider, UpstreamTokenProviderResolver } from '~/mcp/oauth/obo';
 import type { RunGrantExecution, RunGrantExecutionFactory } from './execution';
 import type { ServerKeyReader } from '~/agents/credentials/server';
+import type { PendingGrant, PreflightGrant } from './contract';
 import type { CheckAccessParams } from '~/middleware/access';
 import type { MCPToolsSnapshot } from '~/mcp/connection';
 import type { GetAppConfigOptions } from '~/app/service';
@@ -79,9 +79,9 @@ export interface PreflightOptions<Identity extends RunGrantIdentity = ScheduledM
   manual?: boolean;
   /**
    * A grant that is not stored yet, handed over: readiness then covers the MCP tools it
-   * allows, as for a stored grant, and the grant it replaces is not consulted.
+   * allows, as for a stored grant, without taking permissions from the grant it replaces.
    */
-  grant?: Pick<RunGrant<Identity>, 'consents' | 'everything' | 'tools'>;
+  grant?: PreflightGrant<Identity>;
 }
 
 /** Resolves with every server ready, or with nothing to make ready. Throws `PreflightError`. */
@@ -131,7 +131,7 @@ export interface PreflightCredentials<Identity extends RunGrantIdentity = Schedu
     identity: Identity,
     stage: RunGrantExecution['stage'],
     signal: AbortSignal | undefined,
-    options: { manual: boolean; principal?: ExecutionPrincipal },
+    options: { manual: boolean; principal?: ExecutionPrincipal; pending?: PendingGrant<Identity> },
   ) => void;
 }
 
@@ -300,19 +300,20 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
     const listed = new Map(
       (options.grant?.tools ?? []).map(({ agentId: owner, tools }) => [owner, new Set(tools)]),
     );
-    const grants: RunGrantExecution<Identity>['grants'] | undefined = execution?.enrolled
-      ? execution.grants
-      : pending &&
-        ((owner, server, tool) =>
-          options.grant?.everything === true ||
-          pending.get(server)?.get(owner)?.has(tool) === true ||
-          listedMCPKeys(server, tool).some((key) => listed.get(owner)?.has(key) === true) ||
-          // Asked for the server as a whole, as a run is: it is needed for any tool named there.
-          (tool === Constants.mcp_all &&
-            listedSingles(
-              listed.get(owner) ?? [],
-              `${Constants.mcp_all}${Constants.mcp_delimiter}${server}`,
-            ).length > 0));
+    const grants: RunGrantExecution<Identity>['grants'] | undefined =
+      execution?.enrolled || execution?.bare
+        ? execution.grants
+        : pending &&
+          ((owner, server, tool) =>
+            options.grant?.everything === true ||
+            pending.get(server)?.get(owner)?.has(tool) === true ||
+            listedMCPKeys(server, tool).some((key) => listed.get(owner)?.has(key) === true) ||
+            // Asked for the server as a whole, as a run is: it is needed for any tool named there.
+            (tool === Constants.mcp_all &&
+              listedSingles(
+                listed.get(owner) ?? [],
+                `${Constants.mcp_all}${Constants.mcp_delimiter}${server}`,
+              ).length > 0));
     // A run under a grant needs the permission only for the MCP tools the grant allows, so
     // it is held to it below, once the tools the owner left out are set aside.
     if (!permitted && !grants) refuse();
@@ -521,10 +522,12 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
     ): ScheduleMCPOutcome[] => {
       if (error instanceof ScheduledMCPBearerError || error instanceof RunGrantPolicyError)
         return error.outcomes;
-      const { status, detail } = mcpFailure({ error, reauth });
-      return outcomesForOwners(server, status, owners).map((outcome) =>
-        detail != null ? { ...outcome, detail } : outcome,
-      );
+      const { status, detail, signedOut } = mcpFailure({ error, reauth });
+      return outcomesForOwners(server, status, owners).map((outcome) => ({
+        ...outcome,
+        ...(detail != null && { detail }),
+        ...(signedOut && { signedOut }),
+      }));
     };
     const isReady = (outcomes: ScheduleMCPOutcome[]) =>
       outcomes.every((outcome) => outcome.status === 'ready');
@@ -543,6 +546,12 @@ export function createPreflight<Identity extends RunGrantIdentity = ScheduledMCP
             credentials.attach?.(context, identity, options.stage ?? 'invoke', signal, {
               manual: options.manual === true,
               principal: actingPrincipal(user),
+              ...(options.stage === 'activation' &&
+                options.grant &&
+                'scheduleRevision' in options.grant &&
+                (options.grant.scheduleRevision === 0 || options.grant.replaces) && {
+                  pending: options.grant,
+                }),
             });
           try {
             throwIfAborted();

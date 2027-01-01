@@ -23,6 +23,7 @@ import {
 import type {
   CompactionSemanticIndex,
   SubagentTaskConfig,
+  KeepArtifactsConfig,
   SubagentConfig,
   AgentInputs,
 } from '@librechat/agents';
@@ -31,12 +32,13 @@ import type { AppConfig, ConfigOverrideLayer, IUser } from '@librechat/data-sche
 import type { BaseMessage } from '@langchain/core/messages';
 import type { ModelBoundChatModelCallback } from '~/middleware/modelBoundContent';
 import type { OpenAIConfiguration, AzureOptions } from '~/types';
+import { createRun, getRunDiscoveredTools, isAskUserQuestionAdminDisabled } from '~/agents/run';
 import { clearToolApprovalHooks, registerToolApprovalHook } from '~/agents/hitl/hooks';
-import { createRun, isAskUserQuestionAdminDisabled } from '~/agents/run';
 import { executionFixture } from '~/agents/authority/execution.helper';
 import { SUBSCRIBE_TOOL_DESCRIPTIONS } from '~/agents/events/names';
 import { initializeOpenAI } from '~/endpoints/openai/initialize';
 import { getProviderConfig } from '~/endpoints/config/providers';
+import { getAgentCheckpointer } from '~/agents/checkpointer';
 import { createSecretRebindingGuard } from '~/app/rebinding';
 import { getOpenAIConfig } from '~/endpoints/openai/config';
 import { createEnvReferencePolicy } from '~/app/allowlist';
@@ -4607,6 +4609,187 @@ describe('where a credential in `summarization.parameters` is sent', () => {
       expect(handle.mock.calls[0][0].headers['x-amz-security-token']).toBe('summary-session');
     });
 
+    it('uses the summary bearer token without requiring unused static Bedrock keys', async () => {
+      const handle = jest
+        .spyOn(NodeHttp2Handler.prototype, 'handle')
+        .mockRejectedValue(new Error('offline'));
+      await send('bedrock', awsDefaults, endpoints, {
+        bedrockBearerToken: '${SUMMARY_KEY}',
+        bedrockApiKey: '${UNUSED_ID}',
+        bedrockApiSecret: '${UNUSED_SECRET}',
+      });
+      expect(handle.mock.calls[0][0].headers.Authorization).toBe('Bearer summary-value');
+    });
+
+    it('requires a Bedrock profile variable only when using the default credential chain', async () => {
+      const handle = jest
+        .spyOn(NodeHttp2Handler.prototype, 'handle')
+        .mockRejectedValue(new Error('offline'));
+      const parameters = { profile: '${UNSET}' };
+      const env = {
+        ...awsDefaults,
+        BEDROCK_AWS_ACCESS_KEY_ID: 'server-id',
+        BEDROCK_AWS_SECRET_ACCESS_KEY: 'server-secret',
+      };
+      await send('bedrock', env, endpoints, parameters);
+      expect(handle.mock.calls[0][0].headers.authorization).toMatch(/Credential=server-id\//);
+      const { input } = await send(
+        'bedrock',
+        { ...awsDefaults, BEDROCK_AWS_BEARER_TOKEN: 'user_provided' },
+        endpoints,
+        parameters,
+      );
+      expect(input.summarizationEnabled).toBe(false);
+    });
+
+    it('ignores an unset OpenAI URL for a native Anthropic custom endpoint', async () => {
+      const { requests } = await send(
+        'Gateway',
+        {},
+        custom({ provider: EModelEndpoint.anthropic }),
+        {
+          baseURL: '${UNUSED}',
+        },
+      );
+      expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+    });
+
+    it('ignores an unset Azure client path when the model selects Responses', async () => {
+      const { requests } = await summarize({
+        ...none,
+        env: {
+          AZURE_API_KEY: 'server-key',
+          AZURE_OPENAI_API_INSTANCE_NAME: 'server-instance',
+          AZURE_OPENAI_API_DEPLOYMENT_NAME: 'server-deployment',
+          AZURE_OPENAI_API_VERSION: '2024-10-21',
+        },
+        agent: onGateway('anthropic', 'anthropic'),
+        summarization: {
+          provider: 'azureOpenAI',
+          model: 'gpt-6-astra',
+          parameters: { streaming: false, azureOpenAIBasePath: '${UNUSED}' },
+        },
+      });
+      expect(requests.map(({ pathname }) => pathname)).toEqual(['/openai/v1/responses']);
+    });
+
+    it('uses the Azure summary variables for the request address, version and key', async () => {
+      const env = {
+        AZURE_API_KEY: 'server-key',
+        AZURE_OPENAI_API_INSTANCE_NAME: 'server-instance',
+        AZURE_OPENAI_API_DEPLOYMENT_NAME: 'server-deployment',
+        AZURE_OPENAI_API_VERSION: '2024-10-21',
+        SUMMARY_INSTANCE: 'summary-instance',
+        SUMMARY_DEPLOYMENT: 'west',
+        SUMMARY_VERSION: '2025-04-01-preview',
+      };
+      const { requests } = await send('azureOpenAI', env, endpoints, {
+        azureOpenAIApiKey: '${SUMMARY_KEY}',
+        azureOpenAIApiInstanceName: '${SUMMARY_INSTANCE}',
+        azureOpenAIApiDeploymentName: '${SUMMARY_DEPLOYMENT}',
+        azureOpenAIApiVersion: '${SUMMARY_VERSION}',
+      });
+      const { origin, pathname, search, headers } = requests[0];
+      expect(origin).toBe('https://summary-instance.openai.azure.com');
+      expect(pathname).toBe('/openai/deployments/west/chat/completions');
+      expect(search).toBe('?api-version=2025-04-01-preview');
+      expect(headers.get('api-key')).toBe('summary-value');
+    });
+
+    const azureServer = {
+      AZURE_API_KEY: 'server-key',
+      AZURE_OPENAI_API_INSTANCE_NAME: 'server-instance',
+      AZURE_OPENAI_API_DEPLOYMENT_NAME: 'west',
+      AZURE_OPENAI_API_VERSION: '2024-10-21',
+    };
+    const deployments = `${GATEWAY}/openai/deployments`;
+
+    it.each<[string, Record<string, string>, Record<string, string>, string]>([
+      ['a fixed URL', { baseURL: `${deployments}/west` }, {}, deployments],
+      [
+        'a URL with reserved templates',
+        {
+          baseURL:
+            'https://${INSTANCE_NAME}.openai.azure.com/openai/deployments/${DEPLOYMENT_NAME}',
+        },
+        {},
+        'https://server-instance.openai.azure.com/openai/deployments',
+      ],
+      ['a base path', { azureOpenAIBasePath: deployments }, {}, deployments],
+      ["the SDK's base path variable", {}, { AZURE_OPENAI_BASE_PATH: deployments }, deployments],
+    ])('ignores an unset Azure instance name beside %s', async (_label, address, env, expected) => {
+      const { requests } = await send('azureOpenAI', { ...azureServer, ...env }, endpoints, {
+        ...address,
+        azureOpenAIApiInstanceName: '${UNUSED}',
+      });
+      expect(requests.map(({ origin, pathname }) => `${origin}${pathname}`)).toEqual([
+        `${expected}/west/chat/completions`,
+      ]);
+    });
+
+    it('disables Azure summaries when the unset instance name is the address', async () => {
+      const { input, requests } = await send('azureOpenAI', azureServer, endpoints, {
+        azureOpenAIApiInstanceName: '${UNUSED}',
+      });
+      expect(input.summarizationEnabled).toBe(false);
+      expect(requests).toEqual([]);
+    });
+
+    it.each([
+      ['openAI', 'apiKey', '${MISSING}'],
+      ['Gateway', 'apiKey', 'user_provided'],
+      ['azureOpenAI', 'azureOpenAIApiKey', 'prefix-${SUMMARY_KEY}-${MISSING}'],
+      ['bedrock', 'bedrockBearerToken', '${MISSING}'],
+    ])('disables %s summaries when %s is unavailable', async (provider, field, value) => {
+      const { input, requests } = await send(provider, {}, custom(), { [field]: value });
+      expect(input.summarizationEnabled).toBe(false);
+      expect(requests).toEqual([]);
+      const warnings = jest.mocked(logger.warn).mock.calls.flat().join();
+      expect(warnings).toContain(`summarization.parameters.${field}`);
+      expect(warnings).not.toContain('summary-value');
+    });
+
+    it.each(['anthropic', 'bedrock'])(
+      'signs a Bedrock summary for a %s agent with the configured variables',
+      async (endpoint) => {
+        const handle = jest
+          .spyOn(NodeHttp2Handler.prototype, 'handle')
+          .mockRejectedValue(new Error('offline'));
+        const agent =
+          endpoint === 'bedrock'
+            ? makeAgent({
+                provider: endpoint,
+                endpoint,
+                model: 'm',
+                model_parameters: {
+                  model: 'm',
+                  region: 'us-west-2',
+                  credentials: { accessKeyId: 'main-id', secretAccessKey: 'main-secret' },
+                },
+              })
+            : onGateway(endpoint, endpoint);
+        await summarize({
+          agent,
+          env: { ...awsDefaults, SUMMARY_REGION: 'us-west-1' },
+          served: endpoints,
+          configured: endpoints,
+          summarization: {
+            provider: 'Bedrock',
+            parameters: {
+              streaming: false,
+              bedrockApiKey: '${SUMMARY_KEY}',
+              bedrockApiSecret: '${SUMMARY_KEY}',
+              bedrockApiSessionToken: '${SUMMARY_KEY}',
+              region: '${SUMMARY_REGION}',
+            },
+          },
+        });
+        const { headers } = handle.mock.calls[0][0];
+        expect(headers.authorization).toMatch(/Credential=summary-value.*us-west-1/);
+        expect(headers['x-amz-security-token']).toBe('summary-value');
+      },
+    );
+
     it('still uses a key the parameters set when users enter their own', async () => {
       const own = { apiKey: '${SUMMARY_KEY}' };
       const openAI = await send('openAI', { OPENAI_API_KEY: 'user_provided' }, endpoints, own);
@@ -4803,6 +4986,33 @@ describe('where a credential in `summarization.parameters` is sent', () => {
       };
     };
 
+    it.each([false, true])(
+      'uses the Azure key variable for a self-summary with useResponsesApi %s',
+      async (useResponsesApi) => {
+        const { sent } = await send(server, {
+          azureOpenAIApiKey: '${SUMMARY_KEY}',
+          ...(useResponsesApi && { azureOpenAIBasePath: '${UNUSED}' }),
+          useResponsesApi,
+        });
+        expect(sent).toEqual([[expect.any(String), 'summary-value']]);
+      },
+    );
+
+    it('checks a second Azure key only when the selected client reads it', async () => {
+      const keys = { apiKey: '${SUMMARY_KEY}', azureOpenAIApiKey: '${UNSET}' };
+      const responses = await send(server, { ...keys, useResponsesApi: true });
+      expect(responses.sent).toEqual([[expect.any(String), 'summary-value']]);
+      const chat = await send(server, { ...keys, useResponsesApi: false });
+      expect(chat.sent).toEqual([]);
+    });
+
+    it("ignores an unset instance name beside the base path of the agent's own client", async () => {
+      const { sent } = await send(perUserAddress, { azureOpenAIApiInstanceName: '${UNUSED}' });
+      expect(sent).toEqual([
+        [`${USER_GATEWAY}/openai/deployments/user-deployment/chat/completions`, 'user-key'],
+      ]);
+    });
+
     const baseURL = `${SUMMARY}/${DEPLOYMENTS}`;
 
     it.each<[string, Record<string, string>, Parameters<typeof send>[2]]>([
@@ -4920,6 +5130,72 @@ describe('where a credential in `summarization.parameters` is sent', () => {
       });
       return { input, requests };
     };
+
+    it('checks the Bedrock region and host only when building a client', async () => {
+      const handle = jest
+        .spyOn(NodeHttp2Handler.prototype, 'handle')
+        .mockRejectedValue(new Error('offline'));
+      const env = {
+        BEDROCK_AWS_BEARER_TOKEN: 'bedrock-token',
+        BEDROCK_AWS_DEFAULT_REGION: 'eu-west-1',
+      };
+      const parameters = { region: '${UNUSED}', endpointHost: '${UNUSED}' };
+      await send('bedrock', env, { parameters });
+      const { hostname, headers } = handle.mock.calls[0][0];
+      expect(hostname).toBe('bedrock-runtime.eu-west-1.amazonaws.com');
+      expect(headers.Authorization).toBe('Bearer bedrock-token');
+
+      const { input } = await send('bedrock', env, {
+        parameters: { ...parameters, bedrockBearerToken: 'summary-token' },
+      });
+      expect(input.summarizationEnabled).toBe(false);
+    });
+
+    it.each(['bedrock', 'anthropic'])(
+      'ignores unused static credentials with the endpoint bearer token for a %s agent',
+      async (endpoint) => {
+        const handle = jest
+          .spyOn(NodeHttp2Handler.prototype, 'handle')
+          .mockRejectedValue(new Error('offline'));
+        const env = {
+          ANTHROPIC_API_KEY: 'agent-key',
+          BEDROCK_AWS_BEARER_TOKEN: 'bedrock-token',
+          BEDROCK_AWS_DEFAULT_REGION: 'eu-west-1',
+        };
+        const parameters = { bedrockApiSessionToken: '${UNUSED}' };
+        await send(endpoint, env, { provider: 'bedrock', parameters });
+        expect(handle.mock.calls[0][0].headers.Authorization).toBe('Bearer bedrock-token');
+
+        const { input } = await send(endpoint, env, {
+          provider: 'bedrock',
+          parameters: {
+            ...parameters,
+            bedrockApiKey: 'summary-id',
+            bedrockApiSecret: 'summary-secret',
+          },
+        });
+        expect(input.summarizationEnabled).toBe(false);
+      },
+    );
+
+    it.each(['Bearer', 'Other'])(
+      'keeps bearer authentication with an unused summary key for a %s agent',
+      async (endpoint) => {
+        const gateway = native('Bearer', {
+          baseURL: GATEWAY,
+          apiKey: 'static-key',
+          bearerAuth: true,
+        });
+        const { requests } = await send(
+          endpoint,
+          {},
+          { provider: 'Bearer', parameters: { apiKey: '${UNSET}' } },
+          { custom: [gateway, native('Other', { baseURL: OTHER, apiKey: 'other-key' })] },
+        );
+        expect(requests.map(({ origin }) => origin)).toEqual([GATEWAY]);
+        expect(requests[0].headers.get('authorization')).toBe('Bearer static-key');
+      },
+    );
 
     it('uses the client of another endpoint as a whole', async () => {
       const { requests } = await send('Bearer', {}, { provider: 'Other' });
@@ -5840,6 +6116,53 @@ describe('custom-endpoint provider resolution', () => {
     expect(parameters.apiKey).toBe(key);
     expect(parameters.createClient).toBeUndefined();
   });
+
+  it.each([
+    [
+      'native Anthropic custom endpoint',
+      {
+        name: 'Claude Gateway',
+        provider: EModelEndpoint.anthropic as const,
+        baseURL: 'https://gateway.example.com/v1',
+        apiKey: 'gateway-key',
+      },
+      'clientOptions',
+    ],
+    [
+      'OpenAI-compatible endpoint with Anthropic params',
+      {
+        name: 'Claude Compat Gateway',
+        baseURL: 'https://compat.example.com/v1',
+        apiKey: 'compat-key',
+        customParams: { defaultParamsEndpoint: EModelEndpoint.anthropic as const },
+      },
+      'configuration',
+    ],
+  ])(
+    'shapes summary options for the configured model on a %s',
+    async (_label, endpoint, optionsKey) => {
+      const appConfig = makeAppConfig([endpoint]);
+      const agents = await callAndCapture({
+        summarizationConfig: { provider: endpoint.name, model: 'claude-haiku-4-5' },
+        appConfig,
+      });
+      const parameters = (agents[0].summarizationConfig as Record<string, unknown>)
+        .parameters as Record<string, unknown>;
+      const thinking = (parameters.thinking ??
+        (parameters.modelKwargs as Record<string, unknown> | undefined)?.thinking) as
+        | Record<string, unknown>
+        | undefined;
+      const beta = (
+        (parameters[optionsKey] as Record<string, unknown> | undefined)?.defaultHeaders as
+          | Record<string, string>
+          | undefined
+      )?.['anthropic-beta'];
+
+      expect(parameters.maxTokens).toBeLessThanOrEqual(64000);
+      expect(thinking?.type).not.toBe('adaptive');
+      expect(beta ?? '').not.toContain('thinking-binding');
+    },
+  );
 
   it('forwards the primary agent id in custom-endpoint summarization headers', async () => {
     const appConfig = makeAppConfig([
@@ -8149,6 +8472,12 @@ describe('createRun deferred-tool replay (HITL resume)', () => {
   const defNames = (agents: Array<Record<string, unknown>>): string[] =>
     (agents[0].toolDefinitions as Array<{ name: string }>).map((d) => d.name);
 
+  const foundEarlier = {
+    _getType: () => 'tool',
+    name: 'tool_search',
+    content: JSON.stringify({ tools: [{ name: 'deep_tool' }] }),
+  };
+
   it('promotes a replayed discovered tool into toolDefinitions when messages is empty (resume)', async () => {
     const agents = await captureAgents(makeDeferredAgent(), {
       messages: [],
@@ -8184,6 +8513,19 @@ describe('createRun deferred-tool replay (HITL resume)', () => {
     const names = defNames(agents);
     expect(names).toContain('deep_tool'); // replayed
     expect(names).toContain('from_history'); // extracted from messages
+  });
+
+  it.each([
+    ['its history', { messages: [foundEarlier] }],
+    ['an earlier pause', { messages: [], discoveredToolNames: ['deep_tool'] }],
+  ])('keeps a tool known from %s for the next pause', async (_, extra) => {
+    (Run.create as jest.Mock).mockResolvedValueOnce({ getDiscoveredTools: () => ['new_tool'] });
+    const run = await createRun({
+      agents: [makeDeferredAgent()] as never,
+      signal: new AbortController().signal,
+      ...(extra as object),
+    });
+    expect(getRunDiscoveredTools(run)).toEqual(['deep_tool', 'new_tool']);
   });
 
   it('ignores replayed names when the agent has no deferred tools (inert)', async () => {
@@ -8693,6 +9035,111 @@ describe('ask_user_question run wiring', () => {
       'PreToolUse',
     ) === true;
 
+  describe('answering a hidden question', () => {
+    const resumeAction = {
+      payload: { type: ASK, tool_call_id: 'q', question: { question: 'Colour?' } },
+      questionAgentId: 'agent_2',
+    };
+    const resume = {
+      hitlCapable: true,
+      sessionStartSource: 'resume',
+      appConfig: { ...plainAppConfig, filteredTools: [ASK, 'calculator'] },
+      resumeAction,
+    };
+
+    it('restores only the asking agent after handoff, even with another pending call', async () => {
+      const config = await runAndGetConfig(makeAgent(), {
+        ...resume,
+        agents: [makeAgent(), makeAgent({ id: 'agent_2' })],
+        reviewedToolApprovals: { decisions: [{ type: 'approve', tool_call_id: 'calc' }] },
+      });
+      const [parent, owner] = (config.graphConfig as { agents: Record<string, unknown>[] }).agents;
+      expect(parent.graphTools).toBeUndefined();
+      expect(owner.graphTools).toEqual([expect.objectContaining({ name: ASK })]);
+      expect(owner.tools).toEqual([]);
+      expect(getCheckpointer(config)).toBeDefined();
+    });
+
+    it('skips a hidden sibling before approval can pause and replay the answered question', async () => {
+      const config = await runAndGetConfig(makeAgent({ id: 'agent_2' }), {
+        ...resume,
+        appConfig: {
+          ...resume.appConfig,
+          endpoints: { agents: { toolApproval: { enabled: true, ask: ['calculator'] } } },
+        },
+      });
+      const decision = async (toolName: string, toolUseId = 'q') =>
+        (
+          await executeHooks({
+            registry: config.hooks as HookRegistry,
+            input: {
+              hook_event_name: 'PreToolUse',
+              runId: 'mixed',
+              executingAgentId: 'agent_2',
+              toolName,
+              toolInput: {},
+              toolUseId,
+            },
+            matchQuery: toolName,
+          })
+        ).decision;
+      expect(await decision(ASK)).not.toBe('deny');
+      expect(await decision('calculator', 'calc')).toBe('deny');
+      expect(await decision(ASK, 'fresh')).toBe('deny');
+    });
+
+    it('allows an accepted caller function named like a hidden built-in on resume', async () => {
+      const config = await runAndGetConfig(makeAgent(), {
+        ...resume,
+        clientToolNames: new Set(['calculator']),
+      });
+      const result = await executeHooks({
+        registry: config.hooks as HookRegistry,
+        input: {
+          hook_event_name: 'PreToolUse',
+          runId: 'caller',
+          executingAgentId: 'agent_1',
+          toolName: 'calculator',
+          toolInput: {},
+          toolUseId: 'caller_calc',
+        },
+        matchQuery: 'calculator',
+      });
+      expect(result.decision).not.toBe('deny');
+    });
+
+    it('uses the saved call step for a handoff paused before the owner was recorded', async () => {
+      const config = await runAndGetConfig(makeAgent(), {
+        ...resume,
+        agents: [makeAgent(), makeAgent({ id: 'agent_2' })],
+        resumeAction: { payload: resumeAction.payload },
+        sdkResumeState: {
+          steps: [
+            {
+              agentId: 'agent_1',
+              stepDetails: { type: 'tool_calls', tool_calls: [{ id: 'calc' }] },
+            },
+            { agentId: 'agent_2', stepDetails: { type: 'tool_calls', tool_calls: [{ id: 'q' }] } },
+          ],
+        },
+      });
+      const [parent, owner] = (config.graphConfig as { agents: Record<string, unknown>[] }).agents;
+      expect(parent.graphTools).toBeUndefined();
+      expect(owner.graphTools).toEqual([expect.objectContaining({ name: ASK })]);
+    });
+
+    it.each([
+      ['next message', { sessionStartSource: 'user' }],
+      ['no resume support', { hitlCapable: false }],
+      ['request hint only', { resumeAction: undefined, requestBody: { resumeAction } }],
+      ['approval', { resumeAction: { ...resumeAction, payload: { type: 'tool_approval' } } }],
+      ['other input', { resumeAction: { ...resumeAction, payload: { type: 'tool_input' } } }],
+    ])('does not restore the tool for %s', async (_name, extra) => {
+      const config = await runAndGetConfig(makeAgent({ id: 'agent_2' }), { ...resume, ...extra });
+      expect(firstAgent(config).graphTools).toBeUndefined();
+    });
+  });
+
   it('attaches the checkpointer WITHOUT humanInTheLoop when hitlCapable and the ask tool is present (approval disabled)', async () => {
     const config = await runAndGetConfig(makeAgent({ tools: [askToolInstance] }), {
       hitlCapable: true,
@@ -8705,6 +9152,23 @@ describe('ask_user_question run wiring', () => {
     // event-dispatched surfaces, where interrupt() cannot pause the run.
     expect((agent.graphTools as Array<{ name: string }>).map((t) => t.name)).toEqual([ASK]);
     expect((agent.tools as Array<{ name: string }>).map((t) => t.name)).not.toContain(ASK);
+  });
+
+  it.each([
+    [undefined, 4],
+    [{ keep: 2 }, 2],
+    [{ keep: 0 }, undefined],
+  ])('limits viewed pictures alike for the request and the store (%j)', async (viewed, images) => {
+    const config = await runAndGetConfig(makeAgent({ tools: [askToolInstance] }), {
+      hitlCapable: true,
+      appConfig: {
+        ...plainAppConfig,
+        endpoints: { [EModelEndpoint.agents]: { viewedPictures: viewed } },
+      },
+    });
+    const limits = firstAgent(config).keepArtifacts as KeepArtifactsConfig | undefined;
+    expect(limits?.images).toBe(images);
+    expect(jest.mocked(getAgentCheckpointer).mock.lastCall?.[3]).toEqual(limits);
   });
 
   it('detects the tool via toolRegistry / toolDefinitions too', async () => {
@@ -8740,6 +9204,20 @@ describe('ask_user_question run wiring', () => {
     ]);
     expect((agent.toolRegistry as Map<string, unknown>).has(ASK)).toBe(false);
     expect((agent.toolRegistry as Map<string, unknown>).has('other_tool')).toBe(true);
+  });
+
+  it('keeps the tool listed but unavailable for a non-HITL caller with a fixed tool list', async () => {
+    const config = await runAndGetConfig(
+      makeAgent({ toolDispatch: true, toolDefinitions: [{ name: ASK }, { name: 'other_tool' }] }),
+      { hitlCapable: false },
+    );
+    expect(getCheckpointer(config)).toBeUndefined();
+    const agent = firstAgent(config);
+    expect((agent.graphTools as Array<{ name: string }>).map((t) => t.name)).toEqual([ASK]);
+    expect((agent.toolRegistry as Map<string, unknown>).get(ASK)).toEqual({
+      name: ASK,
+      disabled: { reason: 'unavailable' },
+    });
   });
 
   it('does not mutate the caller-owned toolRegistry when stripping (clone-before-mutate)', async () => {
@@ -8859,6 +9337,48 @@ describe('ask_user_question run wiring', () => {
     expect((firstAgent(config).graphTools as Array<{ name: string }>).map((t) => t.name)).toEqual([
       ASK,
     ]);
+  });
+
+  it.each([{}, { includedTools: [], filteredTools: [] }, { filteredTools: ['unknown'] }])(
+    'does not enable approval on resume without a blocking admin filter %j',
+    async (settings) => {
+      await createRun({
+        agents: [makeAgent({ tools: [] })] as never,
+        signal: new AbortController().signal,
+        appConfig: { ...plainAppConfig, ...settings },
+        streaming: true,
+        streamUsage: true,
+        hitlCapable: true,
+        sessionStartSource: 'resume',
+        reviewedToolApprovals: { decisions: [{ tool_call_id: 'call_1', decision: 'approve' }] },
+      });
+      const config = (Run.create as jest.Mock).mock.calls[0][0];
+      expect(getCheckpointer(config)).toBeUndefined();
+      expect(config.humanInTheLoop).toBeUndefined();
+    },
+  );
+
+  it('keeps the checkpointer and HITL wiring on resume when a tool that paused the run is hidden meanwhile', async () => {
+    const filteredConfig = {
+      ...(plainAppConfig as unknown as Record<string, unknown>),
+      filteredTools: [ASK, 'send_message'],
+    } as unknown as AppConfig;
+    await createRun({
+      agents: [makeAgent({ tools: [askToolInstance] })] as never,
+      signal: new AbortController().signal,
+      appConfig: filteredConfig,
+      streaming: true,
+      streamUsage: true,
+      hitlCapable: true,
+      sessionStartSource: 'resume',
+      reviewedToolApprovals: {
+        decisions: [{ tool_call_id: 'call_1', decision: 'approve' }],
+      },
+    });
+    const config = (Run.create as jest.Mock).mock.calls[0][0] as Record<string, unknown>;
+    expect(getCheckpointer(config)).toBeDefined();
+    expect(config.humanInTheLoop).toMatchObject({ enabled: true });
+    expect(firstAgent(config).graphTools).toBeUndefined();
   });
 
   it('composes with the approval policy: both humanInTheLoop and the checkpointer attach', async () => {

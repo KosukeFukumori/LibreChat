@@ -83,6 +83,7 @@ import type { InitializeAgentDbMethods, InitializeAgentParams } from '../initial
 import type { CodeExecutionContext } from '../execution';
 import type { GraphSubagentHostConfig } from '../discovery';
 import { executionFixture, readTool } from '~/agents/authority/execution.helper';
+import { formatFileSearchContext } from '~/files/rag/queued';
 import { getMCPRequestContext } from '~/mcp/request';
 import type { ProjectFileRecord } from '../../projects/resources';
 import { toCanonicalProjectResource } from '../../projects/resources';
@@ -155,6 +156,10 @@ jest.mock('~/files', () => ({
 
 jest.mock('~/prompts', () => ({
   generateArtifactsPrompt: jest.fn(() => null),
+  generateVisualsPrompt: ({ kinds, custom }: { kinds: boolean; custom?: object }) =>
+    [kinds && 'How to draw a visual', custom && 'How to draw one yourself']
+      .filter(Boolean)
+      .join('; ') || undefined,
 }));
 
 jest.mock('../resources', () => ({
@@ -803,6 +808,55 @@ describe('initializeAgent: ChatProject context', () => {
       chatProjectContext: projectContext,
     };
   }
+
+  it.each([
+    ['an agent whose owner has not chosen', undefined, true, true],
+    ['an agent whose owner turned it on', true, true, true],
+    ['an agent whose owner turned it off', false, true, false],
+    ['a run whose answers are shown without drawings', true, false, false],
+  ])('tells %s how to draw a visual as it should', async (_, visuals, visualsAvailable, told) => {
+    const { agent, req, res, loadTools, db } = createMocks();
+    agent.visuals = visuals;
+    const result = await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        visualsAvailable,
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([Providers.OPENAI]),
+      },
+      db,
+    );
+    expect((result.additional_instructions ?? '').includes('How to draw a visual')).toBe(told);
+  });
+
+  it.each([
+    ['an agent whose owner has not chosen', undefined, true, true],
+    ['an agent whose owner turned it off', false, true, false],
+    ['a run without a place for them', true, false, false],
+  ])('tells %s how to draw visuals of its own as it should', async (_, own, isOffered, told) => {
+    const { agent, req, res, loadTools, db } = createMocks();
+    agent.custom_visuals = own;
+    const limits = { maxCharacters: 24_000, maxPerAnswer: 2, maxHeight: 800, silentMs: 3_000 };
+    const result = await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        visualsAvailable: false,
+        customVisuals: isOffered ? { ...limits, url: 'https://a.example.com/v' } : undefined,
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([Providers.OPENAI]),
+      },
+      db,
+    );
+    const text = result.additional_instructions ?? '';
+    expect(text.includes('How to draw one yourself')).toBe(told);
+    expect(text).not.toContain('How to draw a visual');
+  });
 
   /** Inline snapshot recorded on upstream/dev d316b5cf9, where the run context was one string. */
   it('builds the system prompt fields exactly as upstream without stableContext', async () => {
@@ -7042,8 +7096,7 @@ describe('initializeAgent — authorized run file snapshots', () => {
     loadTools.mockResolvedValue({
       toolDefinitions: [{ name: Tools.file_search }],
       dynamicToolContextMap: {
-        [Tools.file_search]:
-          '- Note: Semantic search is available through the file_search tool but no files are currently loaded. Request the user to upload documents to search through.',
+        [Tools.file_search]: formatFileSearchContext([], new Set()),
       },
     });
     const pptx = inputFile({
@@ -7067,7 +7120,7 @@ describe('initializeAgent — authorized run file snapshots', () => {
 
     expect(result.provisionState?.vectorDBFiles.map((entry) => entry.file_id)).toEqual(['pptx-1']);
     expect(result.dynamicToolContextMap?.[Tools.file_search]).toBe(
-      '- Note: Use the file_search tool to find relevant information within:\n\t- deck.pptx (just attached by user)',
+      '- Note: Use the file_search tool to find relevant information within:\n\t- deck.pptx (attached by user)',
     );
   });
 
@@ -9493,6 +9546,68 @@ describe('snapshot destination admission invariants', () => {
   });
 });
 
+describe('initializeAgent: servers of the plugins a person has', () => {
+  const every = `${Constants.mcp_all}${Constants.mcp_delimiter}kit-docs`;
+  async function run(
+    change: (agent: Agent) => void,
+    prepare?: (mocks: ReturnType<typeof createMocks>) => Promise<unknown> | void,
+  ) {
+    const mocks = createMocks();
+    const { agent, req, res, loadTools, db } = mocks;
+    change(agent);
+    loadTools.mockResolvedValue({ toolDefinitions: [] });
+    await prepare?.(mocks);
+    await initializeAgent(
+      {
+        req,
+        res,
+        agent,
+        loadTools,
+        pluginServers: ['kit-docs'],
+        endpointOption: { endpoint: EModelEndpoint.agents },
+        allowedProviders: new Set([agent.provider]),
+        isInitialAgent: true,
+      },
+      db,
+    );
+    return loadTools.mock.calls.map(([call]) => call);
+  }
+
+  it('are added beside the tools of the agent, to be found by search', async () => {
+    const [call, ...others] = await run((agent) => (agent.tools = ['read_mcp_own']));
+    expect(others).toEqual([]);
+    expect(call.tools).toEqual(['read_mcp_own', every]);
+    expect(call.tool_options).toEqual({ [every]: { defer_loading: true } });
+  });
+
+  it('leave a selection the agent has of such a server as it is', async () => {
+    const [call] = await run((agent) => (agent.tools = ['read_mcp_kit-docs']));
+    expect(call.tools).toEqual(['read_mcp_kit-docs']);
+    expect(call.tool_options).toBeUndefined();
+  });
+
+  it('never keep the agent from its own tools', async () => {
+    const calls = await run(
+      (agent) => (agent.tools = ['read_mcp_own']),
+      ({ loadTools }) => {
+        loadTools.mockRejectedValueOnce(new Error('the server is away'));
+      },
+    );
+    expect(calls.map(({ tools }) => tools)).toEqual([['read_mcp_own', every], ['read_mcp_own']]);
+  });
+
+  it('stay out of a run whose owner allowed certain tools', async () => {
+    const [call] = await run(
+      (agent) => Object.assign(agent, { id: 'root', tools: ['query_mcp_warehouse'] }),
+      async ({ req, res }) => {
+        const fixture = await executionFixture('invoke', readTool, undefined, { offered: [] });
+        await fixture.factory.attach(getMCPRequestContext(req, res)!, fixture.identity, 'invoke');
+      },
+    );
+    expect(call.tools).toEqual(['query_mcp_warehouse']);
+  });
+});
+
 describe("initializeAgent: under a schedule's grant", () => {
   const selected = [
     'query_mcp_warehouse',
@@ -10456,6 +10571,9 @@ describe('initializeAgent — artifact_tools marker', () => {
       v1?: boolean;
       create?: boolean;
       isRoleDown?: boolean;
+      /** The agent runs code, and may share files with its subagents. */
+      code?: boolean;
+      shareFiles?: boolean;
       tool_options?: Agent['tool_options'];
     } = {},
   ) {
@@ -10472,6 +10590,13 @@ describe('initializeAgent — artifact_tools marker', () => {
       db.getRoleByName = jest.fn().mockRejectedValue(new Error('down'));
     }
     agent.tools = [AgentCapabilities.artifact_tools];
+    if (options.code) {
+      agent.tools.push(AgentCapabilities.execute_code);
+    }
+    if (options.shareFiles) {
+      agent.subagents = { enabled: true, shareFiles: true };
+      req.config = { endpoints: { agents: { fileSharing: { enabled: true } } } } as never;
+    }
     agent.tool_options = options.tool_options;
     if (options.v1 !== false) {
       agent.artifacts = 'enabled' as never;
@@ -10494,6 +10619,7 @@ describe('initializeAgent — artifact_tools marker', () => {
         endpointOption: { endpoint: EModelEndpoint.agents },
         allowedProviders: new Set([Providers.OPENAI]),
         isInitialAgent: true,
+        codeEnvAvailable: options.code,
       },
       db,
     );
@@ -10558,6 +10684,16 @@ describe('initializeAgent — artifact_tools marker', () => {
     const { tools } = await initialize(true, { create: false });
     expect(tools.has('create_artifact')).toBe(false);
     expect(tools.has('update_artifact')).toBe(true);
+  });
+
+  it('offers files of the sandbox to an agent that has one of its own', async () => {
+    const offered = async (options: { code?: boolean; shareFiles?: boolean }) => {
+      const { tools } = await initialize(true, options);
+      return JSON.stringify(tools.get('update_artifact')).includes('from_workspace');
+    };
+    expect(await offered({ code: true })).toBe(true);
+    expect(await offered({})).toBe(false);
+    expect(await offered({ code: true, shareFiles: true })).toBe(false);
   });
 
   it('applies the options of the marker, but never opens the tools to code', async () => {

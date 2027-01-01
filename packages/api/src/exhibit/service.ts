@@ -36,6 +36,7 @@ import type {
   TStartupConfig,
   TArtifactError,
   TArtifactEntry,
+  TArtifactExposure,
   TArtifactList,
   TArtifactView,
   TArtifactLive,
@@ -56,6 +57,7 @@ import type { GrantPermission } from '~/agents/host/own';
 import type { ArtifactBuilder } from './builder';
 import type { ArtifactNotes } from './notes';
 import type { ArtifactStore } from './store';
+import type { ChatArtifacts } from './chat';
 import type { PublicLinks } from './public';
 import type { ReportInput } from './report';
 import { assertArtifactAllowed, assertArtifactSourcesAllowed } from './filter';
@@ -152,7 +154,8 @@ export interface ArtifactServiceDeps {
   store: Pick<ArtifactStore, 'createReserver' | 'read'>;
   check: CheckArtifactAccess;
   builder: ArtifactBuilder;
-  links: Pick<PublicLinks, 'among'>;
+  links: Pick<PublicLinks, 'among' | 'enabled'>;
+  chats: Pick<ChatArtifacts, 'waiting'>;
   /** Tells who manages artifacts: they may archive and delete one without a grant on it. */
   hasCapability: HasCapabilityFn;
   grantPermission: GrantPermission;
@@ -168,6 +171,11 @@ export interface ArtifactService {
     input: CreateInput,
     call?: ArtifactCall,
   ) => Outcome<ArtifactChange>;
+  /** What this same call has created before, or undefined if it has not. */
+  findMade: (
+    caller: ArtifactCaller,
+    call: ArtifactCall,
+  ) => Promise<ArtifactOutcome<ArtifactChange> | undefined>;
   /**
    * Makes an artifact of the caller's own from one version of one they may view. Nothing else
    * comes along: no grants, public link, labels, other versions or reports.
@@ -182,6 +190,7 @@ export interface ArtifactService {
   ) => Outcome<ArtifactChange>;
   get: (caller: ArtifactCaller, id: string) => Outcome<TArtifactView>;
   update: (caller: ArtifactCaller, id: string, input: UpdateInput) => Outcome<TArtifact>;
+  exposure: (caller: ArtifactCaller, id: string) => Outcome<TArtifactExposure>;
   archive: (caller: ArtifactCaller, id: string, archived: boolean) => Outcome<TArtifact>;
   remove: (caller: ArtifactCaller, id: string) => Outcome<null>;
   publish: (
@@ -484,7 +493,7 @@ export function createArtifactService(deps: ArtifactServiceDeps): ArtifactServic
   const manages = (user: CapabilityUser): Promise<boolean> =>
     deps.hasCapability(user, SystemCapabilities.MANAGE_ARTIFACTS);
 
-  async function list({ user, config }: ArtifactCaller, input: ListInput): Promise<TArtifactList> {
+  async function list({ user }: ArtifactCaller, input: ListInput): Promise<TArtifactList> {
     const { scope, withOwners, withLinks, ...page } = input;
     const principals = await db.getUserPrincipals({
       userId: user.id,
@@ -510,7 +519,7 @@ export function createArtifactService(deps: ArtifactServiceDeps): ArtifactServic
       const shareable = artifacts.filter(
         ({ _id }) => ((known.get(_id.toString()) ?? 0) & PermissionBits.SHARE) !== 0,
       );
-      return deps.links.among(config, shareable);
+      return deps.links.among(shareable);
     };
     const [permissions, names, publicIds, linked] = await Promise.all([
       rights,
@@ -590,12 +599,9 @@ export function createArtifactService(deps: ArtifactServiceDeps): ArtifactServic
     const texts = [description, call?.origin.reason, calls, ...places];
     assertArtifactAllowed(caller.config.filters, { names: [title], texts, files });
     /** Looked up first only where making it again is expensive. */
-    const done =
-      kind === 'react' && call?.key !== undefined
-        ? await db.findCreatedArtifact(caller.user.id, call.key)
-        : null;
+    const done = kind === 'react' && call ? await findMade(caller, call) : undefined;
     if (done) {
-      return reopen(caller, done);
+      return done;
     }
     const made = {
       ...rest,
@@ -603,6 +609,14 @@ export function createArtifactService(deps: ArtifactServiceDeps): ArtifactServic
       ...(isLive && { live: { calls: calls ?? NO_ARTIFACT_CALLS, links: findLinks(files) } }),
     };
     return (await hasRoom(caller, call?.key)) ? make(caller, made, call) : fail('artifact_limit');
+  }
+
+  async function findMade(
+    caller: ArtifactCaller,
+    { key }: ArtifactCall,
+  ): ReturnType<ArtifactService['findMade']> {
+    const done = key === undefined ? null : await db.findCreatedArtifact(caller.user.id, key);
+    return done ? reopen(caller, done) : undefined;
   }
 
   async function hasRoom(caller: ArtifactCaller, key?: string): Promise<boolean> {
@@ -839,6 +853,26 @@ export function createArtifactService(deps: ArtifactServiceDeps): ArtifactServic
     return updated.ok
       ? { ok: true, value: toArtifact(updated.value, permissions) }
       : failed(updated.error, permissions);
+  }
+
+  async function exposure(caller: ArtifactCaller, id: string): Outcome<TArtifactExposure> {
+    const opened = await authorize(caller, id, 'archive');
+    if (!opened.ok) {
+      return opened;
+    }
+    const { artifact, permissions } = opened.value;
+    if (!deps.links.enabled()) {
+      return { ok: true, value: { waiting: 'no' } };
+    }
+    /** A manager without a share grant may restore, but cannot learn who has a link. */
+    if (!(permissions & PermissionBits.SHARE)) {
+      return { ok: true, value: { waiting: 'maybe' } };
+    }
+    const [links, chat] = await Promise.all([
+      deps.links.among([artifact]),
+      deps.chats.waiting(artifact, caller.config),
+    ]);
+    return { ok: true, value: { waiting: links.has(id) ? 'yes' : chat } };
   }
 
   async function archive(
@@ -1151,6 +1185,7 @@ export function createArtifactService(deps: ArtifactServiceDeps): ArtifactServic
     copy,
     label,
     create,
+    findMade,
     update,
     remove,
     report,
@@ -1158,6 +1193,7 @@ export function createArtifactService(deps: ArtifactServiceDeps): ArtifactServic
     findMarkup,
     notes: createArtifactNotes({ db, check }),
     findReport,
+    exposure,
     archive,
     publish,
     getFile,

@@ -13,7 +13,9 @@ import {
   type ChannelInboundAgent,
   type ChannelInboundFileDependencies,
 } from './inboundFiles';
+import { DocumentServiceError } from '~/files/upload/errors';
 import { createValidPdf } from '~/files/encode/pdf.fixture';
+import * as parser from '~/files/pdf-process';
 
 const PNG_BYTES = Buffer.from(
   '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
@@ -264,6 +266,24 @@ describe('createChannelInboundFileService', () => {
       skipped: { externalFileId: 'F01', filename: 'broken.pdf', reason: 'invalid_content' },
     });
 
+    const late = jest
+      .spyOn(parser, 'parsePdfInProcess')
+      .mockRejectedValue(new DocumentServiceError('BUSY'));
+    const unchecked = createValidPdf(2);
+    for (const provider of [Providers.ANTHROPIC, Providers.OPENAI, Providers.GOOGLE]) {
+      const passed = await makeDeps({
+        agent: { id: 'agent-1', provider, model: 'claude-sonnet-4-5' },
+      }).service.ingest(
+        makeRun(),
+        makeRef({ filename: 'late.pdf', mediaType: 'application/pdf', bytes: unchecked.length }),
+        Buffer.from(unchecked),
+      );
+      expect(passed.status).toBe('ingested');
+      expect(late).toHaveBeenCalledTimes(1);
+      late.mockClear();
+    }
+    late.mockRestore();
+
     const azureChat = makeDeps({
       agent: {
         id: 'agent-1',
@@ -342,6 +362,18 @@ describe('createChannelInboundFileService', () => {
     const formatted = formatInlineSlackFile('big.txt', 'text/plain', 'a'.repeat(40_000));
     expect(formatted).toContain('[Truncated after 32000 characters]');
     expect(formatted.length).toBeLessThan(33_000);
+  });
+
+  it('ends a cut text at a whole word', () => {
+    const start = 'word '.repeat(6_399);
+    const formatted = formatInlineSlackFile('big.txt', 'text/plain', `${start}boundary and more`);
+    expect(formatted).toContain(`${start.trimEnd()}\n[Truncated after 32000 characters]`);
+  });
+
+  it('does not cut an emoji in half', () => {
+    const start = 'a'.repeat(31_999);
+    const formatted = formatInlineSlackFile('big.txt', 'text/plain', `${start}\u{1F600} more`);
+    expect(formatted).toContain(`${start}\n[Truncated after 32000 characters]`);
   });
 
   it('deletes the stored blob when creating the file metadata record fails and exposes cleanup for lost writes', async () => {

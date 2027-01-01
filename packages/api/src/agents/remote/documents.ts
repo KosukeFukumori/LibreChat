@@ -1,5 +1,5 @@
-import { logger } from '@librechat/data-schemas';
 import { randomUUID, createHash } from 'node:crypto';
+import { isFileDeleting, logger } from '@librechat/data-schemas';
 import {
   EModelEndpoint,
   paramEndpoints,
@@ -13,7 +13,7 @@ import type { Providers } from '@librechat/agents';
 import type { DocumentInputFile, DocumentRecipient } from '~/files/encode/document';
 import type { InternalContentPart, InternalMessage } from '../responses/service';
 import type { DocumentBlock, ServerRequest, StrategyFunctions } from '~/types';
-import type { ResponseFileCipherFactory } from './fileCipher';
+import type { OwnerTextFactory } from '~/protection/private/owner';
 import type { InputItem } from '../responses/types';
 import {
   encodeAndFormatDocuments,
@@ -30,6 +30,7 @@ import {
   isAttachmentObjectNotFoundError,
 } from '~/files/encode/utils';
 import {
+  uncheckedPdf,
   FileInputError,
   MAX_REMOTE_DOCUMENT_BYTES,
   parseRemoteDocumentUrl,
@@ -44,6 +45,7 @@ import { DocumentPageLimitError, limitRequestPages } from '~/files/encode/pages'
 import { filterFilesByEndpointRuntimeConfig } from '~/files/filter';
 import { runGuardedEncode } from '~/files/encode/memoryGuard';
 import { convertInputToMessages } from '../responses/service';
+import { DocumentServiceError } from '~/files/upload/errors';
 import { configuredRequestBudget } from '~/utils/timeouts';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { resolveVision } from '~/endpoints/vision';
@@ -56,7 +58,7 @@ export type AdmittedFileSize = { bytes: number; type?: string };
 export interface FileInputHost {
   req: ServerRequest;
   signal?: AbortSignal;
-  getFileCipher?: ResponseFileCipherFactory;
+  getOwnerText?: OwnerTextFactory;
   documentDigests?: Map<object, string>;
   /** Receives the files of function results that this request leaves out. */
   leftOut?: Set<object>;
@@ -437,7 +439,11 @@ async function admitFiles(
   const files = submitted.map((value) => {
     if (typeof value !== 'string') return value;
     const file = byId.get(value);
-    if (!file || (file.expiredAt && new Date(file.expiredAt).getTime() <= Date.now()))
+    if (
+      !file ||
+      isFileDeleting(file) ||
+      (file.expiredAt && new Date(file.expiredAt).getTime() <= Date.now())
+    )
       throw new FileInputError('File not found.', 404);
     if (!Number.isSafeInteger(file.bytes) || file.bytes <= 0) {
       throw new FileInputError('Stored file has no valid size.');
@@ -546,6 +552,7 @@ async function admitFiles(
     } catch (error) {
       if (host.signal?.aborted) throw new FileInputError('Document request cancelled.');
       if (isAttachmentObjectNotFoundError(error)) throw new FileInputError('File not found.', 404);
+      if (error instanceof DocumentServiceError) throw uncheckedPdf();
       if (error instanceof DocumentValidationError) {
         throw new FileInputError(
           'The document content or size is invalid for the configured provider.',
@@ -632,7 +639,8 @@ function leftOutReason(error: unknown, signal?: AbortSignal): string | undefined
   if (signal?.aborted) return;
   if (isAgentAttachmentLimitError(error))
     return 'The files exceed the configured attachment limit.';
-  if (error instanceof FileInputError && error.status < 500) return error.message;
+  if (!(error instanceof FileInputError)) return;
+  if (error.status < 500 || error.code === 'file_check_unavailable') return error.message;
 }
 
 /**

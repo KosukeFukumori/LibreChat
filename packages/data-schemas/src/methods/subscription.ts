@@ -9,11 +9,12 @@ import type {
 } from 'librechat-data-provider';
 import type { SubscriptionRecord } from '~/models/subscription';
 import type { DuplicateKeyError } from './triggerRun';
-import { SUBSCRIPTION_SLOT_INDEX, createAgentEventSubscriptionModel } from '~/models/subscription';
+import { createAgentEventSubscriptionModel } from '~/models/subscription';
 import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
 import { createAgentEventConnectionModel } from '~/models/connection';
 import { createAgentEventWatchModel } from '~/models/watch';
 import { createChannelIndexGate } from './channelIndexes';
+import { duplicateKeyFields } from '~/utils/duplicateKey';
 import { runAsSystem } from '~/config/tenantContext';
 import { unchangedRunGrant } from './runGrant';
 import { endWaitingRuns } from './waitingRuns';
@@ -81,9 +82,15 @@ export type Subscriptions = {
    * The subscription the `subscribe` tool's watches run under for this owner, agent and
    * connection: the one it made before, whatever the owner did with it since, or `draft`
    * stored as it. 'limit' when the owner may hold no more subscriptions. The draft's `cap` is
-   * applied to one the owner never edited, and only ever lowers one they did.
+   * applied to one the owner never edited, and only ever lowers one they did. A `grant` is
+   * stored with one that is made now, and never with one that was there.
    */
-  adopt: (owner: string, draft: SubscriptionDraft, max: number) => Promise<Subscription | 'limit'>;
+  adopt: (
+    owner: string,
+    draft: SubscriptionDraft,
+    max: number,
+    grant?: RunGrant<SubscriptionIdentity>,
+  ) => Promise<Subscription | 'limit'>;
   /**
    * A subscription by id, or `null` when there is none. With an owner, only that owner's.
    */
@@ -305,15 +312,8 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
       try {
         return await insert(owner, draft, slot, grant);
       } catch (error) {
-        const conflict = error as DuplicateKeyError;
-        if (conflict?.code !== DUPLICATE_KEY) throw error;
-        // DocumentDB can omit keyPattern. Retry only this index, not an unrelated duplicate.
-        const duplicate =
-          conflict.keyPattern != null
-            ? conflict.keyPattern.slot === 1
-            : /\bindex:\s+(\S+)/.exec(conflict.errmsg || conflict.message || '')?.[1] ===
-              SUBSCRIPTION_SLOT_INDEX;
-        if (!duplicate) throw error;
+        // Retry only this index, not an unrelated duplicate.
+        if (!duplicateKeyFields(error)?.includes('slot')) throw error;
       }
     }
     return 'limit';
@@ -323,6 +323,7 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     owner: string,
     draft: SubscriptionDraft,
     max: number,
+    grant?: RunGrant<SubscriptionIdentity>,
   ): Promise<Subscription | 'limit'> {
     const made = {
       user: owner,
@@ -331,7 +332,7 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
       madeBy: 'agent' as const,
     };
     const held = async (): Promise<Subscription | null> => {
-      const row = await Model.findOne(made).lean<SubscriptionRecord>();
+      const row = await Model.findOne(made).read('primary').lean<SubscriptionRecord>();
       if (row == null) return null;
       const wanted = draft.cap?.perHour;
       const current = row.cap?.perHour;
@@ -352,7 +353,8 @@ export function createSubscriptions(mongoose: typeof import('mongoose')): Subscr
     const existing = await held();
     if (existing != null) return existing;
     try {
-      return await createWithSlot(owner, { ...draft, madeBy: 'agent' }, max);
+      const result = await createWithSlot(owner, { ...draft, madeBy: 'agent' }, max, grant);
+      return result === 'limit' ? ((await held()) ?? 'limit') : result;
     } catch (error) {
       if ((error as DuplicateKeyError)?.code !== DUPLICATE_KEY) throw error;
       // Another call made it first.

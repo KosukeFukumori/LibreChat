@@ -1,4 +1,4 @@
-import { Providers } from '@librechat/agents';
+import { Providers, StepTypes } from '@librechat/agents';
 import type { PostToolBatchHookInput } from '@librechat/agents';
 import type { GenerateLabelPayload } from '../runtime';
 import type { LooseContentPart } from '../wiring';
@@ -63,6 +63,178 @@ describe('createActivityLabelWiring', () => {
     ]);
     /** And the label part landed at the tail with the claimed index. */
     expect(parts[2]).toMatchObject({ type: 'activity_label', pending: false });
+  });
+
+  describe('a batch with calls the reviewer decided', () => {
+    const LONG = 'Use the March report instead. '.repeat(10);
+    type Entry = PostToolBatchHookInput['entries'][number];
+    const entry = (id: string, extra: Partial<Entry>): Entry => ({
+      toolName: 'delete_file',
+      toolInput: { path: id },
+      toolUseId: id,
+      status: 'success',
+      ...extra,
+    });
+    /** A comment comes back as the tool's output, a rejection as its error. */
+    const commented = entry('commented', { toolOutput: LONG });
+    const rejected = entry('rejected', { status: 'error', error: 'Blocked: Not this account' });
+    const edited = entry('edited', { toolInput: { path: 'b.txt' }, toolOutput: 'deleted b.txt' });
+    const failed = entry('failed', { status: 'error', error: 'disk full' });
+    const decisions = [
+      { tool_call_id: 'commented', decision: 'respond' as const },
+      { tool_call_id: 'rejected', decision: 'reject' as const },
+      { tool_call_id: 'edited', decision: 'edit' as const },
+      { tool_call_id: 'failed', decision: 'approve' as const },
+    ];
+
+    async function label(
+      entries: Entry[],
+      options: Partial<Parameters<typeof createActivityLabelWiring>[0]> = {},
+      seeded: LooseContentPart[] = [],
+    ) {
+      const parts: Array<LooseContentPart | null | undefined> = [...seeded];
+      const payloads: GenerateLabelPayload[] = [];
+      const estimates: string[] = [];
+      const { hook } = createActivityLabelWiring({
+        getContentParts: () => parts,
+        bumpIndexOffset: jest.fn(),
+        emitLabelEvent: jest.fn(async () => undefined),
+        trackPendingFill: jest.fn(),
+        resolveLLM: jest.fn(),
+        decisions,
+        generateLabel: async (payload) => {
+          payloads.push(payload);
+          payload.deferUsage((estimate) => {
+            estimates.push(estimate?.().promptText ?? '');
+          });
+          return 'Label';
+        },
+        ...options,
+      });
+      await hook(
+        { hook_event_name: 'PostToolBatch', runId: 'r', entries },
+        new AbortController().signal,
+      );
+      await flushDetached();
+      const outcomes = payloads[0]?.entries.map(({ status, error, toolOutput }) => ({
+        status,
+        error,
+        toolOutput,
+      }));
+      return { outcomes, prompt: estimates[0], status: parts[parts.length - 1]?.status };
+    }
+
+    it('tells the model which of them did not run, and leaves the rest as they are', async () => {
+      const { outcomes, status } = await label([commented, rejected, edited, failed]);
+      expect(outcomes).toEqual([
+        {
+          status: 'success',
+          toolOutput: `NOT EXECUTED, nothing was done. The user answered instead: ${LONG}`,
+        },
+        {
+          status: 'success',
+          toolOutput:
+            'NOT EXECUTED, nothing was done. The user rejected this call: Blocked: Not this account',
+        },
+        { status: 'success', toolOutput: 'deleted b.txt' },
+        { status: 'error', error: 'disk full' },
+      ]);
+      expect(status).toBe('partial');
+    });
+
+    it('does not count a rejection as a failure of the tool', async () => {
+      expect((await label([rejected])).status).toBe('ok');
+    });
+
+    it('says it once, inside the length limit, in the prompt whose cost is counted', async () => {
+      const { prompt } = await label([commented, edited], { charLimit: 100 });
+      const line = prompt.split('\n').find((text) => text.includes('NOT EXECUTED')) ?? '';
+      expect(line).toMatch(/^- delete_file\(.*\) → NOT EXECUTED, .*instead: Use the March report/);
+      expect(line.split('→ ')[1]).toHaveLength(101);
+      expect(prompt).toContain('- delete_file({"path":"b.txt"}) → deleted b.txt');
+    });
+
+    it('knows a call decided at an earlier pause from its stored part', async () => {
+      const stored = (id: string, decision: string): LooseContentPart => ({
+        type: 'tool_call',
+        tool_call: { id, approval: { decision } },
+      });
+      const { outcomes } = await label([commented, edited], { decisions: [] }, [
+        stored('commented', 'respond'),
+        stored('edited', 'edit'),
+      ]);
+      expect(outcomes?.[0].toolOutput).toMatch(/^NOT EXECUTED/);
+      expect(outcomes?.[1].toolOutput).toBe('deleted b.txt');
+    });
+
+    it('keeps decisions on the reviewed calls when a later step reuses their ids', async () => {
+      const parts: LooseContentPart[] = [
+        { type: 'tool_call', tool_call: { id: 'missing', approval: { decision: 'reject' } } },
+        { type: 'tool_call', tool_call: { id: 'old', approval: { decision: 'reject' } } },
+        { type: 'tool_call', tool_call: { id: 'call_0' } },
+        { type: 'tool_call', tool_call: { id: 'call_1', approval: { decision: 'respond' } } },
+      ];
+      const outputs: unknown[][] = [];
+      const { hook } = createActivityLabelWiring({
+        getContentParts: () => parts,
+        bumpIndexOffset: jest.fn(),
+        emitLabelEvent: async () => undefined,
+        trackPendingFill: jest.fn(),
+        resolveLLM: jest.fn(),
+        steps: [
+          {
+            type: StepTypes.TOOL_CALLS,
+            id: 'previous',
+            index: 0,
+            stepDetails: {
+              type: StepTypes.TOOL_CALLS,
+              tool_calls: [{ id: 'old', name: 'weather', args: {} }],
+            },
+          },
+        ],
+        decisions: [
+          { tool_call_id: 'call_0', decision: 'reject' },
+          { tool_call_id: '', decision: 'respond' },
+        ],
+        generateLabel: async ({ entries }) => {
+          outputs.push(entries.map((call) => call.toolOutput));
+          return 'Label';
+        },
+      });
+      const run = async (entries: Entry[]) => {
+        await hook({ ...batchInput(), entries }, new AbortController().signal);
+        await flushDetached();
+      };
+      await run([
+        { ...rejected, toolUseId: 'call_0', toolName: 'weather', stepId: 'a' },
+        entry('call_1', { toolOutput: 'skip' }),
+        entry('old', { stepId: 'c', toolOutput: 'sunny' }),
+      ]);
+      parts.push({ type: 'tool_call', tool_call: { id: 'call_0' } });
+      await run([
+        entry('call_0', { toolName: 'calculator', stepId: 'b', toolOutput: '4' }),
+        entry('call_1', { toolOutput: 'done' }),
+        entry('', { toolOutput: 'anonymous' }),
+        entry('missing', { stepId: 'd', toolOutput: 'ok' }),
+      ]);
+      expect(outputs).toEqual([
+        [
+          expect.stringContaining('user rejected'),
+          expect.stringContaining('user answered'),
+          'sunny',
+        ],
+        ['4', 'done', 'anonymous', 'ok'],
+      ]);
+    });
+
+    it.each([undefined, []])('changes nothing without a decision (%j)', async (none) => {
+      const { outcomes, status } = await label([commented, rejected], { decisions: none });
+      expect(outcomes).toEqual([
+        { status: 'success', toolOutput: LONG },
+        { status: 'error', error: 'Blocked: Not this account' },
+      ]);
+      expect(status).toBe('partial');
+    });
   });
 
   it('threads committed labels across batches and seeds from resumed parts', async () => {

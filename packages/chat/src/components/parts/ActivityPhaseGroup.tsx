@@ -12,6 +12,11 @@ import {
   LIVE_REASONING_HOLD_MS,
 } from './phase/activity';
 import {
+  RecoveredContext,
+  DisclosureReportContext,
+  GeneratedToolLabelContext,
+} from '../../react/parts/disclosure';
+import {
   FoldRail,
   RailGlyph,
   useFoldPath,
@@ -19,23 +24,36 @@ import {
   revealFoldHeader,
   FoldHeaderContext,
 } from './rail';
-import { DisclosureReportContext, GeneratedToolLabelContext } from '../../react/parts/disclosure';
-import { NAV_CLEARANCE, FOLD_RAIL_CLASSES, ROW_GLYPH_SLOT, TOOL_ROW_CLASSES } from './rows';
+import {
+  FOLD_ARROW,
+  NAV_CLEARANCE,
+  FOLD_RAIL_CLASSES,
+  ROW_GLYPH_SLOT,
+  TOOL_ROW_CLASSES,
+} from './rows';
+import {
+  getToolMeta,
+  getOutcomeStatus,
+  isSpanFailed,
+  summarizeSpan,
+} from '../../core/parts/outcome';
 import { scheduleMessageContentLayoutReconcile } from '../../react/messages/messageLayout';
 import { FailedRevealContext, FailedRevealPill, useFailedRevealTrigger } from './reveal';
-import { getOutcomeStatus, isSpanFailed, summarizeSpan } from '../../core/parts/outcome';
 import useExpandCollapse, { EXPAND_TRANSITION } from './useExpandCollapse';
 import useLazyCollapseBody from '../../react/parts/useLazyCollapseBody';
 import { getActivityLabelText } from '../../core/parts/activityLabels';
 import { MessageSurfaceContext } from '../../react/messages/surface';
 import useThrottledValue from '../../react/parts/useThrottledValue';
+import { isToolCompleted, isLivePausedAsk } from './group/paused';
 import { useToolProgress } from '../../react/stream/progress';
 import { describeProgress } from '../../core/parts/progress';
+import { useLiveAskPauses } from '../../react/parts/ask';
 import PhaseMarker, { PhaseGlyph } from './phase/Marker';
 import { useKeptFocus } from '../../react/parts/memory';
 import { mapAttachments } from '../../core/attachments';
 import { useMessagePartsHost } from '../../react/host';
 import useServerIcons from '../../react/parts/icons';
+import useToolLabels from '../../react/parts/labels';
 import StackedToolIcons from './StackedToolIcons';
 import PackageLivePhaseHeader from './phase/Live';
 import { HeaderActionSlotContext } from './slot';
@@ -45,7 +63,7 @@ import SearchVerticals from './verticals';
 import PhaseLabel from './PhaseLabel';
 import { DoubtCount } from './rating';
 import { useFoldParts } from './fold';
-import { QuietNote } from './note';
+import { Fix } from './Fix';
 
 type ActivityPhasePart = Extract<StoredContentPart, { type: ContentTypes.ACTIVITY_LABEL }> & {
   activity_label_type?: 'phase';
@@ -75,6 +93,14 @@ function schedulePostPaint(callback: () => void): () => void {
   };
 }
 
+/** How many calls of a span were stopped, in words. */
+const nameStopped = (localize: ReturnType<typeof useLocalize>, count: number): string =>
+  count > 0
+    ? localize(count === 1 ? 'com_ui_one_action_cancelled' : 'com_ui_n_actions_cancelled', {
+        0: String(count),
+      })
+    : '';
+
 /** Glyphs a span header shows: up to this many, of which at most `SPAN_SITES`
  *  are the sites a web search read. */
 const SPAN_ICONS = 4;
@@ -98,9 +124,10 @@ function SpanGlyph({
 }): React.JSX.Element {
   const { names: mcpServerNames, icons: mcpIconMap } = useServerIcons();
   const iconNames = useMemo(() => getSpanIconNames(parts), [parts]);
+  const recovered = useContext(RecoveredContext);
   const outcome = useMemo(
-    () => summarizeSpan(parts, mapAttachments(attachments ?? [])),
-    [parts, attachments],
+    () => summarizeSpan(parts, mapAttachments(attachments ?? []), recovered),
+    [parts, attachments, recovered],
   );
   const sourceDomains = useMemo(() => getSourceDomains(attachments, SPAN_SITES), [attachments]);
   if (iconNames.length === 0 && outcome.failed === 0 && outcome.cancelled === 0) {
@@ -158,20 +185,40 @@ function LivePhaseHeader({
   const language = useLanguage();
   const host = useMessagePartsHost();
   const { names: mcpServerNames, icons: mcpIconMap } = useServerIcons();
+  const findLabel = useToolLabels();
   const attachmentsById = useMemo(() => mapAttachments(attachments ?? []), [attachments]);
+  const recovered = useContext(RecoveredContext);
   const activity = useMemo(
-    () => getLiveActivity(parts, localize, mcpServerNames, attachmentsById, expanded),
-    [parts, localize, mcpServerNames, attachmentsById, expanded],
+    () =>
+      getLiveActivity(
+        parts,
+        localize,
+        mcpServerNames,
+        attachmentsById,
+        expanded,
+        findLabel,
+        recovered,
+      ),
+    [parts, localize, mcpServerNames, attachmentsById, expanded, findLabel, recovered],
   );
   /** A code card names its sandbox startup from events outside the content
    *  array. The row reads the same signal for its newest call, so the span
    *  never has to unfold for the card to say it. */
   const sandboxStarting = host.useSandboxStarting(activity.pendingToolCallId ?? '');
   const showSandboxStartup = sandboxStarting && activity.pendingToolCallId != null;
-  const text = showSandboxStartup ? localize('com_ui_sandbox_starting') : activity.text;
+  const pauses = useLiveAskPauses();
+  const asking =
+    pauses != null &&
+    parts.some((part) => {
+      if (part?.type !== ContentTypes.TOOL_CALL) return false;
+      const meta = getToolMeta(part, attachmentsById);
+      return meta != null && !isToolCompleted(meta, part) && isLivePausedAsk(meta, part, pauses);
+    });
+  const current = showSandboxStartup ? localize('com_ui_sandbox_starting') : activity.text;
+  const text = asking ? localize('com_ui_asking') : current;
   /** Startup describes this call, not the repeated tool. Throttle its text
    *  and suppressed count together so neither can paint with the old value. */
-  const comboCount = showSandboxStartup ? 1 : activity.comboCount;
+  const comboCount = asking || showSandboxStartup ? 1 : activity.comboCount;
   const { source, isBackgroundTaskCheck } = activity;
   /** The row that shows it is folded away, so the line that stands for it does. */
   const { messageId } = host.useMessage();
@@ -202,20 +249,15 @@ function LivePhaseHeader({
   let combo = '';
   if (painted.comboCount > 1) {
     combo = painted.isBackgroundTaskCheck
-      ? `· ${localize('com_ui_background_tasks_n_checks', { 0: String(painted.comboCount) })}`
+      ? localize('com_ui_background_tasks_n_checks', { 0: String(painted.comboCount) })
       : `×${painted.comboCount}`;
   }
   const failedNote =
     failed > 0
       ? localize('com_ui_n_of_n_actions_failed', { 0: String(failed), 1: String(total) })
       : '';
-  const cancelledNote =
-    cancelled > 0
-      ? localize(cancelled === 1 ? 'com_ui_one_action_cancelled' : 'com_ui_n_actions_cancelled', {
-          0: String(cancelled),
-        })
-      : '';
-  const detail = [failedNote, cancelledNote].filter(Boolean).join(' · ');
+  const cancelledNote = nameStopped(localize, cancelled);
+  const detail = [failedNote, cancelledNote].filter(Boolean).join(', ');
 
   /** Announcements have their own identity, apart from the ticker's. A line
    *  is spoken once, when it is left and therefore complete; an outcome is
@@ -329,7 +371,7 @@ export default function ActivityPhaseGroup({
   /** Only a phase in which every call failed reads as failed in its header.
    *  A partial phase contains a mixture of outcomes; the count beside it and the failed
    *  rows inside say what went wrong without restyling the title. */
-  const allFailed = labelPart.status === 'failed';
+  const recovered = useContext(RecoveredContext);
   const localize = useLocalize();
   const outcomeParts = spanParts ?? liveParts;
   const attachmentsById = useMemo(() => mapAttachments(attachments ?? []), [attachments]);
@@ -338,18 +380,33 @@ export default function ActivityPhaseGroup({
    *  line read, so the three can never disagree about the count. */
   const {
     failed: failedCount,
+    cancelled: cancelledCount,
     empty: emptyCount,
     doubtful: doubtfulCount,
+    notRun: notRunCount,
     total: toolCount,
   } = useMemo(
     () =>
       outcomeParts == null
-        ? { failed: 0, empty: 0, doubtful: 0, total: 0 }
-        : summarizeSpan(outcomeParts, attachmentsById),
-    [outcomeParts, attachmentsById],
+        ? { failed: 0, cancelled: 0, empty: 0, doubtful: 0, notRun: 0, total: 0 }
+        : summarizeSpan(outcomeParts, attachmentsById, recovered),
+    [outcomeParts, attachmentsById, recovered],
   );
+  // A server verdict still wins for failures that the recorded output cannot express.
+  const recoveredAttempt =
+    recovered.size > 0 &&
+    outcomeParts?.some(
+      (part) =>
+        part?.type === ContentTypes.TOOL_CALL &&
+        part.tool_call?.id != null &&
+        recovered.has(part.tool_call.id),
+    );
+  const allFailed = labelPart.status === 'failed' && !recoveredAttempt;
+  const cancelledNote = nameStopped(localize, cancelledCount);
   const emptyNote =
     emptyCount > 0 ? localize('com_ui_n_actions_empty', { 0: String(emptyCount) }) : '';
+  const notRunNote =
+    notRunCount > 0 ? localize('com_ui_n_actions_not_run', { 0: String(notRunCount) }) : '';
   const doubtLabel =
     doubtfulCount > 0 ? localize('com_ui_rating_look_label', { 0: String(doubtfulCount) }) : '';
 
@@ -360,6 +417,7 @@ export default function ActivityPhaseGroup({
     toolCount === 1 && !outcomeParts?.some((part) => part?.type === ContentTypes.THINK);
 
   const partialMarkerFallback =
+    !recoveredAttempt &&
     labelPart.status === 'partial' &&
     (!hasContent || failedCount === 0 || isSpanFailed(failedCount, toolCount));
 
@@ -604,7 +662,7 @@ export default function ActivityPhaseGroup({
           isExpanded && messageSurface,
         )}
       >
-        <div className="relative flex items-center gap-2 overflow-hidden pe-6">
+        <div className="relative flex items-center gap-2 overflow-hidden pe-6 max-md:flex-wrap max-md:gap-y-1">
           <button
             type="button"
             /** `ring-inset` is not decoration: the clip above is permanent (the
@@ -614,7 +672,7 @@ export default function ActivityPhaseGroup({
              *  supplies it today; stating it here keeps the requirement with
              *  the element that depends on it. */
             className={cn(
-              'text-text-secondary hover:text-text-primary focus-visible:ring-focus-subtle flex h-auto min-h-7 min-w-0 flex-1 items-center justify-start gap-2 rounded-none bg-transparent p-0 py-1 text-start font-medium hover:bg-transparent focus-visible:ring-2 focus-visible:ring-offset-0 focus-visible:outline-none focus-visible:ring-inset',
+              'group/disclosure text-text-secondary hover:text-text-primary focus-visible:ring-focus-subtle flex h-auto min-h-7 min-w-0 flex-1 items-center justify-start gap-2 rounded-lg bg-transparent p-0 py-1 text-start font-medium hover:bg-transparent focus-visible:ring-2 focus-visible:ring-offset-0 focus-visible:outline-none focus-visible:ring-inset',
               /** The open card's title: the one semibold line in the fold, so the
                *  rows under it read as its contents. Its colour does not change. */
               isExpanded && 'font-semibold',
@@ -629,7 +687,11 @@ export default function ActivityPhaseGroup({
              *  the previous line, and `sr-only` text still counts toward a
              *  button's computed name. */
             aria-label={
-              showLiveHeader ? undefined : [label, emptyNote, doubtLabel].filter(Boolean).join(', ')
+              showLiveHeader
+                ? undefined
+                : [label, cancelledNote, emptyNote, notRunNote, doubtLabel]
+                    .filter(Boolean)
+                    .join(', ')
             }
             /** Unresolved ids are skipped, so one list covers a row with no
              *  multiplier, no outcome note and no doubt as well as a row with all. */
@@ -662,12 +724,17 @@ export default function ActivityPhaseGroup({
                   )}
                 </RailGlyph>
                 <PhaseLabel text={label} animate={smoothStreaming} />
-                {emptyNote && <QuietNote>{emptyNote}</QuietNote>}
+                {(cancelledNote || emptyNote || notRunNote) && (
+                  <span className="text-text-secondary shrink-0 font-normal">
+                    {[cancelledNote, emptyNote, notRunNote].filter(Boolean).join(', ')}
+                  </span>
+                )}
               </>
             )}
             {doubtfulCount > 0 && <DoubtCount id={doubtId} count={doubtfulCount} />}
             <ChevronDown
               className={cn(
+                FOLD_ARROW,
                 'absolute end-0 size-4 shrink-0 transition-transform duration-200 ease-out motion-reduce:transition-none',
                 isExpanded && 'rotate-180',
               )}
@@ -675,6 +742,7 @@ export default function ActivityPhaseGroup({
             />
           </button>
           <FailedRevealPill count={failedCount} total={toolCount} onReveal={handleRevealFailed} />
+          {!isExpanded && failedCount > 0 && <Fix parts={outcomeParts} />}
           <span ref={setActionSlot} className="flex shrink-0 items-center empty:hidden" />
         </div>
       </div>

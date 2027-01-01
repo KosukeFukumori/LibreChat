@@ -10,12 +10,14 @@ import {
   CANCEL_SCHEDULE,
   PermissionTypes,
   nextRunInstants,
+  toolNeedsSchema,
   createSchedulePayloadSchema,
 } from 'librechat-data-provider';
 import type { ScheduleMethods, ISchedule } from '@librechat/data-schemas';
 import type { TCreateSchedule } from 'librechat-data-provider';
 import type { AutomationTools, Refused, Reply, ToolRun } from '~/agents/automations/toolkit';
 import type { AutomationLimits } from '~/agents/automations/settings';
+import type { ApprovalJobs } from '~/agents/automations/access';
 import type { ScheduleDeleteResult } from './types';
 import type { ScheduleWriter } from './write';
 import {
@@ -27,6 +29,7 @@ import {
 } from '~/agents/automations/toolkit';
 import { onceAt, isValidTimezone, isValidCronExpression, cadenceIntervalMinutes } from './cadence';
 import { resolveScheduleToolLimits } from '~/agents/automations/settings';
+import { openNeeds, readApproval } from '~/agents/automations/access';
 import { SCHEDULE_FAMILY } from '~/agents/automations/approval';
 import { scheduleWriteBlock } from './readiness';
 
@@ -47,12 +50,19 @@ const createSchema = z
     in_minutes: z.number().int().optional().describe('Run once, this many minutes from now'),
     at: z.string().optional().describe('Run once at this local time, YYYY-MM-DDTHH:MM'),
     cron: z.string().optional().describe('Repeat: five-field cron expression, local time'),
+    from: z.string().optional().describe('With `cron`: the first local time it may run'),
     until: z.string().optional().describe('With `cron`: the last local time it may run'),
+    max_runs: z.number().int().min(1).optional().describe('With `cron`: stop after this many runs'),
     timezone: z.string().optional().describe("IANA zone of the times. Default: the person's"),
     where: z
       .enum(['new_chat', 'this_chat'])
       .optional()
       .describe('Where the results go. Default new_chat, one for each run'),
+    needs: toolNeedsSchema
+      .optional()
+      .describe(
+        'The few tools the runs need, by the names you call them by, and why in one short sentence. The person decides on the card; naming them allows nothing',
+      ),
   })
   .strict();
 const listSchema = z.object({}).strict();
@@ -65,6 +75,7 @@ export interface ScheduleToolDeps {
     'getSchedulesByUser' | 'getScheduleById' | 'getScheduleByClientRequestId'
   >;
   deleteSchedule: (id: string, userId: string) => Promise<ScheduleDeleteResult>;
+  jobs: ApprovalJobs;
   /** The address of the app, for links into Automations. */
   clientUrl?: string;
 }
@@ -87,18 +98,21 @@ function readTime(text: string, timezone: string): Date | null {
 
 type CreateArgs = z.output<typeof createSchema>;
 
-/** The cadence and end the arguments ask for, held against the limits of the tool. */
+/** When the arguments ask it to run, held against the limits of the tool. */
 function readTiming(
   args: CreateArgs,
   timezone: string,
   limits: AutomationLimits,
-): Pick<TCreateSchedule, 'cadence' | 'endsAt'> | Refused {
-  const { in_minutes: minutes, at, cron, until } = args;
+): Pick<TCreateSchedule, 'cadence' | 'startsAt' | 'endsAt' | 'maxRuns'> | Refused {
+  const { in_minutes: minutes, at, cron, from, until, max_runs: maxRuns } = args;
   if ([minutes, at, cron].filter((value) => value != null).length !== 1) {
     return refuse('one_time_needed', 'Give exactly one of `in_minutes`, `at` and `cron`.');
   }
   if (until != null && cron == null) {
     return refuse('until_without_cron', '`until` only goes with `cron`.');
+  }
+  if ((from != null || maxRuns != null) && cron == null) {
+    return refuse('repeat_only', '`from` and `max_runs` only go with `cron`.');
   }
   const now = Date.now();
   const clock = `It is now ${showTime(new Date(now), timezone)}.`;
@@ -130,17 +144,28 @@ function readTiming(
       `Runs must be at least ${limits.minIntervalMinutes} minutes apart here.`,
     );
   }
+  const start = from == null ? undefined : readTime(from, timezone);
+  if (start === null) {
+    return refuse('invalid_time', `\`from\` must be a real time like 2026-01-31T09:00. ${clock}`);
+  }
+  if (start && horizon && start >= horizon) {
+    return refuse(
+      'start_after_end',
+      `\`from\` must be before ${showTime(horizon, timezone)}, since runs may be at most ${limits.maxDays} days ahead here.`,
+    );
+  }
+  const rest = { cadence, startsAt: start?.toISOString(), maxRuns };
   if (until == null) {
-    const [first] = nextRunInstants(cadence, timezone, 1);
+    const [first] = nextRunInstants(cadence, timezone, 1, start);
     if (horizon && first > horizon && tooFar) return tooFar;
-    return { cadence, endsAt: horizon?.toISOString() };
+    return { ...rest, endsAt: horizon?.toISOString() };
   }
   const end = readTime(until, timezone);
   if (end == null || Number.isNaN(end.getTime())) {
     return refuse('invalid_time', `\`until\` must be a real time like 2026-01-31T09:00. ${clock}`);
   }
   if (horizon && end > horizon && tooFar) return tooFar;
-  return { cadence, endsAt: end.toISOString() };
+  return { ...rest, endsAt: end.toISOString() };
 }
 
 const linkTo = ({ clientUrl }: ScheduleToolDeps, id: string): string =>
@@ -169,7 +194,7 @@ function describe(
   schedule: ISchedule,
   current: string | undefined,
 ): Record<string, unknown> {
-  const { timezone, nextRunAt, endsAt, lastRun } = schedule;
+  const { timezone, nextRunAt, startsAt, endsAt, maxRuns, runsUsed, lastRun } = schedule;
   const once = onceAt(schedule.cadence);
   const time = (at: Date) => showTime(new Date(at), timezone);
   return {
@@ -178,7 +203,9 @@ function describe(
     state: stateOf(schedule),
     ...(once ? { runs_once_at: time(once) } : { cron: cadenceToCron(schedule.cadence) }),
     ...(!once && nextRunAt && { next_run: time(nextRunAt) }),
+    ...(startsAt && { from: time(startsAt) }),
     ...(endsAt && { until: time(endsAt) }),
+    ...(maxRuns != null && { runs: `${runsUsed ?? 0} of ${maxRuns}` }),
     ...(lastRun && {
       last_run: `${lastRun.stopped ? 'stopped by a person' : lastRun.status}, ${time(lastRun.firedAt)}`,
     }),
@@ -193,6 +220,9 @@ const BLOCKED: Record<NonNullable<ReturnType<typeof scheduleWriteBlock>>, string
   unavailable: 'Schedules do not run on this server at the moment.',
 };
 
+const ACCESS_CHANGED =
+  'The tools or their access changed after the person was asked. Nothing was scheduled. Ask again.';
+
 /** What a refusal of the schedule service means to a person in a chat. */
 const REFUSALS: Partial<Record<string, string>> = {
   fixed_schedule_disabled: 'This server runs schedules in new chats only. Use new_chat.',
@@ -203,10 +233,15 @@ const REFUSALS: Partial<Record<string, string>> = {
   sign_in_required: 'The person has to sign in again before schedules can run for them.',
   agent_not_accessible: 'The person has no access to this agent, so it cannot run for them.',
   time_passed: 'No run would take place before then. Give a later time.',
+  start_after_end: '`from` must be before `until`, or before the last day schedules may run here.',
   too_far_ahead: `One run can be at most ${ONCE_MAX_DAYS} days ahead.`,
   chat_limit_reached:
     'This chat has as many unfinished schedules as it may have. Cancel one first.',
   project_required: 'Schedules must go into a project here, which is chosen in Automations.',
+  consent_unavailable: ACCESS_CHANGED,
+  consent_forbidden: ACCESS_CHANGED,
+  consent_changed: ACCESS_CHANGED,
+  consent_invalid: ACCESS_CHANGED,
 };
 
 const CHANNEL_CHAT = refuse(
@@ -245,6 +280,8 @@ async function create(
 
   const timing = readTiming(args, timezone, limits);
   if ('error' in timing) return timing;
+  const access = (await readApproval(deps.jobs, run))?.access;
+  const { expectedRevision: _none, ...authorization } = typeof access === 'object' ? access : {};
   const payload = createSchedulePayloadSchema.safeParse({
     ...timing,
     timezone,
@@ -253,6 +290,7 @@ async function create(
     prompt: args.prompt,
     agent_id: agentId,
     ...(args.where === 'this_chat' && { target: 'fixed', targetConversationId: conversationId }),
+    ...(typeof access === 'object' && { authorization }),
   });
   if (!payload.success) {
     const fields = payload.error.issues.map(({ path }) => path.join('.')).join(', ');
@@ -263,6 +301,8 @@ async function create(
   const result = await deps.writer.create({ user }, payload.data, signal, {
     conversationId,
     maxPerChat,
+    needs: openNeeds(args.needs, access),
+    toolless: access === 'none',
   });
   if (!result.ok) {
     const { code, body } = result.error;
@@ -275,10 +315,17 @@ async function create(
     schedule.mcpConsent == null;
   return {
     ...answer(schedule),
-    ...(needsPermission && {
-      needs_permission:
-        'The agent may use no tools in these runs until the person allows them. Ask them to open the link and confirm.',
+    ...(access != null && {
+      in_those_runs:
+        access === 'none'
+          ? 'You can use no tools. The person chose so.'
+          : 'You can use only the tools the person allowed on the card. Tell them if the task needs more.',
     }),
+    ...(needsPermission &&
+      access == null && {
+        needs_permission:
+          'The agent may use no tools in these runs until the person allows them. Ask them to open the link and confirm.',
+      }),
   };
 }
 

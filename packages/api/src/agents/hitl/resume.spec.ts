@@ -33,6 +33,7 @@ import {
   findAskUserQuestionContentIndex,
 } from './resume';
 import { buildToolApprovalPayload } from './__fixtures__/approval';
+import { captureChatTurnOrigin } from '~/agents/chat/origin';
 
 describe('mapToolApprovalResolutions', () => {
   test('maps each decision type to the SDK discriminated shape, keyed by tool_call_id', () => {
@@ -266,6 +267,38 @@ describe('hasInvalidToolApprovalResolutions', () => {
     ).toBe(true);
   });
 
+  test('takes tool access with the yes to a follow and with nothing else', () => {
+    const asked = (name: string): Agents.ToolApprovalInterruptPayload => ({
+      ...payload,
+      action_requests: [{ tool_call_id: 'a', name, arguments: {} }],
+    });
+    const grant = {
+      offerDigest: 'a'.repeat(64),
+      expectedRevision: null,
+      lifetimeHours: 168,
+      allow: {},
+      tools: ['web_search'],
+    };
+    const yes = { tool_call_id: 'a', decision: 'approve' as const };
+    for (const access of ['none' as const, 'keep' as const, grant])
+      expect(hasInvalidToolApprovalResolutions(asked('subscribe'), [{ ...yes, access }])).toBe(
+        false,
+      );
+    expect(hasInvalidToolApprovalResolutions(asked('write'), [{ ...yes, access: grant }])).toBe(
+      true,
+    );
+    expect(
+      hasInvalidToolApprovalResolutions(asked('subscribe'), [
+        { ...yes, decision: 'reject', access: grant },
+      ]),
+    ).toBe(true);
+    expect(
+      hasInvalidToolApprovalResolutions(asked('subscribe'), [
+        { ...yes, access: { ...grant, tools: [] } },
+      ]),
+    ).toBe(true);
+  });
+
   test('accepts one decision for each requested tool call', () => {
     expect(
       hasInvalidToolApprovalResolutions(payload, [
@@ -273,6 +306,52 @@ describe('hasInvalidToolApprovalResolutions', () => {
         { tool_call_id: 'b', decision: 'reject' },
       ]),
     ).toBe(false);
+  });
+});
+
+describe('tool access sent with a decision', () => {
+  const payload: Agents.ToolApprovalInterruptPayload = {
+    ...buildToolApprovalPayload([{ name: 'subscribe', arguments: '{}', tool_call_id: 'a' }]),
+  };
+  const sent = (triggered: boolean) => {
+    const req = {};
+    captureChatTurnOrigin(req, { triggered });
+    return req;
+  };
+  const decisions = [{ tool_call_id: 'a', decision: 'approve' as const, access: 'keep' as const }];
+
+  it('counts from the signed-in person alone', () => {
+    expect(resolveResumeValue({ payload }, { decisions }, sent(false))).toHaveProperty(
+      'resumeValue',
+    );
+    expect(resolveResumeValue({ payload }, { decisions }, sent(true))).toMatchObject({
+      status: 403,
+    });
+    expect(resolveResumeValue({ payload }, { decisions })).toMatchObject({ status: 403 });
+  });
+
+  it('is taken for a new schedule too, which has nothing to keep yet', () => {
+    const schedule: Agents.ToolApprovalInterruptPayload = {
+      ...buildToolApprovalPayload([
+        { name: 'create_schedule', arguments: '{}', tool_call_id: 'a' },
+      ]),
+    };
+    const answer = (access: 'none' | 'keep', triggered = false) =>
+      resolveResumeValue(
+        { payload: schedule },
+        { decisions: [{ tool_call_id: 'a', decision: 'approve', access }] },
+        sent(triggered),
+      );
+    expect(answer('none')).toHaveProperty('resumeValue');
+    expect(answer('keep')).toMatchObject({ status: 400 });
+    expect(answer('none', true)).toMatchObject({ status: 403 });
+  });
+
+  it('leaves a decision without it to whoever may answer', () => {
+    const plain = [{ tool_call_id: 'a', decision: 'approve' as const }];
+    expect(resolveResumeValue({ payload }, { decisions: plain }, sent(true))).toHaveProperty(
+      'resumeValue',
+    );
   });
 });
 
@@ -902,6 +981,20 @@ describe('durable ask-user answers', () => {
     );
   });
 
+  it('restores a legacy answer after an indexed answer in the same turn', () => {
+    const content = ['ask-1', 'ask-2'].map((id) => ({
+      type: 'tool_call',
+      tool_call: { id, name: 'ask_user_question', args: '' },
+    }));
+
+    expect(
+      attachAskUserQuestionAnswers(content, [
+        { request: 'First?', output: 'one', contentIndex: 0 },
+        { request: 'Second?', output: 'two' },
+      ]),
+    ).toMatchObject([{ tool_call: { output: 'one' } }, { tool_call: { output: 'two' } }]);
+  });
+
   it('keeps a legacy answer on the earlier ask when a later ask is unanswered', () => {
     const content: Array<{
       type: string;
@@ -997,6 +1090,18 @@ describe('durable ask-user answers', () => {
 
 describe('attachAskUserQuestionArgs (pause-time stamp)', () => {
   const question = { question: 'Which env?' };
+  it('keeps the unanswered question in the saved subagent transcript by call id', () => {
+    const ask = {
+      type: 'tool_call',
+      tool_call: { id: 'child', name: 'ask_user_question', args: '' },
+    };
+    const parent = { type: 'tool_call', tool_call: { name: 'subagent', subagent_content: [ask] } };
+    const next = attachAskUserQuestionArgs([parent], question, 'child');
+    expect(next[0].tool_call.subagent_content[0].tool_call.args).toBe(JSON.stringify(question));
+    expect(ask.tool_call.args).toBe('');
+    expect(attachAskUserQuestionArgs([parent], question)[0]).toBe(parent);
+  });
+
   it('stamps args on the newest empty ask part, pure', () => {
     const content = [
       { type: 'tool_call', tool_call: { id: 'tc1', name: 'ask_user_question', args: '' } },
@@ -1078,6 +1183,24 @@ describe('durable tool approvals', () => {
       },
     ]);
     expect(parseResolvedToolApprovals(JSON.stringify(both))).toStrictEqual(both);
+  });
+
+  it('keeps the tool access of a yes on the job and out of the message', () => {
+    const pause = action('a-1', ['call-1']);
+    const resolutions = [
+      { tool_call_id: 'call-1', decision: 'approve' as const, access: 'none' as const },
+    ];
+    const records = appendResolvedToolApprovals(undefined, pause, resolutions);
+    expect(records).toMatchObject([{ toolCallId: 'call-1', access: 'none' }]);
+    expect(parseResolvedToolApprovals(JSON.stringify(records))).toMatchObject([{ access: 'none' }]);
+    const content = [{ type: 'tool_call', tool_call: { id: 'call-1', name: 'search' } }];
+    expect(attachToolApprovals(content, records ?? [])).toEqual([
+      {
+        type: 'tool_call',
+        tool_call: { ...content[0].tool_call, approval: records?.[0].approval },
+      },
+    ]);
+    expect(records?.[0].approval).not.toHaveProperty('access');
   });
 
   it('has no records without a decision, and drops a malformed value', () => {

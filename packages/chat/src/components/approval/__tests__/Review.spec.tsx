@@ -28,6 +28,7 @@ const localize: ApprovalReviewCopy = (key, values) => {
     com_ui_review_edit_file: `Edit ${values?.[0]}`,
     com_ui_review_improve_skill: `Improve skill ${values?.[0]}`,
     com_ui_review_edit_file_generic: 'Edit file',
+    com_ui_command_folder: 'Folder',
     com_ui_proposed_command: 'Proposed command',
     com_ui_proposed_contents: 'Proposed contents',
     com_ui_proposed_replacements: 'Proposed replacements',
@@ -72,6 +73,7 @@ function renderRequest(props: ApprovalRequestRenderProps) {
 
 jest.mock('@librechat/client', () => ({
   cn: (...names: unknown[]) => names.filter(Boolean).join(' '),
+  useLocalize: () => (key: string) => key,
   Button: jest
     .requireActual('react')
     .forwardRef(
@@ -109,7 +111,7 @@ const pendingAction: Agents.PendingAction = {
         name: 'bash_tool',
         source: 'librechat_code',
         tool_call_id: 'call-2',
-        arguments: { command: 'npm test -- new' },
+        arguments: { command: 'npm test -- new', cwd: 'packages/api' },
       },
     ],
     review_configs: [
@@ -148,6 +150,7 @@ describe('PendingToolApproval', () => {
     expect(jotaiStore.get(composerOverlayCountFamily('conversation-1'))).toBe(1);
     expect(screen.getByText(/Create src\/new\.ts/)).toBeInTheDocument();
     expect(screen.getByText('npm test -- new')).toHaveAttribute('dir', 'ltr');
+    expect(screen.getByText('packages/api').closest('p')).toHaveTextContent('Folder: packages/api');
     expect(screen.getByText('0 of 2 decisions selected')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
 
@@ -245,6 +248,26 @@ describe('PendingToolApproval', () => {
 
       fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
       expect(submitToolApproval).toHaveBeenCalledTimes(2);
+    });
+
+    test('a decision the content rules refuse says so, until it is sent again', async () => {
+      const { host, submitToolApproval } = createHost({ conversationId: 'conversation-1' });
+      renderWithHost(host);
+      await approveBoth();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      act(() =>
+        submitToolApproval.mock.calls[0][1].onError({
+          response: { status: 400, data: { error: 'content_filter_block', label: 'A name' } },
+        }),
+      );
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'com_ui_approval_refused com_error_filter_found',
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      act(() => submitToolApproval.mock.calls[1][1].onError(new Error('offline')));
+      expect(screen.getByRole('alert')).toHaveTextContent(/^com_ui_approval_error$/);
     });
 
     test('an empty balance is named as the reason and Continue can be used again', async () => {
@@ -481,7 +504,12 @@ describe('PendingToolApproval', () => {
 });
 
 describe('reviewing a schedule', () => {
-  const review = async (args: Record<string, unknown>, days?: number) => {
+  const review = async (
+    args: Record<string, unknown>,
+    days?: number,
+    access?: Parameters<typeof scheduleReason>[2],
+    renderFollowChoice?: () => null,
+  ) => {
     const action: Agents.PendingAction = {
       ...pendingAction,
       payload: {
@@ -490,7 +518,7 @@ describe('reviewing a schedule', () => {
           {
             name: 'create_schedule',
             tool_call_id: 'call-1',
-            description: scheduleReason('Release helper', days),
+            description: scheduleReason('Release helper', days, access),
             arguments: { name: 'Release check', prompt: 'Is it out?', ...args },
           },
         ],
@@ -512,6 +540,7 @@ describe('reviewing a schedule', () => {
             conversationId="conversation-1"
             localize={(key, values) => (values ? `${key} ${Object.values(values).join('|')}` : key)}
             renderRequest={renderRequest}
+            renderFollowChoice={renderFollowChoice}
           />
         </ApprovalProvider>
       </JotaiProvider>,
@@ -528,6 +557,26 @@ describe('reviewing a schedule', () => {
     const prompt = screen.getByRole('region', { name: 'com_ui_prompt' });
     expect(prompt).toHaveTextContent('Is it out?');
     expect(prompt).toHaveAttribute('tabindex', '0');
+  });
+
+  test('keeps the time and the number of runs beside the question for tools', async () => {
+    const args = { cron: '0 9 * * *', max_runs: 3 };
+    const terms = await review(args, undefined, { agentId: 'agent_1' }, () => null);
+    expect(terms[0]).toHaveTextContent('com_ui_schedule_runs_daily');
+    expect(terms[1]).toHaveTextContent('3');
+    expect(screen.queryByText('Release helper')).toBeNull();
+    expect(screen.getByRole('button', { name: 'com_ui_prompt' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+  });
+
+  test('says that the runs can use every tool where there is nothing to choose', async () => {
+    await review({ in_minutes: 5 }, undefined, { allTools: true }, () => null);
+    expect(screen.getByText('com_ui_schedule_all_tools Release helper')).toBeInTheDocument();
+    cleanup();
+    await review({ in_minutes: 5 }, undefined, undefined, () => null);
+    expect(screen.queryByText(/com_ui_schedule_all_tools/)).toBeNull();
   });
 
   test('says how often a repeating one runs, in words, and when next', async () => {
@@ -548,6 +597,13 @@ describe('reviewing a schedule', () => {
     expect(terms[2]).toHaveTextContent('2099-07-01 09:00');
   });
 
+  test('says from when a repeating one runs, and how many times', async () => {
+    const terms = await review({ cron: '0 9 * * *', from: '2099-01-15T00:00', max_runs: 1500 });
+    expect(terms).toHaveLength(5);
+    expect(terms[2]).toHaveTextContent('2099-01-15 00:00');
+    expect(terms[3]).toHaveTextContent((1500).toLocaleString());
+  });
+
   test('says when the server ends one that names no end itself', async () => {
     const terms = await review({ cron: '0 9 * * *' }, 90);
     expect(terms).toHaveLength(4);
@@ -566,6 +622,7 @@ describe('reviewing a subscription', () => {
   const review = async (
     args: Record<string, unknown>,
     description = `${SUBSCRIBE_AGENT_LABEL}Release helper`,
+    renderFollowChoice?: () => null,
   ) => {
     const action: Agents.PendingAction = {
       ...pendingAction,
@@ -597,6 +654,7 @@ describe('reviewing a subscription', () => {
             conversationId="conversation-1"
             localize={(key, values) => (values ? `${key} ${Object.values(values).join('|')}` : key)}
             renderRequest={renderRequest}
+            renderFollowChoice={renderFollowChoice}
           />
         </ApprovalProvider>
       </JotaiProvider>,
@@ -612,6 +670,34 @@ describe('reviewing a subscription', () => {
     expect(events).toHaveTextContent('com_ui_approval_subscribe_checks');
     expect(from).toHaveTextContent('com_ui_approval_subscribe_people_write');
     expect(until).toHaveTextContent('com_ui_approval_subscribe_days 2');
+  });
+
+  test('says that the yes lets bots in, where the trigger has them out', async () => {
+    const [, , from] = await review(
+      { bots: true },
+      subscribeReason('Helper', { days: 2, actors: 'write', bots: true, botsAdded: true }),
+    );
+    expect(from).toHaveTextContent('com_ui_approval_subscribe_write');
+    expect(from).toHaveTextContent('com_ui_approval_subscribe_bots_added');
+  });
+
+  test('says only what the question does not, and folds the instructions', async () => {
+    const terms = await review(
+      { instructions: 'Tell me why' },
+      subscribeReason('Helper', { days: 2, actors: 'write', bots: false, agentId: 'agent_1' }),
+      () => null,
+    );
+    expect(terms.map((term) => term.textContent)).toEqual([
+      'com_ui_approval_subscribe_events_all',
+      'com_ui_approval_subscribe_people_write',
+      'com_ui_approval_subscribe_days 2',
+    ]);
+    const name = 'com_ui_approval_subscribe_instructions';
+    expect(screen.queryByRole('region', { name })).toBeNull();
+    const fold = screen.getByRole('button', { name });
+    expect(fold).toHaveTextContent('Tell me why');
+    fireEvent.click(fold);
+    expect(screen.getByRole('region', { name })).toHaveTextContent('Tell me why');
   });
 
   test('names an unrestricted audience, except for checks without a sender', async () => {

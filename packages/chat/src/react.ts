@@ -44,6 +44,7 @@ export type {
   MessagePartsFilePreviewProps,
   MarkdownCodeBlockProps,
   MarkdownMermaidProps,
+  MessagePartsVisualProps,
   MarkdownExtensions,
   MessagePartsUserTextPreferences,
   ExhibitPanel,
@@ -54,6 +55,7 @@ export type {
   AgentBuilderAccess,
   MessagePartsBalanceDisplay,
 } from './react/host';
+export type { ToolLabel } from './core/parts/toolLabels';
 export { emptyToolCallChrome } from './react/host';
 export {
   useOnline,
@@ -97,7 +99,12 @@ export {
   pendingQueuedTurnEnqueueIdsByConvoId,
 } from './react/steer/queue';
 export { recoveryDispositionsFamily } from './react/steer/recovery';
-export { heldSendFamily, returnedDraftFamily } from './react/held';
+export {
+  heldSendFamily,
+  clearHeldSends,
+  returnedDraftFamily,
+  parkInterruptedDraft,
+} from './react/held';
 export { ComposerRestoreProvider, useComposerRestoreHost } from './react/steer/restore';
 export type {
   RewakeDrain,
@@ -236,6 +243,7 @@ export {
   MessageIconSlot,
 } from './react/messages/host';
 export type {
+  LiveAnswer,
   ForkEvents,
   MessageCopy,
   MessagesHost,
@@ -259,6 +267,7 @@ export type {
   MessageSlotProps,
   WakeupSlotProps,
   EventNoticeSlotProps,
+  ScheduleNoticeSlotProps,
   EventSubscriptionSlotProps,
   MessageBodySlotProps,
 } from './react/messages/host';
@@ -312,6 +321,7 @@ export type {
 export type { MessageSurface } from './react/messages/surface';
 export {
   GeneratedToolLabelContext,
+  RecoveredContext,
   SoleToolContext,
   LoneGroupContext,
   useToolExpansion,
@@ -370,14 +380,16 @@ export {
   askAnswerTextAtom,
   useAskAnswerHost,
   useLiveAskPauses,
+  useDrawnAskPauses,
   askSubmitStatusAtom,
   askAnswerCheckedAtom,
+  LiveAskPausesContext,
   AskAnswerHostProvider,
   askAnswerSelectionAtom,
   expandedAskActionsAtom,
   releasedComposerTextAtom,
 } from './react/parts/ask';
-export { approvalTextAtom, takePauseCardText } from './react/parts/unsent';
+export { approvalTextAtom, takePauseCardText, bindPauseCardText } from './react/parts/unsent';
 export type {
   LiveAskPauses,
   AskAnswerStatus,

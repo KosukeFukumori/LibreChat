@@ -28,6 +28,7 @@ import PendingTurn from './PendingTurn';
 import MessageNav from './MessageNav';
 import { scroller } from './scroller';
 import Thread from './thread/Thread';
+import Answering from './Answering';
 import HeldSend from './HeldSend';
 
 export type { MessagesThreadProps, MessagesScrollButtonProps };
@@ -71,6 +72,7 @@ export type MessagesViewProps = {
 };
 
 const followByDefault = (): boolean => true;
+const neverAnswering = (): boolean => false;
 const renderDefaultThread = (props: MessagesThreadProps): ReactNode => <Thread {...props} />;
 const renderDefaultScrollButton = (props: MessagesScrollButtonProps): ReactNode => (
   <ScrollButton {...props} />
@@ -146,8 +148,9 @@ export default function MessagesView({
   const conversationId = conversation?.conversationId;
   useHeldEdit({ index, getMessages, isSubmitting, conversationId, open: setCurrentEditId });
   const autoScroll = host.useAutoScroll();
-  const { useFollowResponse = followByDefault } = host;
+  const { useFollowResponse = followByDefault, useIsAnswering = neverAnswering } = host;
   const followResponse = useFollowResponse();
+  const isAnswering = useIsAnswering(conversationId);
   const sentMessageId = useAtomValue(sentMessageFamily(index));
   const {
     contentRef,
@@ -162,6 +165,7 @@ export default function MessagesView({
     messagesTree,
     conversationId,
     isSubmitting,
+    isAnswering,
     abortScroll,
     setAbortScroll,
     autoScroll,
@@ -250,7 +254,10 @@ export default function MessagesView({
   const overlayConversationId = conversationId ?? Constants.NEW_CONVO;
   const nav = renderNav?.({ conversationId: treeConversationId, scrollableRef });
   return (
-    <div className="relative flex-1 overflow-hidden overflow-y-auto">
+    <div
+      className="relative flex-1 overflow-hidden overflow-y-auto"
+      data-chat-view={primary ? '' : undefined}
+    >
       {/* `NAV_CLEARANCE` keys off this mark, so controls give way only where a rail is drawn and
           its box reaches the column. */}
       <div className="relative h-full" data-message-nav={nav == null ? undefined : ''}>
@@ -265,8 +272,9 @@ export default function MessagesView({
           )}
           onScroll={debouncedHandleScroll}
           ref={scrollableRef}
+          data-chat-scroll=""
         >
-          <div ref={contentRef} className="flex flex-col pt-14 pb-9">
+          <div ref={contentRef} data-chat-content="" className="flex flex-col pt-14 pb-9">
             {messagesTree === null || messagesTree?.length === 0 ? (
               <div
                 className={cn(
@@ -298,6 +306,9 @@ export default function MessagesView({
                     </OffscreenRowsProvider>
                   </RowMountProvider>
                 </div>
+                {/* It has nothing to show while the page writes the answer itself, and the list
+                    renders on every frame of that. */}
+                {!isSubmitting && <Answering messages={messages} fullWidth={maximizeChatSpace} />}
                 {renderPendingTurn?.({ scrollableRef, messages, maximizeChatSpace })}
               </>
             )}

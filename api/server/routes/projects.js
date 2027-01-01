@@ -4,6 +4,7 @@ const {
   createFileResponder,
   createProjectHandlers,
   createProjectSummarizer,
+  createProjectHandOver,
   createProjectChatHandlers,
   isRagEnabled,
   requireFileViewer,
@@ -50,6 +51,7 @@ const handlers = createProjectHandlers({
   serveFile,
   getAvailableProjectFiles: db.getAvailableProjectFiles,
 });
+const { handOver, countShared } = createProjectHandOver({ ...db, getAppConfig });
 const checkProjectsUse = requireProjectsPermission(Permissions.USE, db);
 const checkProjectsCreate = requireProjectsPermission(Permissions.CREATE, db);
 const checkShareChats = requireProjectsPermission(Permissions.SHARE_CHATS, db);
@@ -86,6 +88,8 @@ router.get('/:projectId/chats/:chatId/files/:fileId/download', openSharedFile, c
 router.get('/:projectId/chats/:chatId/files/:fileId', openSharedFile, chats.openFile);
 
 router.use(requireJwtAuth);
+/** Also for somebody who may not use projects any more: theirs still go with their account. */
+router.get('/owned/shared', countShared);
 router.use(checkProjectsUse);
 router.get('/', configMiddleware, handlers.listProjects);
 router.post('/', checkProjectsCreate, configMiddleware, handlers.createProject);
@@ -136,6 +140,7 @@ router.post(
   handlers.createProjectFileSummary,
 );
 router.delete('/:projectId/files/:fileId', handlers.removeProjectFile);
+router.post('/:projectId/owner', handOver);
 router.get('/:projectId', handlers.getProject);
 router.patch('/:projectId', configMiddleware, handlers.updateProject);
 router.delete('/:projectId', configMiddleware, handlers.deleteProject);

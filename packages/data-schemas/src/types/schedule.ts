@@ -9,6 +9,7 @@ import type {
   TScheduleOrigin,
   TCronCadence,
   ScheduleWaitAction,
+  ToolNeeds,
 } from 'librechat-data-provider';
 import type { ScheduledMCPEnrollment } from 'librechat-data-provider';
 import type { ScheduleMCPOutcome } from 'librechat-data-provider';
@@ -86,11 +87,22 @@ export interface ISchedule {
   disabledReason?: ScheduleDisabledReason;
   /** The last moment a repeating schedule may run. */
   endsAt?: Date;
+  /** The first moment a repeating schedule may run. */
+  startsAt?: Date;
+  /** How many runs a repeating schedule has. */
+  maxRuns?: number;
+  /** How many of `maxRuns` have started, and the latest occurrences among them. */
+  runsUsed?: number;
+  runsUsedFor?: Date[];
   /** Set once no run is left, which also gives the schedule's place back. */
   finishedAt?: Date;
   /** The chat an agent made the schedule from, and the place it takes among that chat's
    *  unfinished ones. */
   origin?: TScheduleOrigin & { place?: number };
+  /** The person chose no tools for its runs as they allowed it. A grant made later ends that. */
+  toolless?: boolean;
+  /** The tools its agent asked for that the person has not turned down. Asking allows nothing. */
+  needs?: ToolNeeds;
   nextRunAt?: Date;
   leaseUntil?: Date;
   leaseBy?: string;
@@ -125,6 +137,8 @@ export interface ISchedule {
   /** The latest stretches over which passes kept finding every run place taken. */
   capacityWaits?: CapacityWait[];
   /** The due run waits for a server until then, and is not claimed before. */
+  recheckAt?: Date;
+  /** Until then a server of v0.9.0, which knows no start and no `maxRuns`, claims nothing. */
   retryAt?: Date;
   /** What the run due at `scheduledFor` waits for, and what its owner decided meanwhile. */
   mcpWait?: ScheduleMCPWait;

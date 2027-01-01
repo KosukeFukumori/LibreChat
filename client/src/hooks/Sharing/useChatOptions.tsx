@@ -2,9 +2,9 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { useSetAtom } from 'jotai';
 import { useRecoilValue } from 'recoil';
 import { useParams } from 'react-router-dom';
-import { useToastContext } from '@librechat/client';
 import { useQueryClient } from '@tanstack/react-query';
 import { Constants, isRetiredEndpoint } from 'librechat-data-provider';
+import { Spinner, disabledInkClasses, useToastContext } from '@librechat/client';
 import {
   Pen,
   Pin,
@@ -31,6 +31,7 @@ import DeleteButton from '~/components/Conversations/ConvoOptions/DeleteButton';
 import { useLocalize, useNavigateToConvo, useProjectsAccess } from '~/hooks';
 import { usePlayground } from '~/components/Chat/Playground/usePlayground';
 import { runPlaygroundAction } from '~/components/Chat/Playground/state';
+import { runningChats } from '~/components/Conversations/running';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import useProjectMenuItem from '~/hooks/Chat/useProjectMenuItem';
 import useArchive from '~/hooks/Conversations/useArchive';
@@ -101,7 +102,7 @@ export default function useChatOptions({
   const chatProjectId = current?.chatProjectId ?? null;
   const title = current?.title ?? '';
   const isTemporary = isTemporaryConversation(current);
-  const isGenerating = activeJobs?.activeJobIds?.includes(conversationId) === true;
+  const isGenerating = runningChats(activeJobs).has(conversationId);
   const canOfferPlayground =
     exportShare.show &&
     conversationId === routeConversationId &&
@@ -116,6 +117,8 @@ export default function useChatOptions({
     config.canRenameRunningChat ||
     (!isGenerating && (current?.titleSetByUser === true || hasRealTitle(title)));
 
+  /** Until the first reply of a new chat ends, the route still reads `new` for the chat it shows. */
+  const openId = routeConversationId === Constants.NEW_CONVO ? conversationId : routeConversationId;
   const renameRef = useRef<HTMLButtonElement>(null);
   const deleteRef = useRef<HTMLButtonElement>(null);
   const infoRef = useRef<HTMLButtonElement>(null);
@@ -125,7 +128,7 @@ export default function useChatOptions({
     conversationId !== Constants.NEW_CONVO &&
     conversationId !== Constants.PENDING_CONVO &&
     conversationId !== Constants.SEARCH &&
-    conversationId === routeConversationId;
+    conversationId === openId;
   /** ChatView stays mounted across a route change, so a dialog is tied to the chat it was opened
    *  for rather than to whichever chat is open when it renders. */
   const [openDialog, setOpenDialog] = useState<{ kind: DialogKind; id: string } | null>(null);
@@ -136,10 +139,15 @@ export default function useChatOptions({
   const scopeRef = useRef(`${conversationId}|${routeConversationId}|${readOnly}`);
   useEffect(() => {
     const scope = `${conversationId}|${routeConversationId}|${readOnly}`;
-    if (scopeRef.current === scope) {
+    const last = scopeRef.current;
+    scopeRef.current = scope;
+    /** A new chat whose route takes its own id is still the same chat. */
+    const named =
+      routeConversationId === conversationId &&
+      last === `${conversationId}|${Constants.NEW_CONVO}|${readOnly}`;
+    if (last === scope || named) {
       return;
     }
-    scopeRef.current = scope;
     setOpenDialog(null);
     closeMenuRef.current();
   }, [conversationId, routeConversationId, readOnly]);
@@ -147,7 +155,7 @@ export default function useChatOptions({
     (!readOnly || kind === 'info') &&
     openDialog?.kind === kind &&
     openDialog.id === conversationId &&
-    (routeConversationId == null || routeConversationId === conversationId);
+    (openId == null || openId === conversationId);
   const showRename = isDialogOpen('rename');
   const showDelete = isDialogOpen('delete');
   const showInfo = canShowInfo && isDialogOpen('info');
@@ -248,17 +256,25 @@ export default function useChatOptions({
     ...sharedItems,
     {
       id: 'conversation-playground',
-      icon: <FlaskConical className={iconClass} aria-hidden="true" />,
+      icon: playground.pending ? (
+        <Spinner aria-hidden="true" />
+      ) : (
+        <FlaskConical className={iconClass} aria-hidden="true" />
+      ),
       label: localize('com_ui_playground'),
-      show: canOfferPlayground,
-      ariaChecked: playground.active,
-      // Keep the menu geometry fixed when eligibility resolves after opening.
-      className: playground.offered ? undefined : 'invisible',
+      show: playground.offered || playground.pending,
+      className: `${disabledInkClasses} aria-disabled:cursor-not-allowed aria-disabled:opacity-50`,
+      ariaChecked: playground.pending ? undefined : playground.active,
+      /** Reserve the row only while the first answer is pending. It cannot take focus
+       *  or announce an action that may not be available. */
+      render: playground.pending ? <div aria-hidden="true" /> : undefined,
       disabled: !playground.offered || playground.disabled || (!playground.active && isGenerating),
       onClick: playground.toggle,
     },
     { separate: true },
     {
+      /** Keep focus on the same action when a late answer removes the row above. */
+      id: 'conversation-rename',
       label: localize('com_ui_rename'),
       onClick: () => setShowRename(true),
       icon: <Pen className={iconClass} aria-hidden="true" />,
@@ -271,19 +287,22 @@ export default function useChatOptions({
       render: (props) => <button {...props} />,
     },
     {
+      id: 'conversation-pin',
       label: localize(isPinned ? 'com_ui_unpin' : 'com_ui_pin'),
       onClick: togglePin,
       show: canOrganize,
       icon: <Pin className={iconClass} aria-hidden="true" />,
     },
-    { ...projectItem, show: canOrganize && canUseProjects },
+    { ...projectItem, id: 'conversation-project', show: canOrganize && canUseProjects },
     {
+      id: 'conversation-duplicate',
       label: localize('com_ui_duplicate'),
       onClick: () => run(() => duplicateMutation.mutate({ conversationId })),
       icon: <CopyPlus className={iconClass} aria-hidden="true" />,
     },
     { separate: true },
     {
+      id: 'conversation-archive',
       label: localize(isArchived ? 'com_ui_unarchive' : 'com_ui_archive'),
       onClick: () => (isArchived ? restore : archive)(conversationId),
       show: canOrganize,
@@ -294,6 +313,7 @@ export default function useChatOptions({
       ),
     },
     {
+      id: 'conversation-delete',
       label: localize('com_ui_delete'),
       onClick: () => setShowDelete(true),
       icon: <Trash className={iconClass} aria-hidden="true" />,

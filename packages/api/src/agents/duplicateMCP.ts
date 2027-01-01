@@ -1,6 +1,8 @@
-import { Constants, splitMCPToolKey } from 'librechat-data-provider';
+import { Constants, splitMCPToolKey, buildServerNameAliases } from 'librechat-data-provider';
 import type { AgentMCPGrant } from '@librechat/data-schemas';
+import type { AdminToolFilterConfig } from '~/tools/filter';
 import type { AgentToolFilterDeps } from './attachable';
+import { hiddenSavedTools } from '~/tools/filter';
 import { retainAgentMCPGrants } from './grants';
 
 export interface DuplicateMCPInput {
@@ -21,8 +23,9 @@ export interface DuplicateMCPResult {
  */
 export async function prepareDuplicateMCP<T extends DuplicateMCPInput>(
   data: T,
-  source: Pick<DuplicateMCPInput, 'mcpServerNames' | 'mcpServerGrants'>,
+  source: Partial<DuplicateMCPInput>,
   deps: AgentToolFilterDeps,
+  config?: AdminToolFilterConfig,
 ): Promise<T & DuplicateMCPResult> {
   const [availableTools, configServers] = await Promise.all([
     deps.getCachedTools().then((tools) => tools ?? {}),
@@ -33,6 +36,7 @@ export async function prepareDuplicateMCP<T extends DuplicateMCPInput>(
   const tools = await deps.filterAuthorizedTools({
     tools: data.tools,
     existingTools: data.tools,
+    hiddenSavedTools: hiddenSavedTools(source.tools, config),
     copied: true,
     availableTools,
     configServers,
@@ -41,12 +45,16 @@ export async function prepareDuplicateMCP<T extends DuplicateMCPInput>(
   });
 
   const prior = source.mcpServerNames ?? [];
-  if (prior.length > 0) {
-    const known = new Set(prior);
+  if (prior.length > 0 && names.size === 0) {
+    /** During a registry outage the retained keys can still use normalized server names. */
+    const aliases = buildServerNameAliases(prior);
+    const candidates = [...prior, ...aliases.keys()];
     for (const tool of tools) {
       if (typeof tool !== 'string' || !tool.includes(Constants.mcp_delimiter)) continue;
-      const [, name] = splitMCPToolKey(tool, prior);
-      if (name && known.has(name)) names.add(name);
+      const [, key] = splitMCPToolKey(tool, candidates);
+      if (!key) continue;
+      const name = aliases.get(key) ?? key;
+      if (prior.includes(name)) names.add(name);
     }
   }
   return {

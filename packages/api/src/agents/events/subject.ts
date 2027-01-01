@@ -61,6 +61,10 @@ import type { ReplyTarget } from './provider';
 import type { ReplyDeps } from './reply';
 import type { RunRef } from './row';
 import {
+  BACKGROUND_SIGN_IN_REQUIRED_CODE,
+  BACKGROUND_SIGN_IN_REQUIRED_MESSAGE,
+} from '~/auth/background/errors';
+import {
   createRunGrantExecution,
   grantExecution,
   requireCurrentGrant,
@@ -295,6 +299,7 @@ function counted(status: string): { failed: boolean } | undefined {
  */
 const REASONS: Readonly<Record<string, string>> = {
   [AGENT_GONE]: 'rbac_denied',
+  [BACKGROUND_SIGN_IN_REQUIRED_MESSAGE]: BACKGROUND_SIGN_IN_REQUIRED_CODE,
   'Scheduled run was stopped': 'stopped',
   'Scheduled run was interrupted before completion': 'preempted',
   'Scheduled run reached its tool call limit before completion': 'step_limit',
@@ -1337,6 +1342,37 @@ export function createSubscriptionHost(deps: {
     );
   }
 
+  /**
+   * Whether the person chose no tools for what this turn is about. Where the turn's item is not
+   * known, or it gathers several, one such choice in the chat is enough.
+   */
+  async function bare(
+    req: SubscriptionInput['req'],
+    subscription: Subscription,
+    delivery: RecordedRunRef['delivery'] | undefined,
+  ): Promise<boolean> {
+    const conversationId = req.body?.conversationId;
+    if (subscription.madeBy !== 'agent' || typeof conversationId !== 'string') return false;
+    const held = (await deps.watches?.list(subscription.user, conversationId)) ?? [];
+    const without = held.filter(
+      (watch) => watch.subscription === subscription.id && watch.tools === false,
+    );
+    if (without.length === 0) return false;
+    const detail = eventDetail(req);
+    if (detail != null && typeof detail === 'object' && 'groupWindow' in detail) return true;
+    const item =
+      eventItem(detail) ??
+      (delivery?.key == null
+        ? undefined
+        : (
+            await deps.runs.get(
+              { subject: { kind: 'subscription', id: subscription.id }, delivery },
+              ['stopItem'],
+            )
+          )?.stopItem);
+    return item == null || without.some((watch) => watch.item === item);
+  }
+
   /** Puts on record that a run goes without tools, once however often it is told. */
   function withholding(ref: RunRef): (reason: RunGrantFailureReason) => void {
     let told = false;
@@ -1812,6 +1848,7 @@ export function createSubscriptionHost(deps: {
           : await start(ref, subscription, owner, req, connection);
         if (reply != null) instructions = replyInstructions(reply, connection);
       }
+      const toolless = await bare(req, subscription, original);
       return {
         identity,
         context,
@@ -1844,7 +1881,8 @@ export function createSubscriptionHost(deps: {
             }),
           // A turn that reports earlier work is addressed to the agent that began it.
           ...(source.origin && { completion: true }),
-          ...(ref != null && { withheld: withholding(ref) }),
+          // Going without is then what the person chose, and nothing to put on record.
+          ...(toolless ? { bare: true } : ref != null && { withheld: withholding(ref) }),
           // Only a resumed run can carry approvals: a fresh delivery has asked nobody yet.
           ...(source.resumed && { approvedToolCalls }),
         },

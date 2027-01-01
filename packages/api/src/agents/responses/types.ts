@@ -9,6 +9,7 @@
  */
 
 import type {
+  Agents,
   ResponseAccounting,
   ScheduleMCPOutcome,
   ChannelRunFailureCode,
@@ -19,6 +20,7 @@ import type { IAgentEventActorContextMeta, StoredResponseRecord } from '@librech
 import type { ProcessedToolCall, SummaryContentBlock } from '@librechat/agents';
 import type { GoogleThoughtSignatures } from '~/endpoints/google/signatures';
 import type { SubagentBuffer } from '../aggregation';
+import type { RefusedCall } from '../hitl/refusals';
 import type { UsageRecord } from '../meter';
 
 export type ResponseResumeAdmissionResult =
@@ -392,6 +394,8 @@ export interface ResponseRequest {
   timezone?: string;
   /** Keeps the person's memories out of this run, for reading and writing (LibreChat extension). */
   memory?: 'none';
+  /** The caller draws `visual` blocks, so the agent may write them (LibreChat extension). */
+  visuals?: boolean;
   /** Model/agent ID to use */
   model: string;
 
@@ -558,6 +562,10 @@ export type ForwardedCall = Required<Pick<ProcessedToolCall, 'args' | 'dispatche
  *  them. Omitted by JSON serialization: a caller sees the calls as they were streamed. */
 export const responseForwards: unique symbol = Symbol('responseForwards');
 
+/** What tools asked during the run and what the owner answered, by call. The chat shows it under the
+ *  call. Omitted by JSON serialization: no caller sees it. */
+export const responseInputs: unique symbol = Symbol('responseInputs');
+
 /** How the run counted and shortened its context, for the next turn. Omitted by JSON serialization:
  *  no caller sees it. */
 export const responseContextMeta: unique symbol = Symbol('responseContextMeta');
@@ -584,6 +592,7 @@ export interface Response {
   [responseCauses]?: ReadonlyMap<string, ToolCause>;
   [responseRatings]?: ReadonlyMap<string, ToolRating>;
   [responseForwards]?: ReadonlyMap<string, ForwardedCall>;
+  [responseInputs]?: ReadonlyMap<string, Agents.ToolInputRecord[]>;
   /** Null disables partial private reasoning for the rest of an interrupted generation. */
   [responsePrivateReasoning]?: ResponseReasoningReceipt[] | null;
   /** Nonterminal warning: do not infer completion, cancellation or permission to replay work. */
@@ -603,6 +612,11 @@ export interface Response {
    * run went without them (each `skipped`); on a failed one, why it was refused.
    */
   mcp?: ScheduleMCPOutcome[];
+  /**
+   * LibreChat extension: tool calls that did not run, because nobody could approve them or a rule
+   * forbids them. Only for a request that is not a background response.
+   */
+  refused_calls?: RefusedCall[];
   /** LibreChat extension, on a failed channel run only: why it failed, for the gateway to word. */
   reason?: ChannelRunFailureCode;
   /** Response ID */
@@ -952,6 +966,8 @@ export interface ResponseContext {
   tools?: FunctionTool[];
   /** MCP servers the run went without, or was refused for, once its tools have loaded. */
   mcp?: ScheduleMCPOutcome[];
+  /** The calls the run refused, known once it has ended. */
+  refusedCalls?: RefusedCall[];
   /** The model parameters the run uses, once its agent is set up. */
   settings?: ResponseSettings;
 }
